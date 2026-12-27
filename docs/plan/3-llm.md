@@ -652,7 +652,7 @@ class Item:                    # one content block
 @dataclass
 class Exchange:                # from llm.request + llm.response + the two bodies
     id, kind, seq, ts, ts_first_byte, ts_end, end_reason, status, endpoint, model, pid, pids, conn, claimed
-    system_text, system_hash, tools_hash
+    system_text, system_hash, tools_hash, tools, body       # body = path of the request, "llm-bodies/<sha256>.gz"
     items: list[Item];  h: list[bytes]               # h[0] = b"", h[i] = sha256(h[i-1] + items[i-1].key)
     reply: Reply | None;  reply_items: list[Item];  out: bytes | None
     who: tuple | None                                # (session, agent) if an agent is claimed
@@ -845,8 +845,12 @@ or call differs. The content decides; the flag only reports, and never splits a 
 ```json
 {"exchange":"…","ts":"…","kind":"messages","conversation":"c2","parent":"…","basis":"history","confidence":"high","decided_by":"tool_ids",
  "candidates":["…","…"],"matched_items":6,"items":8,"repeat":null,"repeat_of":null,"superseded_by":null,"conflict":false,
- "claimed":null,"model":"…","endpoint":"…","pid":2211,"end_reason":"complete","status":200,"usage":{}}
+ "claimed":null,"model":"…","endpoint":"…","pid":2211,"end_reason":"complete","status":200,"usage":{},"body":"llm-bodies/<sha256>.gz"}
 ```
+
+`body` is the request as the agent sent it, relative to the run directory. It has what these files leave out, such as the system prompt,
+the tools and the sampling settings. Where the gateway changed it (section 2.4) or removed fields, the model got `forwarded_body`,
+which `llm.jsonl` names.
 
 `conversations.jsonl`:
 
@@ -866,9 +870,27 @@ characters. Token totals include superseded attempts.
  "window":["…","…"],"result":{"exchange":"…","is_error":false,"text":"first 2000 characters"},"processes":{"status":"single","…":"…"}}
 ```
 
-`transcripts/c2.md`: a heading with the parent link and its confidence, then per exchange a line with time, exchange id,
-model, basis, confidence and end reason, followed by the **new** items (`items[matched:]`) and the reply, thinking included.
-Text is written as is, in fenced blocks whose fence is longer than any run of backticks in it.
+`transcripts/c2.md`: a heading with the parent link and its confidence, then the system prompt and the tools, then per
+exchange a line with time, exchange id, model, basis, confidence and end reason, followed by the **new** items
+(`items[matched:]`) and the reply, thinking included. Text is written as is, without white space around it, in fenced blocks
+whose fence is longer than any run of backticks in it.
+
+The section `System prompt and tools` begins with one line: the request and the body they came from, how many requests cannot
+be read, and for each of the two whether it stayed the same in all requests, or with which it changed. Then:
+
+- the system prompt in full, or the statement that there is none. Its text blocks are joined by line breaks;
+- the names of all tools, and for each its description in full, its input schema, and any other fields. A schema of more than
+  60 lines or 3,000 characters, written with one value per line, is replaced by its size and the name of the body;
+- `cache_control` is left out, because agents move it from request to request.
+
+Where one of them differs from the request before, that request says so, before its new items:
+
+| Change | Shown |
+|---|---|
+| System prompt | the lines that differ: `@ line 12`, counted in the new text, then `- ` old and `+ ` new. Of a long line only the place that differs. The new text in full if that is shorter |
+| Tools | how many there are now, and which are new, gone and changed. New ones as above, changed ones by the lines that differ |
+| Back to an earlier state of the same conversation | the request that had it first |
+| Request body missing or damaged | that it cannot be read. The next one is compared with the last one that could |
 
 `quality.json`, and the first lines of `summary`: exchanges per basis and confidence, conversations per kind, tool calls per
 match status, claims by convention. If more than a tenth of the links are low, ambiguous or missing, `summary` opens with a

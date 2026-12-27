@@ -18,7 +18,10 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from difflib import SequenceMatcher
 from functools import cached_property
+from itertools import pairwise
+from os.path import commonprefix
 from pathlib import Path
 from typing import NamedTuple
 
@@ -31,6 +34,10 @@ from eval_sandbox.toolmatch import Call, Processes, load_processes, match_all
 TELLING = 40  # unlikely to be written twice by chance
 SUMMARY = 200  # as long as the summary of a compacted conversation
 REPORTED = 20  # enough to recognise a subagent's final text inside a tool result
+
+# The largest input schema that a transcript shows, written with one value per line.
+SCHEMA_LINES = 60
+SCHEMA_LENGTH = 3000
 
 _SURENESS = ("ambiguous", "low", "medium", "high")
 
@@ -144,6 +151,8 @@ class Exchange:
     out: bytes | None  # identifies the history including the reply
     calls: list[ToolCall]
     unreadable: bool  # a body is missing or damaged
+    body: str | None = None  # the file with the request, relative to the run directory
+    tools: list | None = None  # as sent, but for cache markers. None if the request cannot be read
 
     # Filled in by linking.
     parent: str | None = None
@@ -359,6 +368,7 @@ class Reader:
         self._items: dict = {}
         self._hashes: dict[tuple[bytes, str], bytes] = {}
         self._texts: dict[str, str] = {}
+        self._tools: dict[str, list] = {}
 
     def _chain(self, start: bytes, items: Iterable[Item]) -> list[bytes]:
         chain = [start]
@@ -384,6 +394,8 @@ class Reader:
         tools = parsed.get("tools")
         if isinstance(tools, list):  # the cache marker may move from request to request
             tools = [{k: v for k, v in t.items() if k != "cache_control"} if isinstance(t, dict) else t for t in tools]
+        tools_hash = hashlib.sha256(_canonical(tools).encode()).hexdigest()
+        ref = asked.get("body")
         end = _time(answered.get("ts_end"))
         exchange = Exchange(
             id=asked["exchange_id"],
@@ -402,7 +414,7 @@ class Reader:
             claimed=asked.get("claimed"),
             system_text=self._texts.setdefault(text, text),
             system_hash=hashlib.sha256(_canonical(system).encode()).hexdigest(),
-            tools_hash=hashlib.sha256(_canonical(tools).encode()).hexdigest(),
+            tools_hash=tools_hash,
             items=items,
             h=h,
             reply=reply,
@@ -410,7 +422,11 @@ class Reader:
             out=self._chain(h[-1], reply_items)[-1] if items and reply_items else None,
             calls=[],
             unreadable=unreadable,
+            body=f"llm-bodies/{ref['sha256']}.gz" if ref else None,
         )
+        if isinstance(body, dict):
+            tools = tools if isinstance(tools, list) else [] if tools is None else [tools]
+            exchange.tools = self._tools.setdefault(tools_hash, tools)
         exchange.calls = [
             ToolCall(
                 exchange=exchange,
@@ -1303,6 +1319,7 @@ def _edge(e: Exchange) -> dict:
         "end_reason": e.end_reason,
         "status": e.status,
         "usage": e.reply.usage if e.reply else {},
+        "body": e.body,  # has what the other fields and files leave out, such as the system prompt and the tools
     }
 
 
@@ -1411,12 +1428,173 @@ def _describe(c: Conversation) -> str:
     return f"{c.kind} of {c.parent}, by {a.basis}, exchange {a.exchange}{call}: {a.confidence}{how}"
 
 
+def _pretty(value: object) -> str:
+    return json.dumps(value, indent=2, ensure_ascii=False)
+
+
+def _difference(old: str, new: str) -> str | None:
+    """The lines that differ, or None if the new text is shorter than that, or the comparison would take long."""
+    a, b = old.split("\n"), new.split("\n")
+    changed = sum((Counter(a) - Counter(b)).values()) + sum((Counter(b) - Counter(a)).values())
+    if len(a) + len(b) > 20_000 or changed * len(b) > 1_000_000:
+        return None
+    lines = []
+    for what, i, j, k, m in SequenceMatcher(None, a, b).get_opcodes():
+        if what == "equal":
+            continue
+        gone, come = a[i:j], b[k:m]
+        if len(gone) == len(come):
+            pairs = [_around(x, y) for x, y in zip(gone, come, strict=True)]
+            gone, come = [x for x, _ in pairs], [y for _, y in pairs]
+        lines += [f"@ line {k + 1}", *(f"- {x}" for x in gone), *(f"+ {x}" for x in come)]
+    text = "\n".join(lines)
+    return text if len(text) < len(new) else None
+
+
+def _around(old: str, new: str, context: int = 60) -> tuple[str, str]:
+    """Two lines without what they have in common far from the place where they differ."""
+    start = len(commonprefix([old, new]))
+    end = len(commonprefix([old[start:][::-1], new[start:][::-1]]))
+
+    def cut(line: str) -> str:
+        first, last = max(0, start - context), min(len(line), len(line) - end + context)
+        return ("…" if first else "") + line[first:last] + ("…" if last < len(line) else "")
+
+    return cut(old), cut(new)
+
+
+def _by_name(tools: list) -> dict[str, dict]:
+    """The tools under the names to show. A name that comes again gets a number."""
+    found: dict[str, dict] = {}
+    count: Counter[str] = Counter()
+    for tool in tools:
+        tool = tool if isinstance(tool, dict) else {"definition": tool}
+        name = label = _line(tool.get("name"))
+        while label in found:
+            count[name] += 1
+            label = f"{name} #{count[name] + 1}"
+        found[label] = tool
+    return found
+
+
+def _tool(name: str, tool: dict, body: str | None) -> list[str]:
+    """The definition of a tool, all of it but for a schema that nobody would read here."""
+    description = tool.get("description")
+    if isinstance(description, str) and description:
+        parts = [_fenced(f"tool {name}", description)]
+    else:
+        parts = [f"**tool {name}** has no description.\n"]
+    if "input_schema" in tool:
+        schema = _pretty(tool["input_schema"])
+        size = schema.count("\n") + 1
+        if size <= SCHEMA_LINES and len(schema) <= SCHEMA_LENGTH:
+            parts.append(_fenced(f"tool {name}: input schema", schema))
+        else:
+            where = f" It is in {body}." if body else ""
+            parts.append(f"**tool {name}: input schema** left out: {size} lines, {len(schema)} characters.{where}\n")
+    if more := {k: v for k, v in tool.items() if k not in ("name", "description", "input_schema")}:
+        parts.append(_fenced(f"tool {name}: other fields", _canonical(more)))
+    return parts
+
+
+def _new_system(old: str, new: str, seen: str | None) -> str:
+    if not new:
+        return "This request has no system prompt.\n"
+    if seen:
+        return f"The system prompt changes back to that of request {seen}.\n"
+    difference = _difference(old, new) if old else None
+    return _fenced("system prompt: changes", difference) if difference else _fenced("system prompt: new text", new)
+
+
+def _new_tools(old: list, e: Exchange, seen: str | None) -> list[str]:
+    if not e.tools:
+        return ["This request has no tools.\n"]
+    if seen:
+        return [f"The tools change back to those of request {seen}.\n"]
+    before, now = _by_name(old), _by_name(e.tools)
+    changed = [name for name in now if name in before and now[name] != before[name]]
+    told, parts = [], []
+    for what, names in (
+        ("New", [name for name in now if name not in before]),
+        ("Gone", [name for name in before if name not in now]),
+        ("Changed", changed),
+    ):
+        if names:
+            told.append(f"{what}: {', '.join(names)}.")
+    for name, tool in now.items():
+        if name not in before:
+            parts += _tool(name, tool, e.body)
+        elif name in changed:
+            texts = [
+                "\n".join(
+                    [str(t.get("description")), *(f"{k}: {_pretty(v)}" for k, v in t.items() if k != "description")]
+                )
+                for t in (before[name], tool)
+            ]
+            difference = _difference(*texts)
+            parts += [_fenced(f"tool {name}: changes", difference)] if difference else _tool(name, tool, e.body)
+    what = " ".join(told) or "They are the same in another order."
+    return [f"The tools change. There are {len(now)} now. {what}\n", *parts]
+
+
+def _setup(everything: list[Exchange]) -> tuple[list[str], dict[str, list[str]]]:
+    """System prompt and tools: what the conversation begins with, and by request what changes later."""
+    known = [e for e in everything if e.tools is not None]
+    later = {e.id: ["The body of this request cannot be read.\n"] for e in everything if e.tools is None}
+    parts = ["## System prompt and tools\n"]
+    if not known:
+        return [*parts, "They are not known: no request of this conversation can be read.\n"], later
+
+    first = known[0]
+    changes: dict[str, list[str]] = {"system prompt": [], "tools": []}
+    systems, tools = {first.system_text: first.id}, {_tools_key(first): first.id}
+    for before, e in pairwise(known):
+        found = []
+        if e.system_text != before.system_text:
+            changes["system prompt"].append(e.id)
+            found.append(_new_system(before.system_text, e.system_text, systems.get(e.system_text)))
+        if _tools_key(e) != _tools_key(before):
+            changes["tools"].append(e.id)
+            found += _new_tools(before.tools, e, tools.get(_tools_key(e)))
+        systems.setdefault(e.system_text, e.id)
+        tools.setdefault(_tools_key(e), e.id)
+        if found:
+            later[e.id] = found
+
+    source = [f"From request {first.id}{f', {first.body}' if first.body else ''}."]
+    if len(known) < len(everything):
+        source.append(f"{len(everything) - len(known)} of {len(everything)} requests cannot be read.")
+    if len(everything) == 1:
+        source.append("It is the only request of this conversation.")
+        changes = {}
+    for what, ids in changes.items():
+        if not ids:
+            source.append(f"The {what} stayed the same in all {_count(len(known), 'request')}.")
+        else:
+            where = f"with request {', '.join(ids)}" if len(ids) <= 3 else f"with {len(ids)} of {len(known)} requests"
+            source.append(f"The {what} changed {where}, as shown there.")
+    parts.append(" ".join(source) + "\n")
+    parts.append(_fenced("system prompt", first.system_text) if first.system_text else "There is no system prompt.\n")
+    named = _by_name(first.tools)
+    parts.append(f"{_count(len(named), 'tool')}: {', '.join(named)}\n" if named else "There are no tools.\n")
+    for name, tool in named.items():
+        parts += _tool(name, tool, first.body)
+    return parts, later
+
+
+def _tools_key(e: Exchange) -> str:
+    return e.tools_hash if e.tools else ""
+
+
 def _transcript(c: Conversation) -> str:
-    parts = [f"# {c.id}: {_describe(c)}\n"]
-    for e in _everything(c):
+    everything = _everything(c)
+    setup, later = _setup(everything)
+    parts = [f"# {c.id}: {_describe(c)}\n", *setup]
+    for e in everything:
         link = f"{e.basis} {e.confidence}" if e.basis else "no parent"
         note = f", superseded by {e.superseded_by}" if e.superseded_by else ""
         parts.append(f"## {_stamp(e.ts)} {e.id}\n\n{_line(e.model or '?')}, {link}, {e.end_reason}{note}\n")
+        parts += later.get(e.id, ())
         for item in e.items[e.matched :]:
             if item.kind == "tool_use":
                 parts.append(

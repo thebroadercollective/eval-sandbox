@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import json
 import random
+import time
 from collections import Counter
 
 import pytest
@@ -60,6 +61,7 @@ class Log:
         first = min(ts + 0.01, end) if first is None else first
         content = [T(b) if isinstance(b, str) else b for b in reply]
         data = {"exchange_id": name, "kind": more.get("kind", "messages"), "claimed": claimed, "model": "m"}
+        data["body"] = {"sha256": f"body-of-{name}", "bytes": 1}
         request = {"ts": format_ts(EPOCH + ts), "seq": len(self.exchanges) + 1, "pid": more.get("pid", 1), "data": data}
         answer = {"ts_first_byte": format_ts(EPOCH + first), "ts_end": format_ts(EPOCH + end), "end_reason": reason}
         body = {"messages": messages, "system": more.get("system"), "tools": more.get("tools")}
@@ -1249,6 +1251,137 @@ def test_a_call_that_never_ran_does_not_make_its_repetition_ambiguous(tmp_path):
     assert [k.processes and k.processes["status"] for k in calls] == [None, "single"]
 
 
+def tool(name, description="", schema=None, **more):
+    return {"name": name, "description": description, "input_schema": schema or {"type": "object"}, **more}
+
+
+def transcript(log, tmp_path, name="c1"):
+    """The part before the first request, and what each request adds to it."""
+    write(log.rebuild().report, tmp_path / "out")
+    beginning, *turns = (tmp_path / "out" / "transcripts" / f"{name}.md").read_text().split("\n## 2027-")
+    return beginning, [turn.partition("\n\n")[2] for turn in turns]
+
+
+def turns_with(systems=(), tools=()):
+    """One conversation in which every request has the next system prompt and the next tools."""
+    log = Log()
+    h = [user("go")]
+    for k in range(max(len(systems), len(tools))):
+        given = {"system": systems[k] if systems else None, "tools": tools[k] if tools else None}
+        log.add(f"A{k}", 2 * k, h, [f"step {k}"], **given)
+        h = [*h, bot(f"step {k}"), user("on")]
+    return log
+
+
+def test_a_transcript_begins_with_the_system_prompt_and_the_tools(tmp_path):
+    prompt = "You are careful.\n\n```\ncode\n```"
+    schema = {"type": "object", "properties": {"path": {"type": "string", "description": "caf\u00e9"}}}
+    big = {"type": "object", "properties": {f"p{i}": {"type": "string"} for i in range(40)}}
+    tools = [tool("read", "Reads\na file.", schema), tool("everything", "Does it all.", big), tool("bare", strict=True)]
+    marked = [{**t, "cache_control": {"type": "ephemeral"}} for t in tools]
+    system = [T("Header"), {**T(prompt), "cache_control": {"type": "ephemeral"}}]
+    beginning, turns = transcript(turns_with([system, f"Header\n{prompt}"], [tools, marked]), tmp_path)
+
+    assert beginning.startswith(
+        "# c1: root\n\n## System prompt and tools\n\nFrom request A0, llm-bodies/body-of-A0.gz."
+    )
+    assert (
+        "The system prompt stayed the same in all 2 requests. The tools stayed the same in all 2 requests." in beginning
+    )
+    assert f"**system prompt**\n\n````\nHeader\n{prompt}\n````\n" in beginning
+    assert "3 tools: read, everything, bare\n" in beginning
+    assert "**tool read**\n\n```\nReads\na file.\n```\n" in beginning
+    shown = beginning.partition("**tool read: input schema**\n\n```\n")[2].partition("\n```\n")[0]
+    assert json.loads(shown) == schema and "caf\u00e9" in shown
+    size = len(json.dumps(big, indent=2))
+    where = "It is in llm-bodies/body-of-A0.gz."
+    assert f"**tool everything: input schema** left out: 125 lines, {size} characters. {where}" in beginning
+    assert "**tool bare** has no description." in beginning
+    assert '**tool bare: other fields**\n\n```\n{"strict":true}\n```' in beginning
+    for turn in turns:
+        assert "system prompt" not in turn and "tool" not in turn
+
+
+def test_a_transcript_says_that_there_is_no_system_prompt_and_no_tool(tmp_path):
+    beginning, turns = transcript(turns_with(tools=[None, []]), tmp_path)
+    assert "There is no system prompt." in beginning and "There are no tools." in beginning
+    assert "The tools stayed the same" in beginning and "tools" not in "".join(turns)
+
+
+def test_a_transcript_of_a_single_request(tmp_path):
+    beginning, _ = transcript(turns_with(["You are A."], [[tool("a", "Tool a.")]]), tmp_path)
+    assert "From request A0, llm-bodies/body-of-A0.gz. It is the only request of this conversation.\n" in beginning
+    assert "1 tool: a\n" in beginning
+
+
+def test_a_system_prompt_that_changes(tmp_path):
+    rules = [f"Rule {i} is as important as all the other rules." for i in range(50)]
+    line = " ".join(rules)
+    systems = [
+        "\n".join(["Date: Monday", *rules, "Tokens left: 900"]),
+        "\n".join(["Date: Tuesday", *rules, "Tokens left: 800"]),
+        "\n".join(["Date: Monday", *rules, "Tokens left: 900"]),
+        f"{line} Date: Monday. {line}",
+        f"{line} Date: Tuesday. {line}",
+        "Something else.",
+        None,
+    ]
+    beginning, turns = transcript(turns_with(systems), tmp_path)
+    assert "The system prompt changed with 6 of 7 requests, as shown there. The tools stayed the same" in beginning
+    assert beginning.count("Rule 7 ") == 1
+    changes = "@ line 1\n- Date: Monday\n+ Date: Tuesday\n@ line 52\n- Tokens left: 900\n+ Tokens left: 800"
+    assert f"**system prompt: changes**\n\n```\n{changes}\n```" in turns[1]
+    assert "The system prompt changes back to that of request A0." in turns[2]
+    assert f"**system prompt: new text**\n\n```\n{systems[3]}\n```" in turns[3]
+    assert "Date: Monday" in turns[4] and "Date: Tuesday" in turns[4] and len(turns[4]) < 600
+    assert "**system prompt: new text**\n\n```\nSomething else.\n```" in turns[5]
+    assert "This request has no system prompt." in turns[6]
+    assert "Rule" not in turns[1] + turns[2] + turns[5] + turns[6]
+
+
+def test_tools_that_change(tmp_path):
+    words = "\n".join(f"Remark {i} about this tool." for i in range(30))
+    a, b, c = tool("a", f"Tool a.\n{words}"), tool("b", f"Tool b.\n{words}"), tool("c", f"Tool c.\n{words}")
+    asks = {**b, "input_schema": {"type": "object", "required": ["x"]}}
+    _, turns = transcript(turns_with(tools=[[a, b], [asks, c], [c, asks], [a, b], [a, a], []]), tmp_path)
+    assert "The tools change. There are 2 now. New: c. Gone: a. Changed: b.\n" in turns[1]
+    assert "**tool c**\n\n```\nTool c." in turns[1] and "Tool a." not in turns[1]
+    assert "**tool b: changes**" in turns[1] and '+   "required": [' in turns[1] and "Tool b." not in turns[1]
+    assert turns[1].count("Remark 7 ") == 1
+    assert "There are 2 now. They are the same in another order.\n" in turns[2]
+    assert "The tools change back to those of request A0." in turns[3]
+    assert "New: a #2. Gone: b.\n" in turns[4]
+    assert "This request has no tools." in turns[5]
+
+
+def test_a_transcript_when_request_bodies_are_missing(disk, tmp_path):
+    lost = [disk.request(f"B{k}", 5 + k, [user("more"), bot(f"{k}")])["sha256"] for k in range(2)]
+    for sha in lost:
+        (disk.root / "llm-bodies" / f"{sha}.gz").unlink()
+    write(rebuild(disk.root), tmp_path / "out")
+    text = (tmp_path / "out" / "transcripts" / "c2.md").read_text()
+    assert "They are not known: no request of this conversation can be read." in text
+
+    log = Log()
+    log.add("A0", 0, [user("go")], [U("x")], readable=False)
+    log.add("A1", 2, [user("go"), bot(U("x")), user(R("x", "1"))], ["end"], system="You are A.")
+    beginning, turns = transcript(log, tmp_path / "two")
+    assert "From request A1, llm-bodies/body-of-A1.gz. 1 of 2 requests cannot be read." in beginning
+    assert "You are A." in beginning
+    assert "The body of this request cannot be read." in turns[0]
+    assert "system prompt" not in turns[1]
+
+
+def test_a_huge_system_prompt_does_not_stop_the_transcript(tmp_path):
+    """The agent decides what is compared here."""
+    systems = ["\n".join(f"line {i} {n if i % 2 else ''}" for i in range(15_000)) for n in range(4)]
+    names = [[tool("same") for _ in range(20_000)]] * 4
+    started = time.monotonic()
+    _, turns = transcript(turns_with(systems, names), tmp_path)
+    assert time.monotonic() - started < 5
+    assert all("**system prompt: new text**" in turn for turn in turns[1:])
+
+
 def test_the_files(disk, tmp_path):
     disk.request("A3", 5, [user("other")], claimed=claim("w", "nobody"))
     disk.writer.emit("llm.denied", {"exchange_id": "D", "rule": "route"}, ts=EPOCH + 6)
@@ -1264,6 +1397,7 @@ def test_the_files(disk, tmp_path):
     assert [e["exchange"] for e in edges] == ["A1", "A2", "A3"]
     assert (edges[1]["parent"], edges[1]["matched_items"], edges[1]["items"]) == ("A1", 3, 4)
     assert (edges[2]["end_reason"], edges[2]["usage"]) == ("no_response", {})
+    assert json.loads(gzip.decompress((disk.root / edges[2]["body"]).read_bytes()))["messages"] == [user("other")]
     first, second = rows("conversations.jsonl")
     assert (first["kind"], first["exchanges"], first["usage"]) == (
         "root",

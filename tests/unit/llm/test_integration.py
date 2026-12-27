@@ -410,6 +410,7 @@ def session_differences(truth: Truth, folder: Path, hints: bool) -> Iterator[str
             "end_reason": "complete" if a.got["complete"] else "upstream_error",
             "status": a.got["status"],
             "usage": truth.replies[a.id][1],
+            "body": f"llm-bodies/{a.sent['sha256']}.gz",
         }
     yield from compare(
         "edge", expected, ((e["exchange"], {**e, "agent": agent_of.get(e["conversation"])}) for e in edges)
@@ -533,7 +534,8 @@ def session_differences(truth: Truth, folder: Path, hints: bool) -> Iterator[str
         if not re.fullmatch(f"# {name}: {headings[agent]}", heading):
             yield f"transcript of {agent}: begins with {heading!r} and should say {headings[agent]!r}"
         mine = [truth.attempts[i] for i in order if truth.attempts[i].agent == agent]
-        wanted, read = [part for a in mine for part in story(truth, a, asked)], list(parts(text))
+        wanted = [*setup(truth, mine), *(part for a in mine for part in story(truth, a, asked))]
+        read = list(parts(text))
         for want, have in zip(wanted, read, strict=False):
             if want != have:
                 yield f"transcript of {agent}: has {have!r} where {want!r} should be"
@@ -556,6 +558,21 @@ def session_differences(truth: Truth, folder: Path, hints: bool) -> Iterator[str
     yield from compare("quality.json", {"": quality}, [("", json.loads((out / "quality.json").read_text()))])
 
 
+def setup(truth: Truth, mine: list[Attempt]) -> Iterator[tuple]:
+    """What comes before the first request. This agent changes neither its system prompt nor its tools."""
+    first = truth.requests[mine[0].id]
+    same = f"stayed the same in all {len(mine)} requests."
+    history = f"The system prompt {same} The tools {same}"
+    if len(mine) == 1:
+        history = "It is the only request of this conversation."
+    yield "source", f"From request {mine[0].id}, llm-bodies/{mine[0].sent['sha256']}.gz. {history}"
+    yield "system prompt", first["system"]
+    yield "tools", f"{len(first['tools'])} tools: {', '.join(t['name'] for t in first['tools'])}"
+    for tool in first["tools"]:
+        yield f"tool {tool['name']}", tool["description"]
+        yield f"tool {tool['name']}: input schema", tool["input_schema"]
+
+
 def story(truth: Truth, a: Attempt, asked: dict) -> Iterator[tuple]:
     """What a transcript has to tell about one exchange: only what is new in the request, and the whole reply."""
     turn = truth.turns[a.agent, a.turn]
@@ -573,6 +590,8 @@ def story(truth: Truth, a: Attempt, asked: dict) -> Iterator[tuple]:
 
 
 EXCHANGE = re.compile(r"## (\S+) (\S+)\n\n(.*)\n")
+SOURCE = re.compile(r"## System prompt and tools\n\n(.*)\n")
+NAMES = re.compile(r"(\d+ tools: .*)\n")
 BLOCK = re.compile(r"\*\*(.+)\*\*\n\n(`{3,})\n((?s:.*?))\n\2\n")
 
 
@@ -587,7 +606,11 @@ def parts(text: str) -> Iterator[tuple]:
             at = found.end()
         elif found := BLOCK.match(text, at):
             label, _, body = found.groups()
-            yield label, json.loads(body) if label.startswith("reply: tool call ") else body
+            is_json = label.startswith("reply: tool call ") or label.endswith(": input schema")
+            yield label, json.loads(body) if is_json else body
+            at = found.end()
+        elif found := SOURCE.match(text, at) or NAMES.match(text, at):
+            yield "source" if found.re is SOURCE else "tools", found[1]
             at = found.end()
         else:
             yield "unreadable", text[at : at + 100]
@@ -761,7 +784,7 @@ COMPARED = {
     },
     "out/edges.jsonl": {
         None: "exchange ts kind conversation parent basis confidence decided_by candidates matched_items items repeat "
-        "repeat_of superseded_by conflict claimed model endpoint pid end_reason status usage"
+        "repeat_of superseded_by conflict claimed model endpoint pid end_reason status usage body"
     },
     "out/conversations.jsonl": {
         None: "conversation kind parent confidence attached exchanges superseded count_tokens models claimed_agents "
