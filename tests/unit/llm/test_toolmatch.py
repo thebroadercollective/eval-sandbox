@@ -1,5 +1,5 @@
 import random
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import replace
 from pathlib import Path
 
@@ -424,11 +424,73 @@ def test_sender_that_is_not_known(host, match):
         assert (result["status"], result["ancestry"]) == ("single", "unknown")
 
 
-def test_connection_shared_by_two_processes(host, match):
+# Several processes hold the connection of a request. `call` says that it was sent at 0.5.
+
+
+@pytest.mark.parametrize("fork", [0.498, 0.501, 0.69])
+@pytest.mark.parametrize("order", [1, -1])
+def test_child_that_still_holds_the_connection(host, match, fork, order):
+    """Another thread of the agent starts a program. Seen on the VM: the search found the child, which was forked after
+    the request had been sent."""
+    host.fork(fork, AGENT, 300)
+    host.exec(fork + 0.002, 300, "sh", "-c", "npm test", ppid=AGENT)
+    host.run(1.5, 200, "sh", "-c", "npm test")
+    host.exec(0.3, 400, "other", ppid=1)
+    host.run(1.5, 401, "sh", "-c", "npm test", by=400)
+    (result,) = match(host, call("npm test", pid=None, pids=(AGENT, 300)[::order]))
+    assert (brief(result), result["ancestry"]) == (("single", (200, "exec", "equal")), "checked")
+    assert [h["pid"] for h in result["unrelated"]] == [401]
+
+
+def test_holders_that_do_not_say_who_sent_it(host, match):
+    host.run(1.5, 200, "sh", "-c", "npm test")
+    host.exec(0.51, 300, "other", ppid=1)  # it came after the request, and not from the agent
+    host.fork(0.51, AGENT, 301)
+    host.fork(0.51, AGENT, 302)
+    host.fork(0.9, AGENT, 303)  # long after the search for the holders
+    for pids in ((AGENT, 300), (301, 302), (AGENT, 303), (AGENT, 77)):
+        (result,) = match(host, call("npm test", pid=None, pids=pids))
+        assert (result["status"], result["ancestry"]) == ("single", "unknown")
+
+
+def test_holders_that_are_not_related(host, match):
+    """The one that sent it is not known, but what it started is below one of them."""
+    for agent, pid in ((110, 200), (120, 300), (130, 400)):
+        host.exec(0.1, agent, "agent", ppid=1)
+        host.run(1.5, pid, "sh", "-c", "npm test", by=agent)
+    (result,) = match(host, call("npm test", pid=None, pids=(110, 120)))
+    assert brief(result) == ("ambiguous", (200, "exec", "equal"), (300, "exec", "equal"))
+    assert (result["ancestry"], [h["pid"] for h in result["unrelated"]]) == ("checked", [400])
+
+
+def test_worker_that_shares_the_connection_of_its_parent(host, match):
+    """Both can have sent it, so the command of either can be meant."""
     host.fork(0.1, AGENT, 110)
     host.run(1.5, 200, "sh", "-c", "npm test", by=110)
+    host.run(1.5, 300, "sh", "-c", "npm test")
     (result,) = match(host, call("npm test", pid=None, pids=(110, AGENT)))
-    assert (result["status"], result["ancestry"]) == ("single", "checked")
+    assert brief(result) == ("ambiguous", (200, "exec", "equal"), (300, "exec", "equal"))
+
+
+def test_shell_of_another_call_that_holds_the_connection(host, match):
+    """What `npm run all` starts does not belong to this call, although its shell was found with the connection."""
+    host.fork(0.499, AGENT, 200)
+    host.exec(0.501, 200, "sh", "-c", "npm run all", ppid=AGENT)
+    host.run(1.6, 201, "sh", "-c", "npm test", by=200)
+    host.run(1.7, 202, "sh", "-c", "cd /w && ls", by=200)
+    other = call("npm run all", (0.45, 3))
+    _, test, ls = match(host, other, *(call(c, pid=None, pids=(AGENT, 200)) for c in ("npm test", "ls")))
+    assert brief(test) == ("ambiguous", (201, "exec", "equal"))
+    assert brief(ls) == NONE
+
+
+def test_agent_started_by_a_command_with_a_connection_of_its_parent(host, match):
+    host.run(0.1, 200, "sh", "-c", "worker 'fix it'")
+    host.run(0.2, 210, "python3", "worker", by=200)
+    host.run(1.5, 220, "sh", "-c", "cd /w && npm test", by=210)
+    outer = call("worker 'fix it'", (0.05, 9))
+    _, inner = match(host, outer, call("npm test", pid=None, pids=(AGENT, 210)))
+    assert brief(inner) == ("ambiguous", (220, "exec", "contained"))
 
 
 def test_process_of_a_broker_is_reported_as_unrelated(host, match):
@@ -1047,6 +1109,24 @@ def test_simulated_agents(tmp_path):
     ran = sum(pid is not None for _, pid in truth.values())
     assert 0.6 * ran < len(singles["none"]) < len(singles["counted"]) < len(singles["unique"]) == ran
     assert singles["none"].items() <= singles["counted"].items() <= singles["unique"].items()
+
+
+def test_simulated_agents_whose_children_hold_the_connection(tmp_path):
+    """The result is the same as if the port owner had found the sender alone."""
+    truth, found, _ = simulate_agents(tmp_path, "none", fakes=False, count=500)
+    procs = load_processes(tmp_path / "none")
+    starts = defaultdict(list)
+    for proc in procs.all:
+        if proc.parent:
+            starts[proc.parent.pid].append(proc)
+    calls, shared = [], 0
+    for c, _ in truth.values():
+        # Those that were forked shortly before the request, or while the holders were searched
+        children = [p.pid for p in starts[c.pid] if -0.05 < p.start - c.request_ts < 0.2]
+        shared += bool(children)
+        calls.append(replace(c, pid=None, pids=(*children, c.pid)) if children else c)
+    assert shared > 1000
+    assert match_all(calls, procs) == found
 
 
 @pytest.mark.parametrize("claims", ["none", "unique"])

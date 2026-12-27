@@ -20,6 +20,7 @@ from pathlib import Path
 
 from eval_sandbox.events import format_ts
 from eval_sandbox.hostlog.dirindex import ROOTS
+from eval_sandbox.portowner import CLIENT_SECONDS
 
 # Seconds. Audit times come from a coarse clock and are cut, so they are older than those of other sources, never newer.
 AUDIT_LAG = 0.006
@@ -102,6 +103,10 @@ class Processes:
                 return proc if proc.end is None or ts < proc.end + AUDIT_LAG else None
         return None
 
+    def started(self, pid: int, begin: float, end: float) -> Proc | None:
+        """The first process that got this id in this time."""
+        return next((p for p in self._by_pid.get(pid, ()) if begin < p.start <= end), None)
+
 
 @dataclass(frozen=True)
 class Call:
@@ -109,7 +114,7 @@ class Call:
     id: str | None
     input: object
     pid: int | None  # who sent the request, as the port owner returned it
-    pids: tuple[int, ...]
+    pids: tuple[int, ...]  # all that held the connection. The search for them began at `request_ts`
     request_ts: float
     window: tuple[float, float]  # first byte of the reply, request that carries the result (infinite if there is none)
 
@@ -631,8 +636,8 @@ def match_all(calls: Iterable[Call], procs: Processes) -> dict[tuple[str, int], 
     places: dict[tuple[Proc, int | None], list[_Hit]] = defaultdict(list)
     for call in calls:
         hits = log.hits(call)
-        related[call.key] = [h for h in hits if _descends(h.proc, senders[call.key])]
-        unrelated[call.key] = [h for h in hits if not _descends(h.proc, senders[call.key])]
+        related[call.key] = [h for h in hits if senders[call.key].above(h.proc)]
+        unrelated[call.key] = [h for h in hits if not senders[call.key].above(h.proc)]
         for hit in related[call.key]:
             for spot in hit.spots():
                 places[spot].append(hit)
@@ -682,7 +687,7 @@ def match_all(calls: Iterable[Call], procs: Processes) -> dict[tuple[str, int], 
             "status": status,
             "decided_by": None,
             "conflict": False,
-            "ancestry": "checked" if senders[call.key] else "unknown",
+            "ancestry": "checked" if senders[call.key].top else "unknown",
             "hits": [h.as_dict() for h in hits],
             "unrelated": [h.as_dict() for h in unrelated[call.key]],
         }
@@ -691,15 +696,32 @@ def match_all(calls: Iterable[Call], procs: Processes) -> dict[tuple[str, int], 
     return results
 
 
-def _senders(call: Call, procs: Processes) -> set[Proc]:
-    """Who may have sent the request. Empty if that is not known for every id, because then ancestry proves nothing."""
+@dataclass(frozen=True)
+class _Senders:
+    """Who may have sent a request. What the call started is below one of `top`. If that is empty, nothing is known."""
+
+    top: frozenset[Proc] = frozenset()
+    inner: frozenset[Proc] = frozenset()  # below those. They held the connection too
+
+    def above(self, proc: Proc) -> bool:
+        return not self.top or any(a in self.top for a in proc.ancestors())
+
+
+def _senders(call: Call, procs: Processes) -> _Senders:
+    """An agent that starts a program while it talks to the model has a child that holds the connection until its exec.
+
+    The sender is one of the holders, since it waits for the reply. A child of another holder can be left out: if it was
+    the sender after all, what it started is below the other one as well.
+    """
     pids = call.pids or (() if call.pid is None else (call.pid,))
-    found = {procs.at(pid, call.request_ts) for pid in pids}
-    return set() if None in found else found
-
-
-def _descends(proc: Proc, senders: set[Proc]) -> bool:
-    return not senders or any(a in senders for a in proc.ancestors())
+    late = call.request_ts, call.request_ts + CLIENT_SECONDS
+    found = {procs.at(pid, call.request_ts) or procs.started(pid, *late) for pid in pids}
+    if None in found:
+        return _Senders()
+    top = frozenset(p for p in found if not any(a in found for a in p.ancestors()))
+    if any(p.start > call.request_ts for p in top):
+        return _Senders()  # it came after the request, and from a process that is not among the holders
+    return _Senders(top, frozenset(found) - top)
 
 
 class _Below:
@@ -727,27 +749,30 @@ class _Below:
             if h.proc not in programs and not any(a in roots or a in programs for a in h.proc.ancestors())
         ]
 
-    def other_call(self, call: Call, hit: _Hit, senders: set[Proc]) -> str | None:
+    def other_call(self, call: Call, hit: _Hit, senders: _Senders) -> str | None:
         """Was this process started by the process of another call? Then that explains it, and the answer is "yes".
 
-        That is not so for a shell that one call started and a later one writes to. If the sender is not known, the
+        That is not so for a shell that one call started and a later one writes to. If the sender is not certain, the
         other call may have started the agent that made this one. Then the answer is "perhaps".
         """
         if hit.lines is not None and hit.proc.start < call.window[0] - AUDIT_LAG:
             return None
+        inner = False
         for proc in (hit.proc, *hit.proc.ancestors()):
-            if proc in senders:
+            if proc in senders.top:
                 return None
             others = self.programs.get(proc, set()) | (self.started.get(proc, set()) if proc is not hit.proc else set())
             if others - {call.key}:
-                return "yes" if senders or proc.start > call.request_ts else "perhaps"
+                known = proc.start > call.request_ts or (senders.top and not inner)
+                return "yes" if known else "perhaps"
+            inner = inner or proc in senders.inner
         return None
 
 
 def _apply_arg0(
     calls: list[Call],
     log: _Log,
-    senders: dict[tuple[str, int], set[Proc]],
+    senders: dict[tuple[str, int], _Senders],
     listed: dict[tuple[str, int], list[_Hit]],
     results: dict[tuple[str, int], dict],
 ) -> None:
@@ -758,7 +783,7 @@ def _apply_arg0(
         claimed[call.key] = {
             proc: _Hit(proc, ts, _CLAIMED, "", ex.exe, _pretends(ex))
             for ts, proc, ex in log.arg0.get(call.id or "", ())
-            if call.window[0] - AUDIT_LAG <= ts <= call.window[1] + AUDIT_LAG and _descends(proc, senders[call.key])
+            if call.window[0] - AUDIT_LAG <= ts <= call.window[1] + AUDIT_LAG and senders[call.key].above(proc)
         }
         claims.update(claimed[call.key].keys())
     taken = {hit.proc for hits in listed.values() for hit in hits}
