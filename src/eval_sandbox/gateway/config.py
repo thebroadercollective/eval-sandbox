@@ -27,7 +27,12 @@ class GatewayConfig:
     host: str
     port: int
     endpoints: tuple[Endpoint, ...]
+    # The unit may use 2 GiB of memory and 16,384 descriptors. Together these limits keep the worst case below both.
     max_body: int = 16 * 1024 * 1024
+    max_held: int = 256 * 1024 * 1024  # all request bodies in memory. Each one leaves it once the model server has it
+    max_connections: int = 256  # from the harness. The firewall counts too, but not connections that were reset
+    max_headers: int = 64  # per request
+    max_header_size: int = 4096  # of one header, and of the request line
     body_timeout: float = 300  # for the harness to finish sending a request body
     connect_timeout: float = 10
     idle_timeout: float = 1800  # silence from vLLM

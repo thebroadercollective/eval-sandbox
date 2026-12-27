@@ -62,6 +62,13 @@ def test_compressed_file_does_not_depend_on_the_time(tmp_path):
     assert (tmp_path / f"{SHA}.gz").read_bytes() == gzip.compress(DATA, 6, mtime=0)
 
 
+def test_large_bodies_are_compressed_lightly(tmp_path):
+    large = b"some text " * 200_000
+    ref = BodyStore(tmp_path).put(large)
+    assert (tmp_path / f"{ref['sha256']}.gz").read_bytes() == gzip.compress(large, 1, mtime=0)
+    assert read_body(tmp_path, ref["sha256"]) == large
+
+
 def test_two_threads_store_the_same_body(tmp_path, monkeypatch):
     barrier = threading.Barrier(2)
     real = bodies.os.replace

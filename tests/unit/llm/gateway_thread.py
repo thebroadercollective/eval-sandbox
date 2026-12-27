@@ -9,6 +9,7 @@ import asyncio
 import json
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 from eval_sandbox.events import EventWriter
@@ -25,7 +26,10 @@ def endpoint(url: str, *models: str, name: str = "stub", thinking_budget: bool =
 
 
 class GatewayThread:
-    """The first model of the first endpoint is the default model. `limits` are fields of `GatewayConfig`."""
+    """The first model of the first endpoint is the default model. `limits` are fields of `GatewayConfig`.
+
+    The port owner answers every lookup with `owner`, or with one of `owners` after the other, repeating the last.
+    """
 
     def __init__(
         self,
@@ -34,6 +38,7 @@ class GatewayThread:
         log: EventWriter | None = None,
         store: BodyStore | None = None,
         owner: Owner = Owner(PID, (PID,)),  # noqa: B008
+        owners: Sequence[Owner] = (),
         **limits,
     ):
         self.run_dir = Path(run_dir)
@@ -41,7 +46,7 @@ class GatewayThread:
         self.bodies.mkdir(parents=True, exist_ok=True)
         self.lookups: list[tuple] = []
         self.fatal: list[BaseException] = []
-        self._owner = owner
+        self._owners = owners or (owner,)
         self._gateway = Gateway(
             GatewayConfig("127.0.0.1", 0, endpoints, **limits),
             endpoints[0].models[0],
@@ -55,7 +60,7 @@ class GatewayThread:
 
     async def _lookup(self, proto: str, src: tuple, dst: tuple) -> Owner:
         self.lookups.append((proto, src, dst))
-        return self._owner
+        return self._owners[min(len(self.lookups), len(self._owners)) - 1]
 
     def _run(self, coroutine, timeout: float = 15):
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result(timeout)

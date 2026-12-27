@@ -58,6 +58,10 @@ class GatewayConfig:
     port: int
     endpoints: tuple[Endpoint, ...]
     max_body: int = 16 * 1024 * 1024
+    max_held: int = 256 * 1024 * 1024     # all request bodies in memory
+    max_connections: int = 256            # from the harness
+    max_headers: int = 64                 # per request
+    max_header_size: int = 4096           # of one header, and of the request line
     body_timeout: float = 300      # for the harness to finish sending a request body
     connect_timeout: float = 10
     idle_timeout: float = 1800     # silence from vLLM
@@ -68,7 +72,7 @@ def load(path: Path) -> GatewayConfig      # raises ValueError
 ```
 
 - The JSON holds only `listen` and `endpoints`, and every key shown is required. The limits are constants; tests set them
-  through the dataclass.
+  through the dataclass. Together they keep the worst case below `MemoryMax=2G` and `LimitNOFILE=16384` (3.4).
 - `ValueError` for: unknown or missing keys, a scheme other than `http` or `https`, a host that is not an IP literal, a path,
   query or user info in the URL, no endpoints, an endpoint without models, a model listed twice, an unknown `max_effort`. A
   missing port becomes 80 or 443.
@@ -224,7 +228,7 @@ def read_body(root: Path, sha256: str) -> bytes
 def read_part(root: Path, exchange_id: str) -> bytes | None
 ```
 
-- `put` writes `<sha256>.gz` (gzip level 6, `mtime=0`) to `<sha256>.<random>.tmp` and then `os.replace`s it. If the target
+- `put` writes `<sha256>.gz` (gzip level 6, or 1 for more than 1 MiB, which is four times faster; `mtime=0`) to `<sha256>.<random>.tmp` and then `os.replace`s it. If the target
   exists it does nothing. Safe when two requests store the same body at once.
 - `Part` appends to `<exchange_id>.part`, opened unbuffered. **`write` loops until every byte is written**, because a raw
   write on a nearly full disk can return a short count without raising.
@@ -258,17 +262,19 @@ wait for SIGTERM or SIGINT, `gateway.stop()`, return 0.
 so nothing normalises the path before our exact match, and `request.raw_path` is the untouched request target **[src]**.
 
 ```python
-web.Server(self.handle, request_factory=self._make_request, handler_cancellation=True,
-           auto_decompress=False, access_log=None)
+_Server(self, handler_cancellation=True, auto_decompress=False, access_log=None, read_bufsize=65536,
+        max_headers=…, max_field_size=…, max_line_size=…)            # web.Server with our _Protocol
 aiohttp.ClientSession(connector=TCPConnector(force_close=True, limit=0), cookie_jar=DummyCookieJar(),
-           timeout=ClientTimeout(total=None, sock_connect=cfg.connect_timeout, sock_read=cfg.idle_timeout),
+           timeout=ClientTimeout(total=None, sock_connect=cfg.connect_timeout),
            auto_decompress=False, trust_env=False, skip_auto_headers=("User-Agent",), read_bufsize=65536)
 ```
 
 | Setting | Why |
 |---|---|
 | `handler_cancellation=True` | off by default; without it a harness that disconnects during a long silence is noticed only at the next write **[src]** |
-| `request_factory` | the only place that sees malformed HTTP. For unparseable requests aiohttp calls it with method `UNKNOWN` and then sends its own 400 without calling the handler **[src]**. The factory emits `llm.denied` with rule `http_malformed` in that case. It always returns `web.BaseRequest(message, payload, protocol, writer, task, asyncio.get_running_loop())`, as aiohttp's own factory does |
+| `request_factory` | the only place that sees malformed HTTP. For unparseable requests aiohttp calls it with method `UNKNOWN` and then sends its own 400 without calling the handler **[src]**. The factory emits `llm.denied` with rule `http_malformed` in that case. It returns `web.BaseRequest(…)`, as aiohttp's own factory does, but with `/` as the parsed URL: nothing uses it, and reading the host of `http://xn--/` raises. An exception here would end the task that serves the connection and leave the socket open, so every one is caught, logged as `http_malformed`, and closes the connection |
+| `_Protocol`, a subclass of aiohttp's `RequestHandler` | the limits and checks of 3.2 that aiohttp lacks. It uses `_current_request`, `_messages`, `_message_tail` and `_request_in_progress`, which are private: look at them when aiohttp is upgraded |
+| no `sock_read` | aiohttp may let it run out while a slow harness holds us up **[run]**, and starts it only when the request is sent. `_forward` puts `idle_timeout` around each wait instead |
 | `force_close=True` upstream | vLLM closes idle connections after 5 s **[src]**, and aiohttp does not retry a POST that lands on one **[src]**. Reuse would cause random 502s to save under a millisecond on a LAN. Closing is also how vLLM learns that a request was abandoned |
 | `limit=0` | the default of 100 connections would queue subagents silently |
 | `read_bufsize` | the default is 256 KiB per stream **[src]** |
@@ -283,19 +289,22 @@ on any exception.
 3  if "Expect: 100-continue": request.transport.write(b"HTTP/1.1 100 Continue\r\n\r\n")     (web.Server does not)
 4  if the method is not CONNECT and there is a Content-Length or Transfer-Encoding header:
      read the body under asyncio.timeout(body_timeout), chunk by chunk with request.content.readany(),
-     stopping once more than max_body bytes have arrived; keep the first max_body bytes
+     stopping once more than max_body bytes have arrived; keep the first max_body bytes.
+     Every byte counts towards max_held (section 3.4); refuse with `busy` when that is reached
 5  x.ts = time.time()                  # the envelope time: everything in the request existed before it
-6  x.pid, x.pids = owner of the connection (section 3.2)
+6  x.owner = owner of the connection, looked up for this request (section 3.2)
 7  refuse if: kind is None -> route | too large -> body_too_large | a Content-Encoding header -> content_encoding
-8  kind == "models": emit llm.models, return the list
-9  result = policy.check_body(kind, raw, limits, default_model); refuse if it is a Refusal
-10 await asyncio.to_thread(store.put, …) for raw, and for result.forward if there is one
+8  store raw, in a thread
+9  kind == "models": emit llm.models, return the list
+10 result = policy.check_body(kind, raw, limits, default_model), in a thread; refuse if it is a Refusal;
+   store result.forward if there is one
 11 emit llm.request; x.logged = True            # on disk before anything is sent
 12 forward result.forward or raw (section 3.1)
 ```
 
 - **Refuse** means: store the body if there is one, emit `llm.denied`, answer with `error_body` and headers `Content-Type:
-  application/json` and `request-id: <exchange_id>`. After `body_too_large` also force the connection to close.
+  application/json` and `request-id: <exchange_id>`. If the body was not read to its end, also force the connection to
+  close. The denial is a task of its own (`_deny`): it is written even if the harness leaves, and `stop()` waits for it.
 - Routes are refused only after step 4, so that the refused body is in the log.
 - `GET /v1/models` answers `{"object":"list","data":[…],"has_more":false}` in config order. Each entry has `id`, `object:
   "model"`, `type: "model"`, `display_name` (the id) and `created_at: "1970-01-01T00:00:00Z"`, because typed SDKs expect the
@@ -303,8 +312,8 @@ on any exception.
 - **Never read a body for `CONNECT`.** aiohttp gives it a stream that ends only when the connection does **[src]**, so the
   handler would hang.
 - If the harness leaves, or `body_timeout` passes, before step 11: emit `llm.denied` with rule `client_gone` and close the
-  connection. Nothing was forwarded. Any other exception while reading the body means broken framing: refuse with
-  `http_malformed`, 400, and close.
+  connection. Nothing was forwarded. Broken chunked framing is `http_malformed`, 400, and close. aiohttp only queues an
+  error as the next request then, and the reader of the body would wait for the rest; `_Protocol` notices it.
 
 **Version probe.** In `start`, after listening and before `notify_ready`, all endpoints at once: `GET <url>/version` with
 `version_timeout`, at most 64 KiB read, JSON key `version`. Emit one `llm.endpoint` each. A failure is recorded, never fatal:
@@ -319,6 +328,8 @@ a model server may come up later. The gateway must do this itself, because nftab
 | Bug in the policy or before forwarding | 500 `api_error`, `llm.denied` with rule `internal_error`, not forwarded. The process stays up, so the agent cannot use such a bug to end the run |
 | Bug while forwarding | upstream and harness connections closed, `end_reason: gateway_error` |
 | The forwarded body is not on disk | same as the first row: both bodies are stored before `llm.request` is written |
+| Too many connections, or too many body bytes in memory | the new connection is closed, or the request gets 529; both are logged as `busy`. What is already going on continues |
+| An exception in aiohttp's parser or in `make_request` | `llm.denied` with rule `http_malformed`, connection closed |
 | Port owner missing or slow | `pid: null`; the request goes on, as the design says |
 | Started without a run, or with a bad config | exits before listening |
 | Killed | the port is closed; `llm.request` without `llm.response`, plus a `.part`, show what was open |
@@ -363,6 +374,7 @@ The decisions that were not obvious:
 | Check | Accepted | Rule if not |
 |---|---|---|
 | Method, and target up to the first `?`, byte for byte | `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /v1/models` | `route`, 404; the message lists the three |
+| Headers | up to 64, each up to 4,096 bytes; the request line too | `http_malformed`, aiohttp's 400 |
 | Body size | up to 16 MiB | `body_too_large`, 413 |
 | `Content-Encoding` | absent | `content_encoding` |
 
@@ -376,6 +388,7 @@ first**: `json.loads(bytes)` also accepts UTF-16 and UTF-32 **[run]**.
 | Same key twice in any object. Compared after unescaping, so `"a"` and `"\u0061"` are the same key | refused in `object_pairs_hook`; `path` is null, the message names the key | `json_duplicate_key` |
 | `NaN`, `Infinity`, `-Infinity`; a float that overflows, such as `1e999`, which Python turns into `inf` **[run]**; an integer over 4300 digits **[run]** | refused | `json_number` |
 | Nesting so deep that the parser raises `RecursionError` (between 5,000 and 20,000 levels **[run]**), or more than 64 levels inside a free-form value | refused | `json_depth` |
+| More than 2,000,000 opening braces. 16 MiB of nothing but objects would take 800 MB to check **[run]** | refused | `json_size` |
 | Top level is not an object | refused | `field_type` |
 | Lone surrogate escapes such as `"\ud800"` | accepted | – |
 
@@ -393,7 +406,7 @@ levels, walked with an explicit stack.
 ```
 Body(messages)     = {model: S, messages: [Message], system: Content, tools: [Tool], tool_choice: {type, name, disable_parallel_tool_use: S},
                       thinking: Thinking, output_config: {effort: S, format: {type: S, schema: Schema}},
-                      chat_template_kwargs: {enable_thinking, thinking: Bool}, max_tokens, stream, temperature, top_p, top_k: S,
+                      chat_template_kwargs: {enable_thinking, thinking: Bool}, max_tokens, temperature, top_p, top_k: S, stream: Bool,
                       stop_sequences: [S], metadata: {user_id: S}, cache_control: Cache}
 Body(count_tokens) = the same without max_tokens, stream, temperature, top_p, top_k, stop_sequences, metadata, cache_control
 
@@ -406,8 +419,13 @@ Block     = {type: "text", text: S} | {type: "thinking", thinking, signature: S}
 Tool      = {type: absent | null | "custom", name, description, strict: S, input_schema: Schema, cache_control: Cache}
 Thinking  = {type: "enabled", budget_tokens, display: S} | {type, display: S}
 Cache     = {type, ttl: S}
-Schema    = Free, where a string under "$ref", "$dynamicRef" or "$recursiveRef" at any depth starts with "#"
+Schema    = Free, where a string under "$ref", "$dynamicRef" or "$recursiveRef" at any depth starts with "#",
+            and at most 256 Ki characters long as compact JSON (`schema_size`)
 ```
+
+`stream` must be `true`, `false` or `null`: vLLM also reads `1`, `"true"` and `"yes"` as true, and the log would say false.
+Schemas are limited because vLLM compiles them without a time limit. That a smaller schema can also be slow is an accepted
+limit.
 
 In `metadata`, `cache_control` and `chat_template_kwargs` a value of the wrong kind is removed instead of refused.
 
@@ -444,10 +462,11 @@ Applied after the walk, on both routes, in this order:
 |---|---|
 | `route` | 404 `not_found_error` |
 | `body_too_large` | 413 `request_too_large` |
-| `content_encoding`, `json_encoding`, `json_syntax`, `json_duplicate_key`, `json_number`, `json_depth`, `field_type`, `field_refused`, `block_not_allowed`, `tool_not_allowed`, `schema_ref` | 400 `invalid_request_error` |
+| `content_encoding`, `json_encoding`, `json_syntax`, `json_duplicate_key`, `json_number`, `json_depth`, `field_type`, `field_refused`, `block_not_allowed`, `tool_not_allowed`, `schema_ref`, `schema_size`, `json_size` | 400 `invalid_request_error` |
 | `thread` | 400 `invalid_request_error` with the details below |
 | `internal_error` | 500 `api_error` |
-| `http_malformed` | aiohttp's own 400 for the head; our 400 `invalid_request_error` for a body with broken framing |
+| `busy` | 529 `overloaded_error`, after which clients of the Messages API try again; no reply if the connection itself was one too many |
+| `http_malformed` | aiohttp's own 400 for the head; our 400 `invalid_request_error` for a body with broken framing; no reply, status null, for a request that comes before the reply to the last one |
 | `client_gone` | nobody to answer |
 
 The message names the place and what was found, for example `llm-gateway: messages[3].content[0].content[1].type 'image' is
@@ -470,13 +489,13 @@ For `thread`, `details` belongs **inside** `error`. The SDK reads `error.details
 ```
 reason = None; first = None; part = None; resp = None; upstream_status = None
 try:
-    async with session.post(endpoint.url + PATH[kind], data=io.BytesIO(body), allow_redirects=False, headers={
-            "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+    async with session.post(endpoint.url + PATH[kind], data=upload(body), allow_redirects=False, headers={
+            "Content-Type": "application/json", "Content-Length": len(body), "Accept": "application/json, text/event-stream",
             "Accept-Encoding": "identity", "X-Request-Id": x.id}) as up:
         upstream_status = up.status
         resp = web.StreamResponse(status=up.status, headers=kept(up.headers) | {"request-id": x.id})
         await to_client(resp.prepare(request))
-        async for chunk in up.content.iter_any():
+        while chunk := await up.content.readany():     # this wait and the one for the headers: at most idle_timeout
             first = first or time.time()
             part = part or store.open_part(x.id)
             part.write(chunk)                          # disk first
@@ -493,8 +512,8 @@ finally:                            ref, content = part.finish() if part else (N
 
 - `body` is the cleaned body if there is one, else the bytes as received.
 - `PATH` is a constant per kind. Neither the agent's target nor any agent header reaches vLLM.
-- `io.BytesIO`, because aiohttp warns about raw `bytes` over 1 MiB and sends them in one piece **[src]**. It still sets
-  `Content-Length`.
+- `upload` is a generator that yields the body in pieces of 64 KiB. When the last one is sent it releases the body, so that
+  requests which wait for the model take no memory for it.
 - `kept` passes `Content-Type`, `Content-Length`, `Content-Encoding` and `Retry-After`. Everything else is only logged.
 - `to_client` wraps `ConnectionError` as `_ClientGone`. Without it a harness that vanished looks like an upstream failure,
   since aiohttp uses the same exception class on both sides **[src]**.
@@ -519,30 +538,54 @@ What the harness gets when it fails:
 ### 3.2 Harness connections
 
 - **Reuse** is supported: HTTP/1.1 keep-alive, requests on one connection in sequence.
-- **Per connection** state lives in a `WeakKeyDictionary` keyed by `request.transport`. aiohttp's protocol object has
-  `__slots__` and cannot be weakly referenced; asyncio's transport can **[run]**. The value holds the label and the owner,
-  set on the first request:
-  - label `tcp:<peer ip>:<peer port>><local ip>:<local port>#<n>`, where `n` counts connections in this process;
-  - owner from `lookup("tcp", peername, sockname)`. The gateway's port is not redirected, so `sockname` is the original
-    destination. The lookup waits at most 50 ms and happens while the harness waits for its reply, so the socket is still
-    open. Later requests reuse it.
+- **A request that comes before the reply to the last one** ends the connection and what is going on there. aiohttp would
+  queue up to 32 of them and then stop reading, so that it neither notices a reset nor tells vLLM **[run]**. No client of
+  the Messages API does this.
+- **The label**, `tcp:<peer ip>:<peer port>><local ip>:<local port>#<n>`, belongs to the connection. `n` counts connections
+  in this process.
+- **The owner** is looked up for every request, because a connection can be handed to another process, and one failed lookup
+  says nothing about the next request. `lookup("tcp", peername, sockname)`: the gateway's port is not redirected, so
+  `sockname` is the original destination. The lookup waits at most 200 ms and happens while the harness waits for its reply,
+  so the socket is still open. `llm.response` carries the owner that was found for its request.
+- **At most `max_connections`.** One more closes the oldest connection on which no request is going on, because harnesses
+  forget connections they no longer use. If there is none, the new one is closed and logged as `busy`. The firewall's cap of
+  4,096 cannot replace this: the kernel stops counting a connection when it is reset.
 - If the transport is already gone, `conn` and `pid` are null.
 - An owner with one process gives `pid`; with several, `pid=None, pids=[…]`; with none, `pid=None`.
 
 ### 3.3 Backpressure, silence, shutdown
 
 - **Slow client.** `resp.write` waits once asyncio's send buffer passes 64 KiB. While it waits nothing reads from vLLM,
-  aiohttp pauses that socket, and stops the idle timer for it **[src]**. Memory per stream stays at a few hundred KiB,
-  however long the reply.
+  aiohttp pauses that socket, and `idle_timeout` does not run, because it covers only the waits for vLLM. Memory per stream
+  stays at a few hundred KiB, however long the reply.
 - **Silence.** On the owner's server `message_start` came within about 50 ms, before any thinking **[server]**. With a long
   prompt or a full queue it can take much longer, and vLLM has no keep-alive on this route. The gateway adds none.
   `idle_timeout` is 30 minutes.
-- **Harness disconnects.** `handler_cancellation` cancels the handler, `async with` closes the vLLM connection, vLLM cancels
-  the request (`with_cancellation` **[src]**), and `finally` writes the record.
+- **Harness disconnects.** `handler_cancellation` cancels the handler, and `finally` writes the record and closes the vLLM
+  connection, so that vLLM cancels the request (`with_cancellation` **[src]**).
+- **Work on bodies** happens in threads, never on the event loop: four that store, and one each that checks bodies up to
+  1 MiB and larger ones. So one large body is checked at a time, small ones do not wait for it, and streams go on.
 - **Shutdown.** `stop()` sets `_stopping`, stops the site, cancels every handler task in `self._active`, gathers them with
   `return_exceptions=True` so that each writes its `llm.response`, calls `runner.cleanup()` with `shutdown_timeout=1`, and
-  closes the client session. There is no grace period: the supervisor stops the agent before the services, so a stream still
-  open has nobody reading it.
+  closes the client session. It also waits until the bodies of refused and abandoned requests are stored; `max_held` limits
+  how many there can be, so this stays well below the 10 s that systemd gives. A check that is still running is not waited
+  for: `main` leaves with `os._exit(0)` when everything is recorded. There is no grace period: the supervisor stops the agent
+  before the services, so a stream still open has nobody reading it.
+
+### 3.4 Memory and descriptors
+
+An agent decides what arrives here, so the worst case is limited as a whole. All limits are fields of `GatewayConfig`, except
+those on the content of a body, which are constants in `policy.py`.
+
+| What | Limit | At most, about |
+|---|---|---|
+| Request bodies, from their first byte until vLLM has them | `max_held` | 256 MiB |
+| The one large and the one small check that run at a time | `max_body`, `MAX_OBJECTS` | 450 MB |
+| Headers: of the request that is going on and of the next one, not yet complete | `max_connections`, `max_headers`, `max_header_size` | 500 MB |
+| Descriptors: per connection one socket from the harness, one to vLLM, one `.part`, one for the lookup | `max_connections` | 1,100 |
+
+All of it at once came to 1.6 GB on macOS **[run]**. An honest agent stays far below: 100 subagents that send 2 MB each at the
+same moment and then all wait for the model work with these limits **[run]**.
 
 ---
 
@@ -605,7 +648,7 @@ sure it is that this request builds on that exchange:
 | `high` | the complete history matches and nothing else fits |
 | `medium` | strong evidence, but another reading is possible |
 | `low` | a hint in the content; often wrong |
-| `ambiguous` | several exchanges fit equally; all are listed in `candidates`, and `parent` is only the first guess |
+| `ambiguous` | several exchanges fit equally; all are listed in `candidates`. The files say `parent: null`: a guess is never written down as an answer |
 
 Only `kind == "messages"` takes part.
 
@@ -1113,14 +1156,14 @@ Envelope from the contracts, `src: "llm"`. `body` is `{"sha256": hex, "bytes": n
 | `llm.endpoint` | once per endpoint before ready | `name`, `upstream`, `models`, `thinking_budget`, `max_effort`, `version` or null, `error` or null |
 | `llm.request` | accepted, before forwarding. `ts` = body fully read | `exchange_id`, `kind`, `endpoint`, `upstream`, `requested_model` as asked for or null, `model` as forwarded, `stream`, `http` {`method`, `path`, `headers`}, `body` as received, `forwarded_body` or null if it is the same, `removed` {path: count}, `changed` [{`path`, `old`, `new`}], `claimed` or null, and `claimed_invalid` if not empty |
 | `llm.response` | the exchange ended, exactly once per `llm.request`. `ts` = end | `exchange_id`, `status` sent to the harness or null, `upstream_status` or null, `ts_first_byte` or null, `ts_end`, `end_reason`, `headers` from vLLM, `body`, `error` or null: {`type`, `message`} |
-| `llm.denied` | refused, nothing forwarded | `exchange_id`, `kind` or null, `rule`, `path` or null, `message`, `status` or null, `http`, `body`, `body_truncated`, `claimed` or null, and `claimed_invalid` if not empty |
+| `llm.denied` | refused, nothing forwarded | `exchange_id`, `kind` or null, `rule`, `path` or null, `message`, `status` or null if there was no reply, `http`, `body`, `body_truncated`, `claimed` or null, and `claimed_invalid` if not empty |
 | `llm.models` **[D7]** | `GET /v1/models` answered | `exchange_id`, `http`, `status`, `body` (null unless one was sent) |
 
 `end_reason`: `complete`, `client_abort`, `upstream_error`, `upstream_timeout`, `gateway_stop`, `gateway_error`. Offline
 only: `no_response`.
 
-`pid`, `pids` and `conn` are set on every event except `llm.endpoint`. For `http_malformed`, `http` is null and `pid` is
-null, because the factory cannot wait for a lookup.
+`pid`, `pids` and `conn` are set on every event except `llm.endpoint`. They are null where aiohttp gives us no request:
+for `http_malformed`, unless only the body was broken, and for a connection that is refused as `busy`, `http` and `pid` are null.
 
 ---
 
@@ -1206,14 +1249,17 @@ delta. Every split of a fixture at every byte offset neither raises nor reports 
 | Model | an unknown name reaches the endpoint of `EVAL_MODEL`; two stubs with two models each get their own; limits are per endpoint |
 | Delivery | with `pace` 0.2 s, the client receives events spread over time, not in one block |
 | Write-ahead | when the client has the first event, `llm.request`, its body and the `.part` are on disk |
-| Headers | the stub sees exactly our four plus `Host` and `Content-Length`; never the agent's `X-Request-Id`, `X-Vllm-Priority` or any identifying header |
+| Headers | the stub sees exactly our four plus `Host`, `Content-Length` and `Connection: close`; never the agent's `X-Request-Id`, `X-Vllm-Priority` or any identifying header |
 | Routes, by raw socket | `//v1/messages`, `/v1/messages/`, `/v1/%6dessages`, absolute form, `CONNECT`, `HEAD /`, `/metrics`, `/v1/chat/completions`, `/v1/load_lora_adapter`: 404, logged, stub saw nothing. `/v1/messages?x=1` and `/v1/models?limit=1000` work |
 | Malformed HTTP, a TLS hello, a broken chunked body | `http_malformed` |
 | Version probe | `llm.endpoint` with the stub's version; with `error` when nothing listens, and the gateway still starts |
 | Client disconnects during silence and mid-stream | stub records `client_gone` within 1 s; `client_abort`; partial body stored |
 | Every stub fault | status, `end_reason` and truncated body as in 3.1; `error` as the only event under HTTP 200 |
 | `idle_timeout` 0.5 s | 504 before headers, closed connection after |
-| Keep-alive | three requests on one connection: one lookup, one label; a second connection gets another label |
+| Keep-alive | three requests on one connection: one label, three lookups, and each request has the owner found for it; a second connection gets another label |
+| Odd targets, bugs in the parser or the factory, resets with and without queued requests, too many connections | logged, closed, nothing left open, vLLM told; the oldest idle connection gives way |
+| Budget for bodies | 529 beyond it, accepted again later, nothing stays counted; 100 subagents with long histories at once |
+| Large bodies | others are served while they are checked, one at a time; abandoned bodies do not delay the end |
 | Slow client | 20 MB reply, client stops reading: the `.part` stays far below 20 MB, then completes when reading resumes |
 | Fatal | failing log, then failing store: `on_fatal` called, stub saw nothing or no further chunk reached the client |
 | Stop during a stream | `gateway_stop`, returns within 2 s |
@@ -1289,11 +1335,13 @@ fields. Still open:
 
 | Assumption | Where | If wrong |
 |---|---|---|
-| A 50 ms owner lookup on the first request is enough | 8.2 | longer timeout; only the first request on a connection waits |
+| A 200 ms owner lookup per request is enough | 8.2 | longer timeout; every request waits for its own |
+| aiohttp's private fields that `_Protocol` reads keep their meaning | `test_server.py`, at every upgrade | adapt `_Protocol` |
+| The worst case in 3.4 is not higher on Linux | 8.2 | lower `max_connections` or `max_held` |
 | Audit time of a fork is not later than that of the child's exec | 8.2 | widen the tie in `load_processes` |
 | Audit times lag by less than 6 ms | 8.2 | raise `AUDIT_LAG`; more programs become `programs_unsure`, none become wrong |
 | Refusing unknown blocks does not stop ordinary agents | first real use | each refusal names the block; decide per block |
-| Checking bodies on the event loop is tolerable. Ordinary 1 MB histories take a few ms; the worst 16 MiB I could build took about 1.5 s to parse and walk **[run]**, during which other streams wait. Only the agent can cause that, to its own run | L5 | a limit on the number of values in a body |
+| Checking bodies in a thread is tolerable. The worst 16 MiB take 2.5 s **[run]**; Python lets the event loop run in between, and `GET /v1/models` took at most 0.3 s with twelve of them queued **[run]** | L5 | a separate process for checks |
 
 ### Corrections to the documents
 

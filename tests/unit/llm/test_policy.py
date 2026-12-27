@@ -394,10 +394,38 @@ def test_the_limits_are_those_of_the_forwarded_model():
     assert sent["output_config"] == {"effort": "xhigh"}
 
 
-def test_stream_is_reported_only_for_true():
+def test_stream_is_reported_as_the_model_server_reads_it():
     assert check(request(stream=True)).stream is True
-    assert check(request(stream="true")).stream is False
-    assert check(request()).stream is False
+    for body in (request(stream=False), request(stream=None), request()):
+        assert check(body).stream is False
+
+
+@pytest.mark.parametrize("value", [1, 0, 1.0, "true", "yes", "on", "", [], {}])
+def test_stream_must_be_a_boolean(value):
+    """vLLM takes some of these for true. The log would not."""
+    refusal = check(request(stream=value))
+    assert (refusal.rule, refusal.path, refusal.status) == ("field_type", "stream", 400)
+
+
+@pytest.mark.parametrize("place", ["tool", "output format"])
+def test_the_size_of_a_schema(place):
+    def with_size(size):
+        schema = {"description": ""}
+        schema["description"] = "x" * (size - len(json.dumps(schema, separators=(",", ":"))))
+        if place == "tool":
+            return request(tools=[{"name": "a", "input_schema": {}}, {"name": "b", "input_schema": schema}])
+        return request(output_config={"format": {"type": "json_schema", "schema": schema}})
+
+    assert isinstance(check(with_size(256 * 1024)), Accepted)
+    refusal = check(with_size(256 * 1024 + 1))
+    path = "tools[1].input_schema" if place == "tool" else "output_config.format.schema"
+    assert (refusal.rule, refusal.path, refusal.status) == ("schema_size", path, 400)
+
+
+def test_the_number_of_objects():
+    body = json.dumps(request()).encode()
+    many = body[:-1] + b',"x":[' + b"{}," * 2_000_000 + b"0]}"
+    assert check(many).rule == "json_size"
 
 
 # ---- refused ----

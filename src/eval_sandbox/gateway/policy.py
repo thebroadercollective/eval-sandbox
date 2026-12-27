@@ -33,6 +33,8 @@ EXTENSION_FIELDS = frozenset(
     )
 )
 MAX_FREE_DEPTH = 64
+MAX_OBJECTS = 2_000_000  # a body of 16 MiB that is nothing but objects would take 800 MB of memory to check
+MAX_SCHEMA = 256 * 1024  # characters of compact JSON. vLLM compiles schemas, and nothing limits the time that takes
 MAX_REMOVED_PATHS = 100
 HEADER_LIMIT = 8192
 
@@ -42,6 +44,7 @@ _PLAIN_KEY = re.compile(r"[A-Za-z0-9_$-]{1,200}")
 _REPLIES = {  # every other rule is 400 invalid_request_error
     "route": (404, "not_found_error"),
     "body_too_large": (413, "request_too_large"),
+    "busy": (529, "overloaded_error"),  # clients of the Messages API try again
     "internal_error": (500, "api_error"),
 }
 
@@ -152,6 +155,8 @@ def _parse(raw: bytes) -> dict:
         raise _Refuse("json_encoding", (), "the body is not valid UTF-8") from None
     if text.startswith("\ufeff"):
         raise _Refuse("json_encoding", (), "the body starts with a byte order mark")
+    if raw.count(b"{") > MAX_OBJECTS:
+        raise _Refuse("json_size", (), f"the body has more than {MAX_OBJECTS} opening braces")
     try:
         body = json.loads(
             text, object_pairs_hook=_unique_keys, parse_float=_finite_float, parse_constant=_refuse_constant
@@ -300,6 +305,13 @@ def _free(references: bool) -> _Check:
     return check
 
 
+def _schema(removed: dict[str, int], value: Any, path: _Path) -> dict:
+    schema = _free(references=True)(removed, value, path)
+    if len(json.dumps(schema, separators=(",", ":"))) > MAX_SCHEMA:
+        raise _Refuse("schema_size", path, f"is larger than {MAX_SCHEMA} characters")
+    return schema
+
+
 def _found_type(value: Any) -> str:
     return f"'{safe_text(value)}' is not allowed" if isinstance(value, str) else f"must be a string, not {_kind(value)}"
 
@@ -338,7 +350,6 @@ def _thinking(removed: dict[str, int], value: Any, path: _Path) -> dict:
 
 
 _INPUT = _free(references=False)
-_SCHEMA = _free(references=True)
 _CACHE = _ignored(_object({"type": _ignored(_scalar), "ttl": _ignored(_scalar)}))
 _THINKING = _object({"type": _scalar, "display": _scalar})
 _THINKING_ENABLED = _object({"type": _scalar, "budget_tokens": _scalar, "display": _scalar})
@@ -348,7 +359,7 @@ _TOOL = _object(
         "name": _scalar,
         "description": _scalar,
         "strict": _scalar,
-        "input_schema": _SCHEMA,
+        "input_schema": _schema,
         "cache_control": _CACHE,
     }
 )
@@ -373,13 +384,13 @@ _COUNT_TOKENS = {
     "tools": _list(_tool),
     "tool_choice": _object({"type": _scalar, "name": _scalar, "disable_parallel_tool_use": _scalar}),
     "thinking": _thinking,
-    "output_config": _object({"effort": _scalar, "format": _object({"type": _scalar, "schema": _SCHEMA})}),
+    "output_config": _object({"effort": _scalar, "format": _object({"type": _scalar, "schema": _schema})}),
     # vLLM would not ignore other keys: they set any variable that the prompt template reads.
     "chat_template_kwargs": _ignored(_object({"enable_thinking": _ignored(_boolean), "thinking": _ignored(_boolean)})),
 }
 _MESSAGES = _COUNT_TOKENS | {
     "max_tokens": _scalar,
-    "stream": _scalar,
+    "stream": _boolean,  # vLLM also takes 1 or "yes" for true, and the log would say false
     "temperature": _scalar,
     "top_p": _scalar,
     "top_k": _scalar,

@@ -5,7 +5,6 @@ to the harness before that part is on disk. If either cannot be written, the pro
 """
 
 import asyncio
-import io
 import json
 import os
 import signal
@@ -13,27 +12,28 @@ import sys
 import time
 import traceback
 import uuid
-import weakref
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NoReturn
 
 import aiohttp
 from aiohttp import web
-from aiohttp.web_protocol import ERROR
+from aiohttp.web_protocol import ERROR, RequestHandler
+from yarl import URL
 
 from eval_sandbox import portowner, system
 from eval_sandbox.events import EventWriter, format_ts
 from eval_sandbox.gateway import config, policy, stream
-from eval_sandbox.gateway.bodies import BodyStore
+from eval_sandbox.gateway.bodies import LARGE, BodyStore
 from eval_sandbox.gateway.claims import parse_claims
 from eval_sandbox.gateway.config import Endpoint, GatewayConfig
 
 PATHS = {kind: path for (_method, path), kind in policy.ROUTES.items()}
 KEPT_HEADERS = ("Content-Type", "Content-Length", "Content-Encoding", "Retry-After")
 VERSION_BYTES = 64 * 1024
-FRAMING_SECONDS = 0.5  # how often a body that has stopped arriving is checked for broken framing
+READ_BYTES = 64 * 1024  # aiohttp holds up to twice as much of a stream before it stops reading
 ERROR_TAIL = 64 * 1024  # an error event is the last one of a stream
 
 # What the harness gets if no reply had begun.
@@ -60,26 +60,89 @@ class _ClientGone(Exception):
 
 @dataclass
 class _Conn:
-    """A connection from the harness. Requests on it come one after the other."""
+    """A connection from the harness."""
 
     label: str | None = None
     src: tuple[str, int] | None = None
     dst: tuple[str, int] | None = None
-    owner: portowner.Owner | None = None  # None until it has been looked up
 
 
 @dataclass
 class _Exchange:
     conn: _Conn
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    owner: portowner.Owner = portowner.Owner(None, ())
     kind: str | None = None
     http: dict | None = None
     claims: dict = field(default_factory=lambda: {"claimed": None})
     ts: float | None = None  # when the request had been read: everything in it existed before
-    raw: bytes | bytearray = b""
+    raw: bytes | bytearray = b""  # the body as received, then as forwarded, then empty
+    held: int = 0  # the bytes of `raw` that count towards `max_held`
     truncated: bool = False  # `raw` is not the whole body
     body: dict | None = None
     forwarded_body: dict | None = None
+
+
+class _Protocol(RequestHandler):
+    """aiohttp's end of a connection, with what aiohttp leaves unlimited or unnoticed."""
+
+    __slots__ = ("gateway", "conn", "broken")
+
+    def __init__(self, gateway: "Gateway", *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self.gateway = gateway
+        self.conn = _Conn()
+        self.broken = False  # nothing that still arrives can be understood
+
+    @property
+    def idle(self) -> bool:
+        """Whether no request would be lost if this connection were closed now."""
+        open_ = self.transport is not None and not self.transport.is_closing()
+        return open_ and not self._request_in_progress and not self._messages
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        try:
+            super().connection_made(transport)
+        except OSError:  # an option cannot be set, because the connection was reset before it was accepted
+            transport.abort()
+        else:
+            self.gateway.connected(self)
+
+    def data_received(self, data: bytes) -> None:
+        if self.broken:
+            return
+        try:
+            super().data_received(data)
+        except Exception as exc:
+            traceback.print_exception(exc)
+            self.gateway.cut(self, policy.refusal("http_malformed", f"the request cannot be read: {_describe(exc)}"))
+            return
+        request, waiting = self._current_request, len(self._messages)
+        if request is None:
+            too_early = waiting > 1
+        elif request.content.is_eof():
+            too_early = waiting > 0 or bool(self._message_tail)
+        else:
+            too_early = False
+            if waiting:
+                # No request can follow a body that has not ended. This is the error that aiohttp queues when chunked
+                # framing breaks. It does not tell the reader of the body, who would wait for the rest.
+                self.broken = True
+                self._messages.clear()
+                request.content.feed_eof()
+        if too_early:
+            # aiohttp would queue the requests, stop reading when the queue is full, and then not notice a reset. No
+            # client of the Messages API does this.
+            self.gateway.cut(self, policy.refusal("http_malformed", "a request came before the reply to the last one"))
+
+
+class _Server(web.Server):
+    def __init__(self, gateway: "Gateway", **options: Any):
+        super().__init__(gateway.handle, request_factory=gateway.make_request, **options)
+        self._gateway = gateway
+
+    def __call__(self) -> RequestHandler:
+        return _Protocol(self._gateway, self, loop=self._loop, **self._kwargs)
 
 
 def _exit_now(exc: BaseException) -> NoReturn:
@@ -149,10 +212,14 @@ class Gateway:
         self._lookup = lookup
         self._on_fatal = on_fatal
         self._limits = {m: policy.Limits(e.thinking_budget, e.max_effort) for e in cfg.endpoints for m in e.models}
-        # Keyed by transport, because aiohttp's own connection object cannot be weakly referenced.
-        self._conns: weakref.WeakKeyDictionary[asyncio.BaseTransport, _Conn] = weakref.WeakKeyDictionary()
         self._conn_count = 0
+        self._held = 0  # bytes of request bodies in memory
+        # In threads, because work on bodies would hold up every stream. One worker each for small and large bodies: a
+        # check can take seconds and, for a moment, 25 times the memory of the body.
+        self._writers = ThreadPoolExecutor(4)
+        self._small, self._large = ThreadPoolExecutor(1), ThreadPoolExecutor(1)
         self._active: set[asyncio.Task] = set()
+        self._denials: set[asyncio.Task] = set()
         self._stopping = False
         self._dead = False
 
@@ -170,17 +237,20 @@ class Gateway:
             auto_decompress=False,
             trust_env=False,
             skip_auto_headers=("User-Agent",),
-            read_bufsize=65536,
+            read_bufsize=READ_BYTES,
         )
         # Not web.Application: its router would normalise the path before our exact match.
-        web_server = web.Server(
-            self.handle,
-            request_factory=self._make_request,
+        self._server = _Server(
+            self,
             handler_cancellation=True,  # otherwise a harness that leaves during a long silence is not noticed
             auto_decompress=False,
             access_log=None,
+            read_bufsize=READ_BYTES,
+            max_headers=self._cfg.max_headers,
+            max_field_size=self._cfg.max_header_size,
+            max_line_size=self._cfg.max_header_size,
         )
-        self._runner = web.ServerRunner(web_server, shutdown_timeout=1)
+        self._runner = web.ServerRunner(self._server, shutdown_timeout=1)
         await self._runner.setup()
         self._site = web.TCPSite(self._runner, self._cfg.host, self._cfg.port)
         await self._site.start()
@@ -209,12 +279,16 @@ class Gateway:
         await self._runner.cleanup()
         await self._cancel_active()  # requests that arrived meanwhile
         await self._session.close()
+        self._writers.shutdown(cancel_futures=True)  # no half-written file may stay behind
+        for checker in (self._small, self._large):
+            checker.shutdown(wait=False, cancel_futures=True)
 
     async def _cancel_active(self) -> None:
         tasks = list(self._active)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*self._denials, return_exceptions=True)
 
     async def _probe(self, endpoint: Endpoint) -> tuple[str | None, str | None]:
         """The version of a model server, or why it is unknown. A server that is down may still come up later."""
@@ -246,56 +320,119 @@ class Gateway:
             self._on_fatal(exc)
             raise _Fatal from exc
 
-    def _emit(self, event: str, data: dict, conn: _Conn | None = None, ts: float | None = None) -> None:
-        conn = conn or _Conn()
-        owner = conn.owner or portowner.Owner(None, ())
-        self._guard(self._log.emit, event, data, ts=ts, pid=owner.pid, pids=owner.pids, conn=conn.label)
+    def _emit(self, event: str, data: dict, x: _Exchange | None = None, ts: float | None = None) -> None:
+        x = x or _Exchange(_Conn())
+        self._guard(self._log.emit, event, data, ts=ts, pid=x.owner.pid, pids=x.owner.pids, conn=x.conn.label)
 
-    def _deny(self, x: _Exchange, refusal: policy.Refusal) -> None:
-        if x.raw and x.body is None:
-            x.body = self._guard(self._store.put, x.raw)
+    def _emit_denial(self, x: _Exchange, refusal: policy.Refusal, status: int | None) -> None:
         data = {
             "exchange_id": x.id,
             "kind": x.kind,
             "rule": refusal.rule,
             "path": refusal.path,
             "message": refusal.message,
-            "status": None if refusal.rule == "client_gone" else refusal.status,
+            "status": status,
             "http": x.http,
             "body": x.body,
             "body_truncated": x.truncated,
             **x.claims,
         }
-        self._emit("llm.denied", data, x.conn, x.ts)
+        self._emit("llm.denied", data, x, x.ts)
+
+    def _deny(self, x: _Exchange, refusal: policy.Refusal) -> asyncio.Task:
+        """Record a refusal. A task of its own, because it must be finished even if the harness leaves."""
+
+        async def deny() -> None:
+            if x.raw and x.body is None:
+                x.body = await self._store_body(x)
+            self._emit_denial(x, refusal, None if refusal.rule == "client_gone" else refusal.status)
+            self._release(x)
+
+        task = asyncio.create_task(deny())
+        self._denials.add(task)
+        task.add_done_callback(self._denials.discard)
+        return task
+
+    # Bodies in memory. What runs in a thread gets the exchange, not the body: otherwise its place in the queue would
+    # keep the body in memory after the harness has left, when it is no longer counted.
+
+    def _hold(self, x: _Exchange, size: int) -> bool:
+        """Count the body of `x` as `size` bytes. False if that is too much for now."""
+        if size > x.held and self._held + size - x.held > self._cfg.max_held:
+            return False
+        self._held += size - x.held
+        x.held = size
+        return True
+
+    def _release(self, x: _Exchange) -> None:
+        self._held -= x.held
+        x.held, x.raw = 0, b""
+
+    async def _store_body(self, x: _Exchange) -> dict:
+        def store() -> dict:
+            return self._guard(self._store.put, x.raw)
+
+        return await asyncio.get_running_loop().run_in_executor(self._writers, store)
+
+    async def _check_body(self, x: _Exchange) -> policy.Accepted | policy.Refusal:
+        def check() -> policy.Accepted | policy.Refusal:
+            return policy.check_body(x.kind, x.raw, self._limits, self._default_model)
+
+        checker = self._large if len(x.raw) > LARGE else self._small
+        return await asyncio.get_running_loop().run_in_executor(checker, check)
+
+    async def _upload(self, x: _Exchange) -> AsyncIterator[memoryview]:
+        view = memoryview(x.raw)
+        for start in range(0, len(view), READ_BYTES):
+            yield view[start : start + READ_BYTES]
+        self._release(x)  # a reply can take minutes, and hundreds of requests may be waiting for theirs
 
     # Connections and requests
 
-    def _conn(self, transport: asyncio.BaseTransport | None) -> _Conn:
-        if transport is None:
-            return _Conn()
-        conn = self._conns.get(transport)
-        if conn is None:
-            conn = self._conns[transport] = _Conn()
-            src, dst = transport.get_extra_info("peername"), transport.get_extra_info("sockname")
-            if src and dst:
-                self._conn_count += 1
-                conn.src, conn.dst = src[:2], dst[:2]
-                conn.label = f"tcp:{src[0]}:{src[1]}>{dst[0]}:{dst[1]}#{self._conn_count}"
-        return conn
+    def connected(self, protocol: _Protocol) -> None:
+        src, dst = protocol.peername, protocol.sockname
+        if src and dst:
+            self._conn_count += 1
+            label = f"tcp:{src[0]}:{src[1]}>{dst[0]}:{dst[1]}#{self._conn_count}"
+            protocol.conn = _Conn(label, src[:2], dst[:2])
+        connections = self._server.connections
+        if len(connections) > self._cfg.max_connections:
+            # Harnesses may forget connections that they no longer use, so the oldest of those goes first.
+            if idle := next((c for c in connections if c.idle and c is not protocol), None):
+                idle.transport.close()
+            else:
+                self.cut(protocol, policy.refusal("busy", f"{self._cfg.max_connections} connections are in use"))
 
-    def _make_request(self, message, payload, protocol, writer, task) -> web.BaseRequest:
-        """aiohttp answers a request that it cannot parse without calling `handle`. Only this function sees it."""
-        if message is ERROR:
-            conn = _Conn(self._conn(protocol.transport).label)  # no owner: this function cannot wait for a lookup
-            self._deny(_Exchange(conn), policy.refusal("http_malformed", "this is not a valid HTTP request"))
-        return web.BaseRequest(message, payload, protocol, writer, task, asyncio.get_running_loop())
+    def cut(self, protocol: _Protocol, refusal: policy.Refusal) -> None:
+        """Close a connection without a reply, and end what is going on there."""
+        protocol.broken = True
+        self._emit_denial(_Exchange(protocol.conn), refusal, None)
+        if protocol.transport is not None:
+            protocol.transport.abort()
+
+    def make_request(self, message, payload, protocol, writer, task) -> web.BaseRequest:
+        """Called by aiohttp for each request, outside of every `try`: an exception would end the task that serves the
+        connection, and leave it open. Also the only place that sees a request that aiohttp cannot parse, because it
+        answers those itself."""
+        try:
+            if message is ERROR:
+                refusal = policy.refusal("http_malformed", "this is not a valid HTTP request")
+                self._emit_denial(_Exchange(protocol.conn), refusal, refusal.status)
+            else:
+                # Nothing here uses the parsed URL, and reading its host fails for some names.
+                message = message._replace(url=URL("/"))
+            return web.BaseRequest(message, payload, protocol, writer, task, asyncio.get_running_loop())
+        except Exception as exc:
+            traceback.print_exception(exc)
+            self.cut(protocol, policy.refusal("http_malformed", f"the request cannot be read: {_describe(exc)}"))
+            raise asyncio.CancelledError from exc  # ends aiohttp's task for this connection
 
     async def handle(self, request: web.BaseRequest) -> web.StreamResponse:
         task = asyncio.current_task()
         assert task is not None
         self._active.add(task)
         try:
-            return await self._exchange(request, _Exchange(self._conn(request.transport)))
+            return await self._exchange(request, _Exchange(request.protocol.conn))
         except _Fatal:
             if request.transport is not None:
                 request.transport.abort()
@@ -307,10 +444,9 @@ class Gateway:
         try:
             verdict = await self._judge(request, x)
         except _ClientGone as exc:
-            self._deny(x, policy.refusal("client_gone", str(exc)))
-            return _hang_up(request)
+            verdict = policy.refusal("client_gone", str(exc))
         except asyncio.CancelledError:
-            why = "the gateway was stopped" if self._stopping else "the harness closed the connection"
+            why = "the gateway was stopped" if self._stopping else "the connection was closed"
             self._deny(x, policy.refusal("client_gone", why))
             raise
         except Exception as exc:
@@ -318,14 +454,17 @@ class Gateway:
             traceback.print_exception(exc)
             verdict = policy.refusal("internal_error", "internal error, the request was not forwarded")
         if isinstance(verdict, policy.Refusal):
-            self._deny(x, verdict)
+            await asyncio.shield(self._deny(x, verdict))
+            if verdict.rule == "client_gone":
+                return _hang_up(request)
             resp = self._reply(x, verdict.status, policy.error_body(verdict, x.id))
-            if verdict.rule == "body_too_large" or not request.content.is_eof():
+            if x.truncated or not request.content.is_eof():
                 resp.force_close()
             return resp
         if verdict is None:
+            self._release(x)
             data = {"exchange_id": x.id, "http": x.http, "status": 200, "body": x.body}
-            self._emit("llm.models", data, x.conn, x.ts)
+            self._emit("llm.models", data, x, x.ts)
             return self._reply(x, 200, self._model_list())
         return await self._forward(request, x, verdict)
 
@@ -360,19 +499,27 @@ class Gateway:
 
         refusal = await self._read_body(request, x)
         x.ts = time.time()
-        if x.conn.owner is None and x.conn.src:
-            x.conn.owner = await self._lookup("tcp", x.conn.src, x.conn.dst)
+        if x.conn.src:
+            # For each request, because a connection can be handed to another process.
+            x.owner = await self._lookup("tcp", x.conn.src, x.conn.dst)
         refusal = refusal or self._check_head(request, x)
-        if x.raw:
-            x.body = await asyncio.to_thread(self._guard, self._store.put, x.raw)
         if refusal is not None:
             return refusal
+        if x.raw:
+            x.body = await self._store_body(x)
         if x.kind == "models":
             return None
-        verdict = policy.check_body(x.kind, x.raw, self._limits, self._default_model)
-        if isinstance(verdict, policy.Accepted) and verdict.forward is not None:
-            x.forwarded_body = await asyncio.to_thread(self._guard, self._store.put, verdict.forward)
-        return verdict
+        verdict = await self._check_body(x)
+        if isinstance(verdict, policy.Refusal) or verdict.forward is None:
+            return verdict
+        if not self._hold(x, len(verdict.forward)):
+            return self._busy()
+        x.raw = verdict.forward
+        x.forwarded_body = await self._store_body(x)
+        return replace(verdict, forward=None)  # `x.raw` must be the only reference, so that _release frees it
+
+    def _busy(self) -> policy.Refusal:
+        return policy.refusal("busy", "too many large requests at once, try again")
 
     def _check_head(self, request: web.BaseRequest, x: _Exchange) -> policy.Refusal | None:
         # Only after the body was read, so that a refused body is in the record too.
@@ -395,29 +542,22 @@ class Gateway:
         if headers.get("Expect", "").lower() == "100-continue" and request.transport is not None:
             request.transport.write(b"HTTP/1.1 100 Continue\r\n\r\n")  # web.Server does not do it
         x.raw, x.truncated = bytearray(), True
-        clock = asyncio.get_running_loop().time
-        deadline = clock() + self._cfg.body_timeout
-        while len(x.raw) <= self._cfg.max_body:
-            try:
-                async with asyncio.timeout_at(min(deadline, clock() + FRAMING_SECONDS)):
-                    chunk = await request.content.readany()
-            except TimeoutError:
-                # aiohttp does not tell the reader of a body that its chunked framing broke. It only queues an error as
-                # the next request, and no real request can follow a body that has not ended.
-                if request.protocol._messages and not request.content.is_eof():
-                    return policy.refusal("http_malformed", "the framing of the body is broken")
-                if clock() >= deadline:
-                    raise _ClientGone(f"the body did not arrive within {self._cfg.body_timeout:g} s") from None
-                continue
-            except ConnectionError as exc:
-                raise _ClientGone("the harness closed the connection") from exc
-            except Exception as exc:
-                return policy.refusal("http_malformed", f"the body cannot be read: {_describe(exc)}")
-            if not chunk:
-                x.truncated = False
-                break
-            x.raw += chunk
-        x.raw = bytes(x.raw[: self._cfg.max_body])
+        try:
+            async with asyncio.timeout(self._cfg.body_timeout):
+                while len(x.raw) <= self._cfg.max_body and (chunk := await request.content.readany()):
+                    x.raw += chunk
+                    if not self._hold(x, len(x.raw)):
+                        return self._busy()
+        except TimeoutError:
+            raise _ClientGone(f"the body did not arrive within {self._cfg.body_timeout:g} s") from None
+        except ConnectionError as exc:
+            raise _ClientGone("the harness closed the connection") from exc
+        except Exception as exc:
+            return policy.refusal("http_malformed", f"the body cannot be read: {_describe(exc)}")
+        if request.protocol.broken:
+            return policy.refusal("http_malformed", "the framing of the body is broken")
+        x.truncated = len(x.raw) > self._cfg.max_body
+        del x.raw[self._cfg.max_body :]
         return None
 
     # Forwarding
@@ -425,35 +565,21 @@ class Gateway:
     async def _forward(self, request: web.BaseRequest, x: _Exchange, accepted: policy.Accepted) -> web.StreamResponse:
         endpoint = self._cfg.endpoint_for(accepted.model)
         assert endpoint is not None and x.kind is not None
-        url, body = endpoint.url + PATHS[x.kind], io.BytesIO(x.raw if accepted.forward is None else accepted.forward)
         headers = {
             "Content-Type": "application/json",
+            "Content-Length": str(len(x.raw)),
             "Accept": "application/json, text/event-stream",
             "Accept-Encoding": "identity",
             "X-Request-Id": x.id,
         }
-        event = {
-            "exchange_id": x.id,
-            "kind": x.kind,
-            "endpoint": endpoint.name,
-            "upstream": endpoint.address,
-            "requested_model": accepted.requested_model,
-            "model": accepted.model,
-            "stream": accepted.stream,
-            "http": x.http,
-            "body": x.body,
-            "forwarded_body": x.forwarded_body,
-            "removed": accepted.removed,
-            "changed": accepted.changed,
-            **x.claims,
-        }
         up = resp = part = first = reason = detail = failure = None
         status = None  # what the harness gets
-        self._emit("llm.request", event, x.conn, x.ts)
+        self._record_request(x, endpoint, accepted)
         # From here on there must be an llm.response. Nothing may stand between the line above and `try`.
         try:
             async with asyncio.timeout(self._cfg.idle_timeout):
-                up = await self._session.post(url, data=body, allow_redirects=False, headers=headers)
+                url = endpoint.url + PATHS[x.kind]
+                up = await self._session.post(url, data=self._upload(x), allow_redirects=False, headers=headers)
             kept = {name: up.headers[name] for name in KEPT_HEADERS if name in up.headers}
             resp = web.StreamResponse(status=up.status, headers={**kept, "request-id": x.id})
             await _to_client(resp.prepare(request))
@@ -488,6 +614,7 @@ class Gateway:
                 failure = FAILURES[reason]
                 status = failure.status
             self._guard(self._record_response, x, up, part, first, status, reason, detail)
+            self._release(x)
             if up is not None:
                 up.close()
         if reason is None:
@@ -495,6 +622,25 @@ class Gateway:
         if failure is not None:
             return self._reply(x, failure.status, policy.error_body(failure, x.id))
         return _hang_up(request, resp)
+
+    def _record_request(self, x: _Exchange, endpoint: Endpoint, accepted: policy.Accepted) -> None:
+        data = {
+            "exchange_id": x.id,
+            "kind": x.kind,
+            "endpoint": endpoint.name,
+            "upstream": endpoint.address,
+            "requested_model": accepted.requested_model,
+            "model": accepted.model,
+            "stream": accepted.stream,
+            "http": x.http,
+            "body": x.body,
+            "forwarded_body": x.forwarded_body,
+            "removed": accepted.removed,
+            "changed": accepted.changed,
+            **x.claims,
+        }
+        self._emit("llm.request", data, x, x.ts)
+        x.http = None  # up to half a megabyte that nobody needs any more
 
     def _record_response(self, x: _Exchange, up, part, first, status, reason, detail) -> None:
         body, content = self._guard(part.finish) if part else (None, b"")
@@ -516,7 +662,7 @@ class Gateway:
             "body": body,
             "error": error,
         }
-        self._emit("llm.response", data, x.conn, now)
+        self._emit("llm.response", data, x, now)
 
 
 async def serve(cfg: GatewayConfig, default_model: str, run_id: str, run_dir: Path) -> None:
@@ -548,4 +694,4 @@ def main() -> int:
     except (ValueError, OSError) as exc:
         print(f"eval-gateway: {exc}", file=sys.stderr)
         return 2
-    return 0
+    os._exit(0)  # everything is recorded, but a normal exit would wait for a check that is still running in a thread

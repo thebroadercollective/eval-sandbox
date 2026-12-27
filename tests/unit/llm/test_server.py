@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,11 +20,11 @@ from dataclasses import dataclass
 from random import Random
 
 import pytest
-from aiohttp import ClientConnectionResetError
+from aiohttp import ClientConnectionResetError, web_protocol
 
 from eval_sandbox.events import EventWriter
 from eval_sandbox.gateway import server
-from eval_sandbox.gateway.bodies import BodyStore, read_body, read_part
+from eval_sandbox.gateway.bodies import LARGE, BodyStore, read_body, read_part
 from eval_sandbox.portowner import Owner
 from tests.e2e.stub_llm import VERSION, StubServer
 from tests.unit.llm.gateway_thread import PID, GatewayThread, endpoint
@@ -534,6 +535,8 @@ def test_headers_from_the_model_server(start, upstream):
         ("POST", "/v1/../v1/messages"),
         ("POST", "/v1/messages#x"),
         ("POST", "http://127.0.0.1/v1/messages"),
+        ("GET", "http://xn--/"),  # yarl cannot decode the host of this one, nor of the next
+        ("POST", "ws://xn--a-ecp.ru/v1/messages"),
         ("GET", "/v1/messages"),
         ("PUT", "/v1/messages"),
         ("CONNECT", "127.0.0.1:80"),
@@ -602,6 +605,71 @@ def test_body_size(start, stub):
     with Harness(gateway) as harness:  # the reply does not wait for the rest
         harness.sock.sendall(raw_request(b"", "Content-Length: 1000000000") + b"x" * (len(exact) + 1))
         assert harness.answer().status == 413
+
+
+def test_the_size_of_headers(gateway):
+    names = [f"X-{i}: 1" for i in range(61)]  # with X-Tag, Host and Content-Length: 64
+    for headers, status in ((names, 200), ([*names, "X-More: 1"], 400), (["X-Long: " + "x" * 4200], 400)):
+        assert talk(gateway, ask(), *headers).status == status
+
+
+def test_bodies_that_do_not_fit_in_memory_together(start, stub):
+    gateway = start(endpoint(stub.url), max_held=100_000)
+    known = len(stub.records())
+    big = json.dumps(ask(system="x" * 60_000)).encode()
+    with Harness(gateway) as first:
+        first.sock.sendall(raw_request(big)[:-1])  # it waits for the last byte
+        gateway.wait_for(lambda: gateway._gateway._held > 60_000)
+        with Harness(gateway) as second:
+            second.send(big)
+            refused = second.answer()
+        first.sock.sendall(big[-1:])
+        assert first.answer().status == 200
+    assert (refused.status, refused.error["type"]) == (529, "overloaded_error")  # clients try again after this
+    assert refused.headers["Connection"] == "close"
+    denied = record(gateway, refused.id, "llm.denied")
+    assert (denied["rule"], denied["status"], denied["body_truncated"]) == ("busy", 529, True)
+    assert big.startswith(read_body(gateway.bodies, denied["body"]["sha256"]))
+    assert talk(gateway, big).status == 200
+    assert len(stub.records()) - known == 2
+
+    # A body counts only until the model server has it, not while the harness waits for the reply.
+    waiting = [Harness(gateway) for _ in range(3)]
+    for harness in waiting:
+        harness.send(ask("silent", system="x" * 60_000))
+        harness.event("llm.request")
+        gateway.wait_for(lambda: gateway._gateway._held == 0)
+    for harness in waiting:
+        harness.leave()
+
+    # A cleaned body can be larger than the one that was received.
+    grows = '{"model":"m","unknown":1,"messages":[{"role":"user","content":"[script:plain]' + "\u00e9" * 20_000 + '"}]}'
+    grown = talk(gateway, grows.encode())
+    assert (grown.status, record(gateway, grown.id, "llm.denied")["rule"]) == (529, "busy")
+    assert gateway._gateway._held == 0
+
+
+def test_100_subagents_with_long_histories(start):
+    """All of them send more than 1 MiB at the same time, and all wait for the model at the same time."""
+    words = [f"word{i} " for i in range(5000)]
+
+    def history(random):
+        text = "".join(random.choices(words, k=140_000))
+        reply = {"role": "assistant", "content": [{"type": "text", "text": text, "id": "to be removed"}]}
+        return json.dumps(ask("meet", messages=[*ask("meet")["messages"], reply])).encode()
+
+    def subagent(number):
+        body = history(Random(number))
+        with Harness(gateway, 60) as harness:
+            harness.send(body)
+            return harness.answer().status, len(body) > LARGE
+
+    meeting = [{"reply": []}, {"reply": [{"text": "x"}], "barrier": {"name": "all", "count": 100}}]
+    with StubServer([{"version": 1, "scripts": {"meet": meeting}}]) as stub:
+        gateway = start(endpoint(stub.url))
+        answers = together(*(lambda i=i: subagent(i) for i in range(100)))
+    assert answers == [(200, True)] * 100
+    assert gateway.events("llm.denied") == []
 
 
 def test_the_list_of_models(gateway, stub):
@@ -700,19 +768,137 @@ def test_requests_on_one_connection(start, stub):
     gateway.wait_for(lambda: len(gateway.events("llm.response")) == 3)
 
     here = ("127.0.0.1", gateway.port)
-    assert len(gateway.lookups) == 2
-    assert gateway.lookups[0] == ("tcp", address, here)
+    assert gateway.lookups[:3] == [("tcp", address, here)] * 3
+    assert len(gateway.lookups) == 4
     labels = [e["conn"] for e in gateway.events() if e["event"] in ("llm.request", "llm.denied")]
     assert labels[:3] == [f"tcp:127.0.0.1:{address[1]}>127.0.0.1:{gateway.port}#1"] * 3
     assert labels[3].endswith("#2")
 
 
-@pytest.mark.parametrize(("owner", "pid", "pids"), [(Owner(None, ()), None, None), (Owner(None, (7, 8)), None, [7, 8])])
-def test_an_owner_that_is_not_known_for_certain(start, stub, owner, pid, pids):
-    gateway = start(endpoint(stub.url), owner=owner)
+def test_the_owner_is_looked_up_for_each_request(start, stub):
+    """A connection can be handed to another process, and one failed lookup says nothing about the next request."""
+    owners = [Owner(None, ()), Owner(1111, (1111,)), Owner(None, (7, 8)), Owner(2222, (2222,))]
+    gateway = start(endpoint(stub.url), owners=owners)
+    with Harness(gateway) as harness:
+        for body in (ask(), ask(), ask(), b"no json"):
+            harness.send(body)
+            harness.answer()
+        gateway.wait_for(lambda: gateway.events("llm.denied"))
+    found = [(e["event"], e["pid"], e.get("pids")) for e in gateway.events()[1:]]
+    assert found == [
+        ("llm.request", None, None),
+        ("llm.response", None, None),
+        ("llm.request", 1111, None),
+        ("llm.response", 1111, None),
+        ("llm.request", None, [7, 8]),
+        ("llm.response", None, [7, 8]),
+        ("llm.denied", 2222, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "more",
+    [
+        raw_request(method="GET", path="/") * 40,
+        raw_request(b"x" * 1_000_000),
+        b"no http",
+    ],
+    ids=["40 requests", "a large request", "garbage"],
+)
+def test_what_comes_before_the_reply_ends_the_connection(gateway, stub, more):
+    """aiohttp would queue it and stop reading. The model server would then go on for a harness that is long gone."""
+    with Harness(gateway) as harness:
+        harness.send(ask("silent"))
+        request = harness.event("llm.request")
+        with contextlib.suppress(OSError):
+            harness.sock.sendall(more + b"\r\n\r\n")
+        assert harness.closed()
+    exchange_id = request["data"]["exchange_id"]
+    assert record(gateway, exchange_id)["end_reason"] == "client_abort"
+    seen = seen_by(stub, exchange_id)
+    assert (seen["outcome"], seen["t_end"] - seen["t"] < 5) == ("client_gone", True)
+    refused = [e for e in gateway.events("llm.denied") if e["conn"] == request["conn"]]
+    assert [(e["data"]["rule"], e["data"]["status"], e["data"]["http"]) for e in refused] == [
+        ("http_malformed", None, None)
+    ]
+
+
+def test_a_connection_that_is_reset_before_it_is_accepted(start, stub, monkeypatch):
+    """Then macOS refuses to set its options, and aiohttp would never begin to serve it."""
+
+    def refuse(transport):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    gateway = start(endpoint(stub.url))
+    with monkeypatch.context() as patch:
+        patch.setattr(web_protocol, "tcp_keepalive", refuse)
+        with Harness(gateway) as harness:
+            assert harness.closed()
     assert talk(gateway, ask()).status == 200
-    for event in gateway.events()[1:]:
-        assert (event["pid"], event.get("pids")) == (pid, pids)
+
+
+@pytest.mark.parametrize("request_bytes", [raw_request(ask()), raw_request(method="GET", path="/v1/models")])
+def test_requests_sent_in_one_piece(start, stub, request_bytes):
+    gateway = start(endpoint(stub.url))
+    known = len(stub.records())
+    with Harness(gateway) as harness:
+        harness.sock.sendall(request_bytes * 3)
+        assert harness.closed()
+    gateway.wait_for(lambda: gateway.events("llm.denied"))
+    assert "http_malformed" in [e["data"]["rule"] for e in gateway.events("llm.denied")]
+    assert_balanced(gateway)
+    assert len(stub.records()) - known <= 1
+
+
+def test_reset_connections_leave_nothing_behind(start, stub):
+    """Whatever they had sent. With a limit of 4 connections, a few that stay would block the gateway."""
+    gateway = start(endpoint(stub.url), max_connections=4)
+    queue = raw_request(method="GET", path="http://xn--/") + raw_request(method="GET", path="/") * 40
+    for data in [queue, raw_request(ask("silent")) + queue, raw_request(ask("silent")), raw_request()[:-2]] * 5:
+        with Harness(gateway) as harness:
+            with contextlib.suppress(OSError):
+                harness.sock.sendall(data)
+                time.sleep(0.01)
+            harness.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            harness.sock.close()  # with a reset
+    assert talk(gateway, ask()).status == 200
+    gateway.wait_for(lambda: len(gateway.events("llm.response")) == len(gateway.events("llm.request")))
+    assert_balanced(gateway)
+
+
+def test_the_number_of_connections(start, stub):
+    gateway = start(endpoint(stub.url), max_connections=3)
+    with Harness(gateway) as oldest, Harness(gateway) as busy, Harness(gateway) as idle, Harness(gateway) as newest:
+        assert oldest.closed()  # it was idle, and somebody who works needs the place
+        for harness in (busy, idle, newest):
+            harness.send(ask("silent"))
+            harness.event("llm.request")
+        with Harness(gateway) as refused:
+            assert refused.closed()
+        event = gateway.wait_for(lambda: gateway.events("llm.denied"))[0]
+        assert (event["data"]["rule"], event["data"]["status"]) == ("busy", None)
+        assert event["conn"].startswith("tcp:127.0.0.1:")
+        idle.leave()
+        idle_id = idle.event("llm.request")["data"]["exchange_id"]
+        record(gateway, idle_id)
+        assert talk(gateway, ask()).status == 200
+    assert len(gateway.events("llm.denied")) == 1
+
+
+def test_a_bug_while_a_request_is_read(start, stub, monkeypatch, capfd):
+    """Neither of these is inside a `try` of aiohttp. The connection would stay open without anybody serving it."""
+    gateway = start(endpoint(stub.url))
+    for owner, name in ((server.web, "BaseRequest"), (server.RequestHandler, "data_received")):
+        seen = len(gateway.events("llm.denied"))
+        with monkeypatch.context() as patch, Harness(gateway) as harness:
+            patch.setattr(owner, name, lambda *args: 1 / 0)
+            harness.send(ask())
+            assert harness.closed()
+            events = gateway.wait_for(lambda seen=seen: gateway.events("llm.denied")[seen:])
+        assert [e["data"]["rule"] for e in events] == ["http_malformed"]
+        assert "ZeroDivisionError" in events[0]["data"]["message"]
+        assert talk(gateway, ask()).status == 200
+    assert "ZeroDivisionError" in capfd.readouterr().err
 
 
 def test_the_harness_leaves(gateway, stub):
@@ -782,7 +968,7 @@ def test_a_harness_that_vanishes_during_a_write(start, stub, monkeypatch):
 
     gateway = start(endpoint(stub.url))
     monkeypatch.setattr(server.web.StreamResponse, "write", write)
-    answer = talk(gateway, ask())
+    answer = talk(gateway, ask("stalled"))  # a whole reply in one chunk would count as complete
     assert not answer.whole
     response = record(gateway, answer.id)
     assert (response["end_reason"], response["status"], response["error"]) == ("client_abort", 200, None)
@@ -830,7 +1016,7 @@ def test_a_request_that_never_becomes_complete(start, stub):
         data = event["data"]
         assert (data["rule"], data["status"], data["kind"]) == ("client_gone", None, "messages")
         assert (data["body"]["sha256"], data["body_truncated"]) == (sha(body), True)
-    assert "closed the connection" in left["data"]["message"]
+    assert "connection was closed" in left["data"]["message"]
     assert "0.3 s" in slow["data"]["message"]
     assert gateway.events("llm.request") == []
     assert len(stub.records()) == known
@@ -1065,6 +1251,71 @@ def test_a_response_that_cannot_be_recorded_ends_the_process(start, stub, monkey
     assert [type(e) for e in gateway.fatal] == [ZeroDivisionError]
 
 
+# --- Work on bodies ---------------------------------------------------------------------------------------------------
+
+
+def slow(monkeypatch, seconds):
+    """Makes each check take this long. Returns the times and sizes of the checks."""
+    checks, check_body = [], server.policy.check_body
+
+    def check(kind, raw, *rest):
+        begin = time.monotonic()
+        time.sleep(seconds)
+        checks.append((begin, time.monotonic(), len(raw)))
+        return check_body(kind, raw, *rest)
+
+    monkeypatch.setattr(server.policy, "check_body", check)
+    return checks
+
+
+def test_large_bodies_do_not_hold_up_the_others(start, stub, monkeypatch):
+    checks = slow(monkeypatch, 0.3)
+    gateway = start(endpoint(stub.url))
+    large = json.dumps(ask(system="x" * 2_000_000)).encode()
+
+    def others():
+        time.sleep(0.2)  # the large ones are being checked now
+        begin = time.monotonic()
+        assert talk(gateway, method="GET", path="/v1/models").status == 200
+        models = time.monotonic()
+        assert talk(gateway, ask()).status == 200
+        return models - begin, time.monotonic() - models
+
+    *answers, (models, small) = together(*[lambda: talk(gateway, large).status] * 4, others)
+    assert answers == [200] * 4
+    assert models < 0.2
+    assert small < 0.6  # its own check, but none of the large ones
+    begun = sorted(check for check in checks if check[2] > 1_000_000)
+    assert len(begun) == 4
+    assert all(one[1] <= other[0] for one, other in zip(begun, begun[1:], strict=False))  # one at a time
+
+
+def test_unfinished_bodies_do_not_delay_the_end(start, stub, tmp_path):
+    class SlowStore(BodyStore):
+        def put(self, data):
+            time.sleep(0.25)
+            return super().put(data)
+
+    gateway = start(endpoint(stub.url), store=SlowStore(tmp_path / "run0" / "llm-bodies"))
+    harnesses = [Harness(gateway) for _ in range(12)]
+    for i, harness in enumerate(harnesses):
+        harness.send(b"", "Content-Length: 100")
+        harness.sock.sendall(b"half %d" % i)
+    gateway.wait_for(lambda: gateway._gateway._held > 12 * 5)
+    for harness in harnesses:
+        harness.leave()
+    time.sleep(0.05)
+    begin = time.monotonic()
+    assert talk(gateway, method="GET", path="/v1/models").status == 200
+    assert time.monotonic() - begin < 0.2
+    gateway.stop()
+    assert time.monotonic() - begin < 1.5  # one after the other they would take 3 s
+    denied = [e["data"] for e in gateway.events("llm.denied")]
+    assert {d["rule"] for d in denied} == {"client_gone"}
+    assert {read_body(gateway.bodies, d["body"]["sha256"]) for d in denied} == {b"half %d" % i for i in range(12)}
+    assert gateway._gateway._held == 0
+
+
 # --- Life cycle -------------------------------------------------------------------------------------------------------
 
 
@@ -1170,6 +1421,19 @@ def test_the_service_ends_cleanly(tmp_path, stub):
         assert service.events()[0]["run"] == "r1"
 
 
+def test_the_service_does_not_wait_for_a_check(tmp_path, stub):
+    body = b'{"messages":[' + b'{".":0,"/":0,"!":0,"#":0},' * 640_000 + b"0]}"  # takes seconds
+    with Service(tmp_path, stub.url) as service, Harness(service.ready()) as harness:
+        harness.send(body)
+        service.wait_for(lambda: list(service.bodies.glob("*.gz")))
+        time.sleep(0.1)
+        begin = time.monotonic()
+        service.process.send_signal(signal.SIGTERM)
+        assert service.end() == (0, "")
+        assert time.monotonic() - begin < 1
+        assert [e["data"]["rule"] for e in service.events("llm.denied")] == ["client_gone"]
+
+
 def test_a_kill_leaves_the_evidence(tmp_path, stub):
     with Service(tmp_path, stub.url) as service, Harness(service.ready()) as harness:
         harness.send(ask("stalled"))
@@ -1213,7 +1477,10 @@ def test_bad_starts(tmp_path):
         assert "Traceback" not in stderr
 
     def port_in_use(service):
-        return socket.create_server(("127.0.0.1", service.port)).close
+        taken = socket.create_server(("127.0.0.1", 0))
+        text = service.config.read_text()
+        service.config.write_text(text.replace(f":{service.port}", f":{taken.getsockname()[1]}"))
+        return taken.close
 
     def read_only(service):
         service.bodies.chmod(0o500)

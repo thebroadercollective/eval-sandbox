@@ -9,6 +9,8 @@ import tempfile
 from pathlib import Path
 from typing import BinaryIO
 
+LARGE = 1024 * 1024  # bigger bodies are compressed lightly: 4 times faster, and about a quarter larger
+
 
 def _write_all(file: BinaryIO, data: bytes) -> None:
     # A raw write on a nearly full disk can return a short count without raising.
@@ -37,7 +39,7 @@ class BodyStore:
             tmp = self.root / f"{sha}.{secrets.token_hex(8)}.tmp"
             try:
                 with open(tmp, "xb", buffering=0) as file:
-                    _write_all(file, gzip.compress(data, 6, mtime=0))
+                    _write_all(file, gzip.compress(data, 6 if len(data) <= LARGE else 1, mtime=0))
                 os.replace(tmp, target)
             finally:
                 tmp.unlink(missing_ok=True)
