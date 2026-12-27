@@ -219,6 +219,33 @@ def test_clearing_leaves_the_shared_memory_of_others_alone(root: Path) -> None:
     assert (root / "shm/of a service").exists()
 
 
+# --- the raw audit log ------------------------------------------------------------------------------------------------
+
+
+def test_the_kept_files_are_links_to_all_finished_files(
+    run_dir: Path, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audit = root / "audit"
+    audit.mkdir()
+    for name in ("audit.log", "audit.log.1", "audit.log.2"):
+        (audit / name).write_text(name)
+    link, before = os.link, {"audit.log", "audit.log.1", "audit.log.2"}
+
+    def rotate_meanwhile(source: Path, target: Path) -> None:
+        link(source, target)
+        if not (audit / "audit.log.3").exists():
+            for number in (2, 1):
+                (audit / f"audit.log.{number}").rename(audit / f"audit.log.{number + 1}")
+            (audit / "audit.log").rename(audit / "audit.log.1")
+
+    monkeypatch.setattr(os, "link", rotate_meanwhile)
+    for _ in range(2):  # the second time as after an interruption
+        rundir.keep_raw_log(run_dir, audit)
+        kept = list((run_dir / "raw-audit").iterdir())
+        assert {path.read_text() for path in kept} == before and len(kept) == 3
+        assert all(path.stat().st_ino == (audit / path.name).stat().st_ino for path in kept)
+
+
 # --- counting ---------------------------------------------------------------------------------------------------------
 
 

@@ -23,6 +23,7 @@ SHM = "/dev/shm"
 RESERVE = "reserve"
 RESERVE_BYTES = 256 * 1024**2
 LAST_RESERVE = 32 * 1024**2  # what `seal` needs, even for 200,000 files
+RAW_LOG = "raw-audit"
 REMOVE_SECONDS = 900
 
 _RUN_ID = re.compile(r"[0-9]{8}t[0-9]{6}z-[0-9a-f]{4}")
@@ -163,6 +164,33 @@ def clear_agent_dirs() -> list[str]:
 def _remove(*paths: Path) -> None:
     # Not shutil.rmtree: an agent can nest directories deeper than Python can recurse.
     system.run(["rm", "-rf", "--one-file-system", "--", *map(str, paths)], timeout=REMOVE_SECONDS)
+
+
+# --- the raw audit log ------------------------------------------------------------------------------------------------
+
+
+def keep_raw_log(run_dir: Path, audit_dir: Path) -> None:
+    """Link every `audit.log.N` into the run, so that it stays when `run` deletes the rotated files.
+
+    Links need almost no space. `audit.log` itself is left out: auditd is still writing to it.
+    """
+    kept = run_dir / RAW_LOG
+    kept.mkdir(mode=0o700, exist_ok=True)
+    for _ in range(5):
+        for path in kept.iterdir():
+            path.unlink()
+        try:
+            for path in audit_dir.glob("audit.log.*"):
+                os.link(path, kept / path.name)
+        except FileNotFoundError:
+            continue  # auditd was renaming them
+        if _inodes(audit_dir) == _inodes(kept):
+            return
+    raise system.SandboxError(f"{audit_dir} does not come to rest")
+
+
+def _inodes(directory: Path) -> set[int]:
+    return {path.stat().st_ino for path in directory.glob("audit.log.*")}
 
 
 # --- counting ---------------------------------------------------------------------------------------------------------

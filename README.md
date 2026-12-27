@@ -100,6 +100,7 @@ Each run has a directory in `/var/log/eval-sandbox/`:
 | `dns.jsonl` | every DNS query and its answer |
 | `output.log` | what the agent printed |
 | `audit.log`, `shellinput.log` | the raw records behind `host.jsonl` |
+| `raw-audit/` | only if `host.jsonl` could not be completed: the audit log as Ubuntu wrote it |
 | `SHA256SUMS` | hashes of all files, made when the run ended |
 
 - Where the logs cannot settle something, they say so: `null`, `ambiguous` or `unsure`. A `pid` belongs to a process only between its start and its end.

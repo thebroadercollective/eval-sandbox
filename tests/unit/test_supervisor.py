@@ -37,7 +37,8 @@ REQUEST = Request(
     max_runtime_s=14400,
 )
 GIB = 1 << 30
-REAL_REBUILD = service.rebuild
+MIB = 1 << 20
+REAL_RUN, REAL_REBUILD = system.run, supervisor._rebuild
 
 
 class Killed(BaseException):
@@ -85,13 +86,14 @@ class Machine:
         self.serial = 0
         self.auditd_writes = True
         self.auditctl_takes = 0.0
+        self.rotates = True
         self.lost = 5
         self.counters = {"agent_denied": 100, "agent_on_host": 0, "service_denied": 7}
         self.stats = good_stats()
         self.hostlog_hangs = False
         self.dropped: int | None = 0
         self.free = {constants.LOG_ROOT: 10 * GIB, constants.AGENT_DATA: 10 * GIB}
-        self.files = 1_000_000
+        self.files = self.agent_files = 1_000_000
 
         for name in ("var", "run", "shm", "etc", "proc", "cgroup"):
             shutil.rmtree(root / name, ignore_errors=True)
@@ -140,7 +142,9 @@ class Machine:
 
     # commands
 
-    def run(self, argv: Sequence[str], *, check: bool = True, **_: object) -> subprocess.CompletedProcess[str]:
+    def run(self, argv: Sequence[str], *, check: bool = True, **options: object) -> subprocess.CompletedProcess[str]:
+        if argv[0] == sys.executable:
+            return REAL_RUN(argv, check=check, **options)
         self.step(" ".join(argv))
         with self.inside():
             self.progress()
@@ -165,6 +169,10 @@ class Machine:
                 return int(self.system_state != "running"), self.system_state + "\n"
             case ["auditctl", "--signal", "resume"]:
                 self.auditd_writes = self.room() >= supervisor.AUDITD_SUSPENDS
+                return 0, ""
+            case ["auditctl", "--signal", "rotate"]:
+                if self.rotates:
+                    self.rotate()
                 return 0, ""
             case ["auditctl", "-m", text]:
                 self.sleep(self.auditctl_takes)
@@ -273,14 +281,14 @@ class Machine:
 
     @property
     def run_id(self) -> str:
-        return next(line for line in self.audit_log.read_text().splitlines() if " start " in line).split()[-2]
+        return next(line for line in self.raw_log().splitlines() if " start " in line).split()[-2]
 
     @property
     def directory(self) -> Path:
         return Path(constants.LOG_ROOT, self.run_id)
 
     def marked(self, kind: str) -> bool:
-        return f"eval-sandbox {kind} {self.run_id} " in self.audit_log.read_text()
+        return f"eval-sandbox {kind} {self.run_id} " in self.raw_log()
 
     def write(self, name: str, *entries: tuple[str, dict]) -> None:
         log = events.EventWriter(self.directory / f"{name}.jsonl", name, self.run_id)
@@ -293,6 +301,20 @@ class Machine:
             self.serial += 1
             with open(self.audit_log, "a") as file:
                 file.write(line.format(ts=f"{self.now:.3f}", n=self.serial) + "\n")
+
+    def rotated(self) -> list[Path]:
+        """The oldest first."""
+        return sorted(self.audit_log.parent.glob("audit.log.*"), key=lambda path: -int(path.suffix[1:]))
+
+    def raw_log(self) -> str:
+        files = [path for path in self.rotated() if path.stat().st_size < MIB]  # the others are only big
+        return "".join(path.read_text() for path in [*files, self.audit_log])
+
+    def rotate(self) -> None:
+        for path in self.rotated():
+            path.rename(path.with_suffix(f".{int(path.suffix[1:]) + 1}"))
+        self.audit_log.rename(self.audit_log.with_name("audit.log.1"))
+        self.audit_log.touch()
 
     def set_boot(self, name: str) -> None:
         path = Path(system.PROC, "sys/kernel/random/boot_id")
@@ -394,13 +416,17 @@ def new_machine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Mac
     monkeypatch.setattr(rundir, "SHM", str(root / "shm"))
     monkeypatch.setattr(tail, "AUDIT_DIR", Path(constants.LOG_ROOT, "audit"))
     monkeypatch.setattr(system, "run", lambda argv, **options: now["machine"].run(argv, **options))
-    monkeypatch.setattr(subprocess, "Popen", Agent)
+    popen = subprocess.Popen
+    monkeypatch.setattr(
+        subprocess, "Popen", lambda argv, **options: (Agent if argv[0] == "systemd-run" else popen)(argv, **options)
+    )
 
     def statvfs(path: str) -> types.SimpleNamespace:
         machine = now["machine"]
         machine.step("statvfs")
-        free = machine.room() if path == constants.LOG_ROOT else machine.free[path]
-        return types.SimpleNamespace(f_bavail=free // 4096, f_frsize=4096, f_favail=machine.files)
+        logs = path == constants.LOG_ROOT
+        free, files = (machine.room(), machine.files) if logs else (machine.free[path], machine.agent_files)
+        return types.SimpleNamespace(f_bavail=free // 4096, f_frsize=4096, f_favail=files)
 
     def processes_of(*uids: int) -> list[int]:
         now["machine"].step("processes_of")
@@ -415,16 +441,15 @@ def new_machine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Mac
             del now["machine"].processes[pid]
         return found
 
-    def rebuild(run_dir: Path, audit_dir: Path) -> service.Stats:
+    def rebuild(run_dir: Path) -> dict:
         machine = now["machine"]
         machine.step("rebuild")
         with machine.inside():
-            assert audit_dir == machine.audit_log.parent
-            if not machine.audit_log.stat().st_size or run_dir != machine.directory:
-                return service.Stats()
+            if " start " not in machine.raw_log() or run_dir != machine.directory:
+                return dataclasses.asdict(service.Stats())
             (run_dir / "host.jsonl").unlink(missing_ok=True)
             machine.write("host", ("proc.exec", {}))
-            return dataclasses.replace(machine.stats, end_seen=machine.marked("end"))
+            return dataclasses.asdict(dataclasses.replace(machine.stats, end_seen=machine.marked("end")))
 
     monkeypatch.setattr(os, "statvfs", statvfs)
     monkeypatch.setattr(os, "posix_fallocate", lambda fd, _, size: os.ftruncate(fd, size), raising=False)
@@ -435,7 +460,7 @@ def new_machine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Mac
     monkeypatch.setattr(supervisor._Guard, "end", lambda guard: now["machine"].guards.pop(guard, None))
     monkeypatch.setattr(system, "processes_of", processes_of)
     monkeypatch.setattr(system, "kill_uid", kill_uid)
-    monkeypatch.setattr(service, "rebuild", rebuild)
+    monkeypatch.setattr(supervisor, "_rebuild", rebuild)
 
     def make() -> Machine:
         machine = now["machine"] = Machine(root)
@@ -563,6 +588,7 @@ def test_the_summary_of_a_good_run(machine: Machine) -> None:
         "end_marker": True,
         "first_serial": 1,
         "last_serial": 9,
+        "raw_log": None,
     }
     assert summary["paths"] == {"unresolved": 2, "index_conflicts": 0}
     assert summary["shell_input"] == {"lines": 14, "truncated": 0, "lost_events": 0}
@@ -806,9 +832,6 @@ def test_a_service_that_ends_by_itself_without_an_error_is_no_better(machine: Ma
     machine.events_at.append((machine.now + 5, end))
     summary = finish(machine)
     assert (summary["ended_by"], summary["reasons"]) == ("service_failed", [f"service_failed:{unit}"])
-
-
-MIB = 1 << 20
 
 
 def test_an_agent_that_fills_the_volume_is_dead_before_it_is_full(machine: Machine) -> None:
@@ -1279,7 +1302,9 @@ def test_a_host_log_that_cannot_be_completed(machine: Machine) -> None:
 def test_the_zeros_of_a_log_that_nobody_could_read_are_not_shown(
     machine: Machine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(service, "rebuild", lambda *_: service.Stats())  # as if the raw log did not have the run
+    monkeypatch.setattr(
+        supervisor, "_rebuild", lambda _: dataclasses.asdict(service.Stats())
+    )  # it found no start marker
     machine.agent_seconds = 1000
     machine.events_at.append((machine.now + 5, lambda: machine.end("eval-hostlog", "exit-code", 1)))
     summary = finish(machine)
@@ -1289,7 +1314,7 @@ def test_the_zeros_of_a_log_that_nobody_could_read_are_not_shown(
 
 def test_the_real_conversion_fits(machine: Machine, monkeypatch: pytest.MonkeyPatch) -> None:
     """Everything else here uses a stand-in for `rebuild`."""
-    monkeypatch.setattr(service, "rebuild", REAL_REBUILD)
+    monkeypatch.setattr(supervisor, "_rebuild", REAL_REBUILD)
     machine.agent_seconds = 1000
     machine.events_at.append((machine.now + 5, lambda: machine.end("eval-hostlog", "exit-code", 1)))
     summary = finish(machine)
@@ -1298,6 +1323,168 @@ def test_the_real_conversion_fits(machine: Machine, monkeypatch: pytest.MonkeyPa
     assert summary["audit"]["heartbeats_seen"] == summary["audit"]["heartbeats_sent"] == 1
     copy = Path(constants.LOG_ROOT, RUN, "audit.log").read_text()
     assert f"start {RUN}" in copy and f"end {RUN}" in copy
+
+
+def hostlog_dies(machine: Machine) -> None:
+    """After five seconds. By then the raw log says something that nothing else says."""
+
+    def end() -> None:
+        machine.audit("type=PATH msg=audit({ts}:{n}): what only the raw log knows")
+        machine.end("eval-hostlog", "exit-code", 1)
+
+    machine.agent_seconds = 1000
+    machine.events_at.append((machine.now + 5, end))
+
+
+def is_known(directory: str) -> bool:
+    files = [path for path in Path(directory).rglob("*") if path.is_file() and path.stat().st_size < MIB]
+    return any(b"what only the raw log knows" in path.read_bytes() for path in files)
+
+
+@pytest.mark.parametrize(
+    ("error", "why"),
+    [
+        (OSError(28, "No space left on device"), "[Errno 28] No space left on device"),
+        (CommandError(["python"], -9, "", "did not finish within 900 s"), "python did not finish within 900 s"),
+    ],
+)
+def test_the_raw_log_stays_with_a_run_that_it_cannot_be_converted_for(
+    machine: Machine, cfg: config.Config, harness: Harness, error: Exception, why: str
+) -> None:
+    hostlog_dies(machine)
+    machine.events_at.append((machine.now + 4, machine.rotate))  # so some of it is in a rotated file already
+
+    def interfere(label: str) -> None:
+        if label == "rebuild":
+            raise error
+
+    machine.interfere = interfere
+    summary = finish(machine)
+    assert summary["reasons"] == ["service_failed:eval-hostlog", "host_log_missing"]
+    assert summary["audit"]["raw_log"] == {"directory": "raw-audit", "why": why}
+    kept = Path(constants.LOG_ROOT, RUN, "raw-audit")
+    assert sorted(path.name for path in kept.iterdir()) == ["audit.log.1", "audit.log.2"]
+
+    supervisor.start(cfg, harness, [], None, 60)  # deletes the rotated files
+    machine.audit("type=USER msg=audit({ts}:{n}): written later")
+    assert machine.rotated() == [] and is_known(str(kept))
+    sealed(machine)  # the hashes are still right
+
+
+def test_a_run_is_not_sealed_while_only_the_live_log_has_its_records(
+    machine: Machine, cfg: config.Config, harness: Harness
+) -> None:
+    hostlog_dies(machine)
+    machine.rotates = False  # auditd does not answer
+    machine.interfere = lambda label: fail_if(label == "rebuild", label)
+    assert Supervisor(LIMITS, REQUEST).run() == 1
+    machine.rotate()
+    supervisor.start(cfg, harness, [], None, 60)
+    assert rundir.unfinished() and len(machine.rotated()) == 1  # nothing was deleted
+    machine.rotates = True
+    assert supervisor.recover() == RUN
+    assert is_known(str(Path(constants.LOG_ROOT, RUN))) and sealed(machine)["audit"]["raw_log"]
+
+
+def test_no_interruption_loses_the_only_copy(new_machine: Callable[[], Machine]) -> None:
+    def interrupted(at: int | None) -> Machine:
+        machine = new_machine()
+        hostlog_dies(machine)
+        machine.steps = []
+
+        def interfere(label: str) -> None:
+            kill_if(at is not None and len(machine.steps) == at + 1)
+            fail_if(label == "rebuild", label)
+
+        machine.interfere = interfere
+        return machine
+
+    machine = interrupted(None)
+    assert Supervisor(LIMITS, REQUEST).run() == 0
+    begin = machine.steps.index("rebuild")
+    for index in points(machine.steps):
+        if index < begin:
+            continue
+        machine = interrupted(index)
+        run = Supervisor(LIMITS, REQUEST)
+        with pytest.raises(Killed):
+            run.run()
+        close(run)
+        machine.supervisor_dies()
+        machine.interfere = lambda label: fail_if(label == "rebuild", label)
+        supervisor.recover()
+        assert rundir.unfinished() == []
+        tail.delete_rotated(machine.audit_log.parent)
+        machine.audit_log.write_text("")
+        assert is_known(constants.LOG_ROOT), index
+
+
+def test_a_later_success_replaces_what_was_kept(machine: Machine) -> None:
+    hostlog_dies(machine)
+    machine.interfere = lambda label: (fail_if(label == "rebuild", label), kill_if(label == "sync"))
+    with pytest.raises(Killed):
+        Supervisor(LIMITS, REQUEST).run()
+    assert Path(constants.LOG_ROOT, RUN, "raw-audit").exists()
+    machine.supervisor_dies()
+    supervisor.recover()
+    assert sealed(machine)["audit"]["raw_log"] is None
+    assert not Path(constants.LOG_ROOT, RUN, "raw-audit").exists()
+
+
+def test_a_conversion_that_takes_too_long_is_ended(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """With a real process."""
+    monkeypatch.setattr(supervisor, "_REBUILD", "import time\ntime.sleep(60)")
+    monkeypatch.setattr(supervisor, "REBUILD_LIMIT", 0.3)
+    with pytest.raises(CommandError, match="did not finish within 0.3 s"):
+        supervisor._rebuild(tmp_path)
+
+
+def test_a_run_whose_own_log_was_lost_is_still_converted(machine: Machine) -> None:
+    """After a reset of the VM, the last seconds of `run.jsonl` may be missing, and with them `run.mark`."""
+    machine.interfere = lambda label: kill_if("heartbeat" in label)
+    run = Supervisor(LIMITS, REQUEST)
+    with pytest.raises(Killed):
+        run.run()
+    close(run)
+    machine.reset()
+    Path(constants.LOG_ROOT, RUN, "run.jsonl").write_bytes(b"")
+    supervisor.recover()
+    assert "host_log_rebuilt" in sealed(machine)["reasons"]
+
+
+@pytest.mark.parametrize(("backlog", "ended_by"), [(4 * GIB, "exit"), (5 * GIB, "log_space")])
+def test_the_space_that_hostlog_still_needs_counts(machine: Machine, backlog: int, ended_by: str) -> None:
+    """10 GiB are free, and 1 GiB must stay. Each byte that waits needs two: one for the copy, one for its events."""
+
+    def grow() -> None:
+        machine.rotate()
+        machine.free[constants.LOG_ROOT] = 10 * GIB - 1
+        os.truncate(machine.audit_log.with_name("audit.log.1"), backlog)
+        machine.audit("type=USER msg=audit({ts}:{n}): pid=1 uid=0 msg='text=eval-sandbox start " + RUN + " exe='")
+
+    machine.agent_seconds = 20
+    machine.events_at.append((machine.now + 5, grow))
+    assert finish(machine)["ended_by"] == ended_by
+
+
+def test_raw_logs_from_before_the_run_do_not_count(machine: Machine) -> None:
+    old = machine.audit_log.with_name("audit.log.1")  # kept, because an earlier run is not finished
+    old.touch()
+    os.truncate(old, 6 * GIB)
+    assert finish(machine)["ended_by"] == "exit"
+
+
+def test_what_hostlog_has_copied_or_never_needs_does_not_count(machine: Machine) -> None:
+    os.truncate(machine.audit_log, 6 * GIB)  # from before the run
+    run = Supervisor(LIMITS, REQUEST)
+    run.directory.mkdir()
+    (run.directory / "audit.log").touch()
+    run.raw_before = supervisor._raw_bytes()
+    assert not run._is_space_low()
+    os.truncate(machine.audit_log, 11 * GIB)
+    assert run._is_space_low()
+    os.truncate(run.directory / "audit.log", 3 * GIB)
+    assert not run._is_space_low()
 
 
 def test_warnings_about_versions_and_updates(machine: Machine) -> None:
@@ -1511,6 +1698,8 @@ def expected_argv(tty: bool) -> list[str]:
         "RestrictSUIDSGID=yes",
         "RestrictNamespaces=yes",
         "SystemCallArchitectures=native",
+        "SystemCallFilter=~@keyring",
+        "SystemCallErrorNumber=EPERM",
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
         "LimitCORE=0",
         "LimitNOFILE=8192",
@@ -1757,6 +1946,7 @@ REFUSALS: dict[str, tuple[Callable[[Machine], object], str]] = {
     "log volume": (lambda m: m.free.update({constants.LOG_ROOT: (2304 << 20) - 1}), "a run needs 2304 MiB"),
     "agent volume": (lambda m: m.free.update({constants.AGENT_DATA: GIB - 1}), "a run needs 1024 MiB"),
     "files": (lambda m: setattr(m, "files", 39_999), "has room for 39999 files, a run needs 40000"),
+    "agent files": (lambda m: setattr(m, "agent_files", 19_999), "a run needs 20000: delete the homes of old runs"),
     "program": (lambda m: (m.root / "opt/agent").chmod(0o744), "that the agent can execute"),
     "work directory": (lambda m: (m.root / "work").rmdir(), "is not a directory"),
 }

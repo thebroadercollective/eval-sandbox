@@ -13,6 +13,7 @@ import math
 import os
 import re
 import select
+import shutil
 import signal
 import struct
 import subprocess
@@ -48,6 +49,8 @@ AGENT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 AGENT_CGROUP = "/sys/fs/cgroup/system.slice/eval-agent.service"
 AGENT_VOLUME_FREE = 1024**3
 FILES_FREE = 20_000  # a million small requests use up the inodes long before the bytes
+# Bytes that hostlog still writes for each byte of raw audit log: its copy, and events of up to half that size.
+BACKLOG_COST = 2
 AUDITD_SUSPENDS = 64 * 1024**2  # `admin_space_left` in auditd.conf
 OUTPUT_LIMIT = 256 * 1024**2
 OLD_UPDATE_DAYS = 14
@@ -65,6 +68,16 @@ START_LIMIT = 180
 AGENT_STOP_LIMIT = 60
 DRAIN_LIMIT = 15 * 60
 HOSTLOG_STOP_LIMIT = 660  # longer than the unit's own TimeoutStopSec
+REBUILD_LIMIT = 15 * 60
+ROTATE_LIMIT = 10
+
+# In a process of its own, because only that can be ended when it takes too long.
+_REBUILD = """\
+import dataclasses, json, pathlib, sys
+from eval_sandbox.hostlog import service
+stats = service.rebuild(pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]))
+print(json.dumps(dataclasses.asdict(stats)))
+"""
 
 STATUS = {"complete": 0, "incomplete": 3}
 
@@ -281,7 +294,7 @@ def _space_problems(cfg: Config) -> list[str]:
     logs = 2 * cfg.logging.stop_run_free + rundir.RESERVE_BYTES
     for path, needed, files_needed, hint in (
         (constants.LOG_ROOT, logs, 2 * FILES_FREE, "copy old runs elsewhere and delete them"),
-        (constants.AGENT_DATA, AGENT_VOLUME_FREE, 0, "delete the homes of old runs"),
+        (constants.AGENT_DATA, AGENT_VOLUME_FREE, FILES_FREE, "delete the homes of old runs in it"),
     ):
         free, files = _room(path)
         if free < needed:
@@ -377,6 +390,9 @@ def agent_argv(limits: Limits, req: Request, tty_path: str | None) -> list[str]:
         "RestrictSUIDSGID=yes",
         "RestrictNamespaces=yes",
         "SystemCallArchitectures=native",
+        # The kernel keeps a user's keyring between runs. A 32-bit call is still killed: the strictest filter counts.
+        "SystemCallFilter=~@keyring",
+        "SystemCallErrorNumber=EPERM",
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
         "LimitCORE=0",
         "LimitNOFILE=8192",
@@ -496,6 +512,8 @@ class _Run:
         self.lost: int | None = None
         self.packets: dict[str, int] | None = None
         self.stats: dict | None = None
+        self.raw_log: dict[str, str] | None = None  # where the raw audit log was kept, and why
+        self.raw_at_risk = False  # it holds something that the run does not have yet
         self.counted: dict = {}
 
     def note(self, event: str, data: dict, ts: str) -> None:
@@ -580,19 +598,45 @@ class _Run:
         return position
 
     def complete_host_log(self) -> None:
-        """Take over the service's statistics. If it did not get to the end marker, convert the raw log again."""
+        """Take over the service's statistics. If it did not get to the end marker, convert the raw log again.
+
+        If that fails too, for whatever reason, the raw log stays with the run.
+        """
         try:
             stats = json.loads((self.directory / "hostlog-stats.json").read_bytes())
         except (FileNotFoundError, ValueError):
             stats = None
         if stats is None or not stats.get("end_seen"):
-            from eval_sandbox.hostlog import service
-
-            stats = dataclasses.asdict(service.rebuild(self.directory, tail.AUDIT_DIR))
-            if stats["first_serial"] is None:  # then its zeros mean "nothing read", not "nothing wrong"
-                raise SandboxError("the audit log does not hold this run")
+            try:
+                stats = _rebuild(self.directory)
+                if stats["first_serial"] is None:  # then its zeros mean "nothing read", not "nothing wrong"
+                    raise SandboxError("the audit log does not hold this run")
+            except Exception as e:
+                self._keep_raw_log(" ".join(str(e).split())[-300:])  # the cause is at the end of a traceback
+                raise
+            shutil.rmtree(self.directory / rundir.RAW_LOG, ignore_errors=True)  # from an earlier attempt
             self.because("host_log_rebuilt")
         self.stats = stats
+
+    def _keep_raw_log(self, why: str) -> None:
+        """The next run deletes the rotated files, so what only they hold has to go into this one.
+
+        If that fails, this run is not sealed, and then nothing is deleted.
+        """
+        self.raw_at_risk = True
+        if tail.find_marker(tail.AUDIT_DIR, "start", self.run_id) is not None:
+            # auditd must finish its current file: nothing may change any more after it was sealed.
+            live = tail.AUDIT_DIR / "audit.log"
+            before = live.stat().st_ino
+            system.run(["auditctl", "--signal", "rotate"])
+            deadline = time.monotonic() + ROTATE_LIMIT
+            while not live.exists() or live.stat().st_ino == before:
+                if time.monotonic() > deadline:
+                    raise SandboxError("auditd does not begin a new file")
+                time.sleep(POLL)
+            rundir.keep_raw_log(self.directory, tail.AUDIT_DIR)
+            self.raw_log = {"directory": rundir.RAW_LOG, "why": why}
+        self.raw_at_risk = False
 
     # Steps 14 to 17
 
@@ -613,6 +657,8 @@ class _Run:
         try:
             if writers := [unit for unit in WRITERS if _active(unit)]:
                 raise SandboxError(f"still running: {', '.join(writers)}")
+            if self.raw_at_risk:
+                raise SandboxError("the raw audit log could not be kept with the run")
             rundir.seal(self.directory, self.summary())
         except Exception as e:
             self.report(f"cannot be sealed: {type(e).__name__}: {e}")
@@ -703,6 +749,7 @@ class _Run:
                 "end_marker": stats.get("end_seen"),
                 "first_serial": stats.get("first_serial"),
                 "last_serial": stats.get("last_serial"),
+                "raw_log": self.raw_log,
             },
             "paths": {"unresolved": stats.get("unresolved_paths"), "index_conflicts": stats.get("index_conflicts")},
             "shell_input": {
@@ -801,6 +848,7 @@ class Supervisor(_Run):
             "service_failed": _Guard(self._is_unit_down, UNITS_INTERVAL, self._kill_agent, self.report),
         }
         self.unit_killed = False
+        self.raw_before = 0  # bytes of raw audit log that are older than the run
         self.stop_asked = False
         self.served = False  # the services were started, or at least some of them
         self.end_marked = False
@@ -906,6 +954,7 @@ class Supervisor(_Run):
             tail.send_marker(tail.marker("start", self.run_id))
             start = self.await_marker("start", START_MARKER_LIMIT)
         self.raw = tail.Tailer(tail.AUDIT_DIR, start)
+        self.raw_before = _raw_bytes()
 
     def _start_services(self) -> None:
         self.served = True
@@ -996,7 +1045,9 @@ class Supervisor(_Run):
     def _is_space_low(self) -> bool:
         free, files = _room(constants.LOG_ROOT)
         self.least_free = min(free, self.least_free)
-        return free < self.limits.stop_run_free or files < FILES_FREE
+        backlog = _raw_bytes() - self.raw_before - (self.directory / "audit.log").stat().st_size
+        needed = self.limits.stop_run_free + BACKLOG_COST * max(0, backlog)
+        return free < needed or files < FILES_FREE
 
     def _is_unit_down(self) -> bool:
         # systemd stops the agent as well, but gives it ten seconds.
@@ -1131,6 +1182,24 @@ class Supervisor(_Run):
             system.run(["systemctl", "stop", *rest], timeout=HOSTLOG_STOP_LIMIT)
 
 
+def _raw_bytes() -> int:
+    """The size of the raw audit log. By inode, because auditd may be renaming the files."""
+    sizes = {}
+    for entry in os.scandir(tail.AUDIT_DIR):
+        try:
+            found = os.stat(entry.path)
+        except FileNotFoundError:
+            continue
+        sizes[found.st_ino] = found.st_size
+    return sum(sizes.values())
+
+
+def _rebuild(run_dir: Path) -> dict:
+    """`hostlog.service.rebuild` with a time limit. Returns its statistics."""
+    argv = [sys.executable, "-I", "-c", _REBUILD, str(run_dir), str(tail.AUDIT_DIR)]
+    return json.loads(system.run(argv, timeout=REBUILD_LIMIT).stdout)
+
+
 def _describe(pid: int) -> dict:
     """A process of the agent that outlived its unit. It can end at any time, so every part may be missing."""
     process = Path(system.PROC, str(pid))
@@ -1193,10 +1262,10 @@ class _Interrupted(_Run):
         self.because("interrupted")
         self.attempt("summary_partial", self.make_room)
         self._reopen()
-        if self.mark is not None:
-            if self.started.get("boot_id") == _boot_id():
-                self.attempt("end_marker_missing", self._mark_end_once)
-            self.attempt("host_log_missing", self.complete_host_log)
+        if self.mark is not None and self.started.get("boot_id") == _boot_id():
+            self.attempt("end_marker_missing", self._mark_end_once)
+        # Also without `run.mark`: a reset of the VM may have taken the end of `run.jsonl` with it.
+        self.attempt("host_log_missing", self.complete_host_log)
         return self.finish()
 
     def _reopen(self) -> None:

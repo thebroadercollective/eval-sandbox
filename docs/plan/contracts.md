@@ -171,6 +171,8 @@ with these decisions:
 - **When the logs are in danger** (`log_space`, a dead service, `audit_stalled`, `output_failed`, `supervisor_error`, a failed start) the agent is killed with SIGKILL at once; `stop`, the time
   limit and a VM shutdown give it ten seconds. Each run holds a 256 MiB file `reserve` that makes room for the end of the logs. A run needs twice `stop_run_free` plus 256 MiB and
   40,000 inodes free. Below 64 MiB auditd stops writing until `auditctl --signal resume`; such a run gets the reason `log_volume_full`.
+  The space guard counts two bytes for each byte of raw audit log that hostlog has not copied yet. `rebuild` runs in a process of its own for at most 15 minutes; if it fails, the raw files are
+  linked into `<run>/raw-audit/` and `audit.raw_log` in the summary says why. A run whose raw log cannot be kept is not sealed, and then nothing is deleted.
 - **Port owner, as built:** looked up for every request and DNS message, not once per connection; `alookup_many(lookups, timeout)` answers up to 256 with one search. The services wait 200 ms.
   If the kernel replaced the source port, the candidates are the agent's connections to the same destination (site and registry proxies, DNS over TCP).
 - **For I8:** call `supervisor.recover()` while holding `system.lock()`, and only after refusing if a run is active.

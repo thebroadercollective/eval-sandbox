@@ -1108,6 +1108,8 @@ AmbientCapabilities=
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 SystemCallArchitectures=native
+SystemCallFilter=~@keyring
+SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 LimitCORE=0
 LimitNOFILE=8192
@@ -1346,7 +1348,7 @@ def recorded(name, settings=RECORDER):
     for p in (f"StandardOutput=append:{log}", *RECORDER_UNIT.strip().splitlines()):
         argv += ["-p", p]
     started = time.monotonic()
-    sh(*argv, *(f"--setenv={k}={v}" for k, v in settings.items()), "/usr/bin/bpftrace", ON_VM + "/shellinput.bt")
+    sh(*argv, *(f"--setenv={k}={v}" for k, v in settings.items()), "/usr/bin/bpftrace", "-k", ON_VM + "/shellinput.bt")
     while b"\nready\n" not in log.read_bytes():
         assert time.monotonic() < started + 45, "the recorder does not start"
         time.sleep(0.05)

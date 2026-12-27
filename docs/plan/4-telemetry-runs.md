@@ -581,6 +581,7 @@ tracepoint:syscalls:sys_exit_read /@b[tid] != 0/
 
 tracepoint:sched:sched_process_exit /@t[pid] != 0 && pid == tid/
 { printf("exit|%llu|%d\n", nsecs, pid); delete(@t[pid]); }
+// As built, see shellinput.bt: it ignores a null buffer, deletes all keys when a thread ends, writes `exit` for every agent process, and runs with -k.
 
 END { clear(@t); clear(@b); }
 ```
@@ -635,6 +636,8 @@ class InputLines:
   lost piece can never pass as a complete command.
 - **Line ends** are `\n`, `\r` and `\r\n`. A `\r` ends the line at once; a `\n` directly after it is dropped.
 - **A line that never ends** is emitted in pieces of 256 KiB, each marked as cut. All buffers together are limited to 64 MiB; beyond that the oldest is emitted as cut.
+- **After a move back** only bytes that are identical to the last reported ones are skipped, from the start of a line. A line may appear twice, but never be hidden.
+- **`limit`** ends the recording of a program that is no known shell, but it can begin again when one of its threads ends.
 - **End of a process:** an unfinished line is emitted with `end: "exit"`. `limit` emits what is there, or an empty text, with `end: "limit"`.
 - **Editing keys.** A terminal in normal mode edits the line itself and delivers it finished, ended by `\n`. Shells with line editing read each key and see Enter as `\r`. So only a line ended by
   `\r` goes through `apply_keys`: backspace, Ctrl-U, Ctrl-W, and the markers around pasted text are applied. Any other control character, such as an arrow key, Tab or Ctrl-R, cannot be resolved
