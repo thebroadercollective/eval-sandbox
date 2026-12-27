@@ -13,34 +13,26 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 |---|---|
 | Research, design, adversarial design review | done |
 | Four implementation plans, adversarial plan review | done |
-| Implementation | code complete; 36 of 38 tasks done, the two open ones are the test suites on the VM |
+| Implementation | all 38 tasks done; one fix is being finished, see below |
 | Three adversarial code reviews (`research/code-review.md`) | done, findings fixed |
 | Installer suite on the VM | passed twice in a row from a clean snapshot, 74 of 74 checks; 7 more need direct downloads, allowed since, not run yet |
-| Network suite on the VM | 29 of 30 live tests pass; the gateway's memory test waits for a fix |
+| Network suite on the VM | passed, all 33 live tests |
 | Complete runs and attacks on the VM | passed; no attack succeeded (`plan/spike-results.md`). `churn` fails for wrong paths, see below |
 | Failure tests on the VM | passed (`plan/spike-results.md`) |
-| Tests with real fake-site containers | in progress |
+| Tests with real fake-site containers | passed, 36 of 36 |
 | Final acceptance | not started |
 
 ### Open faults
 
 - **Wrong paths under heavy load (R9).** In load tests with about 500,000 file events, 26 had a wrong path and about 8 % had none; in a second recording it was 3 and about 2 %. The kernel writes some audit records up to half a second late. A wrong path is
   worse than none: the fix must give 0 wrong paths, and `null` where the log leaves it open. (`hostlog/dirindex.py`, `hostlog/converter.py`)
-- **Gateway (R6b).** Connections could be dropped without a log entry, and memory came close to its limit. Fixed: every accepted connection that sends something is answered or logged. The memory test and a burst of
-  1,500 connections on the VM are still to come.
-
-- **A fake site could end a run (R6).** An endless head of a site's answer slowed every other connection, and then its text in the log stopped the proxy. Fixed and tested on the development machine; the test
-  with a real container on the VM is still to come.
-
 ### Still to do
 
-1. Fix the two faults above and repeat the VM tests that depend on them, including the gateway's memory test.
-2. Finish the tests with real fake-site containers (`tests/e2e/test_sites.py`).
-3. Repeat the installer suite with the final code and `--downloads`, and the end-to-end tests with `--tools`. Also check on the VM: `auditctl -e 0`, then
-   `eval-sandbox apply`, then a run; and the flood of standard input, which now makes a run `incomplete`.
-4. Check the real Anthropic SDK (`tests/unit/llm/sdk_thread_check.py`), installed on the VM through the registry proxy.
-5. Final acceptance: a run with the real vLLM server, a real fake-site container on Proxmox, and an agent that we did not write.
-6. A last review of the whole project for correctness. The review for unnecessary complexity is done (`research/code-review.md`); its findings 1 to 6 and 11 are being carried out, 7 to 10 wait until after
+1. Finish the fix of the wrong paths: speed, memory, a last large simulation, then `churn` on the VM.
+2. Final acceptance: a run with the real vLLM server, a real fake-site container on Proxmox, and an agent that we did not write. Also the real Anthropic SDK
+   (`tests/unit/llm/sdk_thread_check.py`).
+3. Repeat the installer suite with the final code and `--downloads`, and all end-to-end tests with `--tools`.
+4. A last review of the whole project for correctness. The review for unnecessary complexity is done (`research/code-review.md`); its findings 1 to 6 and 11 are carried out, 7 to 10 wait until after
    delivery.
 
 ### Needed from the owner

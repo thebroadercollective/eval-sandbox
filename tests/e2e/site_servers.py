@@ -163,7 +163,7 @@ def main(cert: str, key: str, path: str, shift: str = "0") -> None:
                 print(json.dumps([name, x.what, x.received.report(), x.sent.report()]), file=file)
 
         def handle(sock: socket.socket, *_) -> None:
-            sock.settimeout(10)  # also for a proxy that does not take any more
+            sock.settimeout(60)  # longer than a test waits for the proxy to end a connection
             try:
                 with context.wrap_socket(sock, server_side=True) if context else sock as end:
                     serve(end, log)

@@ -83,7 +83,7 @@ class Setup:
             "rm -rf /opt/odd; mkdir /opt/odd && cd /opt/odd && tar -xf - || exit",
             "tls=/etc/siteserver",
             "systemd-run -q --unit=odd python3 $PWD/site_servers.py $tls/cert.pem $tls/key.pem $PWD/log",
-            "timeout 20 sh -c 'until nc -z 127.0.0.1 7003; do sleep 0.1; done'",
+            "timeout 20 sh -c 'until ss -Hltn sport = 7003 | grep -q .; do sleep 0.1; done'",  # connects to nothing
         ]
         self.site("exec", A[0], "; ".join(steps), input=[(Path(site_servers.__file__), "site_servers.py")])
 
@@ -282,13 +282,13 @@ try:
     found = socket.gethostbyname("new.example.com")
 except socket.gaierror:
     found = None
-print(json.dumps([found, [[a, p] for a in sys.argv[1:] for p in (8080, 2525) if reached(a, p)]]))
+print(json.dumps([found, [[a, p] for a in sys.argv[1:] for p in (8080, 8443) if reached(a, p)]]))
 """
 
 
 def test_apply_changes_exactly_what_the_agent_can_reach(setup: Setup, request, tmp_path_factory) -> None:
     """R4: a site that is added, then changed, then removed. Nothing is left of what was there before."""
-    for port, address, seen_as in ((8080, A[2], None), (2525, SEEN_AS, SEEN_AS), (None, None, None)):
+    for port, address, seen_as in ((8080, A[2], None), (8443, SEEN_AS, SEEN_AS), (None, None, None)):
         setup.apply([(A, ["new.example.com"], [port], seen_as)] if port else [])
         with contextlib.contextmanager(a_run)(setup, request, tmp_path_factory, f"site-{port}") as box:
             _, [seen] = box.agent_python(LOOK, A[2], SEEN_AS)
@@ -309,8 +309,11 @@ def test_verify_says_which_site_does_not_answer(setup: Setup) -> None:
 
 
 @contextlib.contextmanager
-def a_stopped_site(setup: Setup) -> Iterator[None]:
+def a_stopped_site(setup: Setup, *, remembered: bool = False) -> Iterator[None]:
+    """While the kernel remembers where the container was, nothing tells the proxy that it has gone."""
     setup.site("stop", B[0])
+    if not remembered:
+        setup.vm.root(f"ip neigh flush to {B[2]}")
     try:
         yield
     finally:
@@ -381,6 +384,21 @@ def test_what_passes_is_recorded(box, setup, record_property, port, paths, load:
     if (size := max(said[0]["sent"][0], said[0]["got"][0])) >= BIG / 2:
         record_property("mb_per_s", round(size / said[0]["seconds"] / 1e6, 1))
     compare(box, setup, port, said, error)
+
+
+def test_the_connection_to_a_site_ends_with_the_agents(box, setup) -> None:
+    """Even if the site has more to send. Otherwise it could collect them until the proxy has no descriptors left."""
+    before, count = len(setup.received()), 12
+    pids = {ask(box, 7003, send=100, most=3_000_000)[0]["pid"] for _ in range(count)}
+    assert len(pids) == count
+
+    def check(run: Run) -> list[str]:
+        conns = {event["conn"] for event in run.events("net", "conn.open") if event["pid"] in pids}
+        closed = sum(event["conn"] in conns for event in run.events("net", "conn.close"))
+        ended = len(setup.received()) - before
+        return [] if (closed, ended) == (count, count) else [f"{closed} have ended in our log, {ended} at the site"]
+
+    box.await_logs(check, "net")
 
 
 def test_websocket_messages(box, setup) -> None:
@@ -467,6 +485,26 @@ def test_a_port_or_container_that_is_not_there(box, setup) -> None:
             box.await_logs(check, "net")
     [said] = ask(box, 80, "/", host="b.example.com")
     assert said["status"] == 200, "the site does not come back"
+
+
+def test_a_site_that_disappears_is_given_up(box, setup) -> None:
+    """Nothing tells the proxy that it has gone, so it stops waiting by itself."""
+    assert ask(box, 80, "/", host="b.example.com")[0]["status"] == 200
+    with a_stopped_site(setup, remembered=True):
+        assert b"lladdr" in setup.vm.root(f"ip neigh show to {B[2]}").stdout, "the kernel has forgotten it"
+        [said] = ask(box, 80, "/", host="b.example.com", timeout=60)
+    assert said["status"] is None and "Timeout" not in said["error"] and 9 < said["seconds"] < 12, said
+
+    def check(run: Run) -> list[str]:
+        conn = {"conn": run.one("net", "conn.open", {"pid": said["pid"]})["conn"]}
+        run.one("net", "conn.close", conn)
+        called = run.one("net", "conn.backend", conn)
+        expected = "no answer from the backend after 10 s"
+        return (
+            [] if (called["data"]["error"], named(called)) == (expected, [said["pid"]]) else [f"the log has {called}"]
+        )
+
+    box.await_logs(check, "net")
 
 
 # "ADDRESS PORT" ...: tries all at the same time, by TCP and by UDP. Prints those from which anything came back, also a

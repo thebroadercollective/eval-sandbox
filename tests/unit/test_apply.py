@@ -959,7 +959,7 @@ def test_audit_rules_changed_by_hand_are_loaded_again(vm, interfere):
 )
 def test_what_run_refuses_about_audit_is_repaired_by_apply(vm, damage, problem):
     damage(vm)
-    assert supervisor.check(cfg(), cfg().harness["built"])[0] == [problem]
+    assert supervisor.check(cfg(), cfg().harness["built"])[0] == [f'{problem}: run "eval-sandbox apply"']
     apply.command(check=False)
     assert supervisor.check(cfg(), cfg().harness["built"])[0] == []
 

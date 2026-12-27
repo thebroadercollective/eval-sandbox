@@ -62,6 +62,13 @@ def owners() -> dict[Path, tuple[int, int]]:
     return {}
 
 
+@pytest.fixture(autouse=True)
+def no_test_vm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The settings for a real test VM, which the shell may have, must not change what these tests do."""
+    for name in [name for name in os.environ if name.startswith("EVAL_")]:
+        monkeypatch.delenv(name)
+
+
 @pytest.fixture
 def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owners: dict[Path, tuple[int, int]]) -> Path:
     """An empty system in a temporary directory, to which every path constant points.

@@ -270,9 +270,10 @@ def audit_problems() -> list[str]:
     status = audit_status()
     for name, expected in (("enabled", 1), ("failure", 1), ("backlog_limit", rules.BACKLOG_LIMIT)):
         if status.get(name) != expected:
-            problems.append(f'audit setting "{name}" is {status.get(name)}, expected {expected}')
+            actual = status.get(name)
+            problems.append(f'audit setting "{name}" is {actual}, expected {expected}: run "eval-sandbox apply"')
     if not status.get("pid"):
-        problems.append("auditd is not running")
+        problems.append('auditd is not running: run "eval-sandbox apply"')
     return problems
 
 

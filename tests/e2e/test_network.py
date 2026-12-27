@@ -1242,9 +1242,8 @@ AT_THE_LIMITS = {
     "small": LARGE,  # the largest body for the other checker
     "part": 1 << 20,
     "repeated": 100_000,
-    # The number of each kind, the seconds between two requests, and when they begin. The order matters: when the
-    # largest headers have reached their limit, the gateway accepts no other request that is longer than what is left of
-    # it. And when there is no place left, nothing new gets in. So first about 990 of 1,024 places are taken.
+    # The number of each kind, the seconds between two requests, and when they begin. When there is no place left,
+    # nothing new gets in. So first those come that take memory, on about 990 of 1,024 places.
     "connections": {
         "checked": (4, 0, 0),
         "small": (1, 0.5, 0),
@@ -1282,7 +1281,7 @@ def account_problems(run: Run, load: Mapping, lines: Sequence[Mapping]) -> list[
     `load` is the first line that GREEDY prints, and `lines` are the others."""
     events = [e for e in run.events("llm") if e["event"] in ("llm.request", "llm.denied")]
     # Before that, other connections may have had the same ports.
-    events = [event for event in events if assertions.epoch(event["ts"]) > load["began"]]
+    events = [event for event in events if event["conn"] and assertions.epoch(event["ts"]) > load["began"]]
     if not events or not lines:
         raise Missing("no request was made, or none is in the log")
     ids = {event["data"]["exchange_id"] for event in events}

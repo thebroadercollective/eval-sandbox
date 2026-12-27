@@ -114,6 +114,8 @@ sudo netplan apply
 ip -br addr                    # the new card shows 10.66.0.2/24
 ```
 
+With DHCP, the first card can be without its IPv4 address for a few seconds after `netplan apply`.
+
 Give it no gateway (no `routes`) and no DNS servers. The VM's default route stays on the first card.
 
 A snapshot also holds the VM's hardware, so going back to one from before this step removes the card. To keep a clean

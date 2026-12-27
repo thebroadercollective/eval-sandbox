@@ -144,7 +144,7 @@ Found and fixed there:
 
 ## Network (finished code, 2026-12-27)
 
-`tests/e2e/test_network.py`: 29 of 30 live tests and the `registry` run pass; the gateway's memory test waits for a fix. Measured on the VM (8 GB, kernel 6.8):
+`tests/e2e/test_network.py`: all 33 live tests and the `registry` run pass, the last four with the fixed gateway. Measured on the VM (8 GB, kernel 6.8):
 
 | What | Result |
 |---|---|
@@ -154,6 +154,8 @@ Found and fixed there:
 | 222,000 short connections in 110 s | connection table levels off at 23,000 to 34,000 of 262,144; the slowest new SSH login took 1.0 s |
 | Packages by pip, npm and uv through the registry proxy | all logged; the packets that left the VM match the log |
 | A connection handed to another process | logged under the sender, for a site and for the gateway |
+| The gateway at all its limits at once | peak 1,232 of 2,048 MiB, no request missing in the log |
+| New connections to the gateway at the same moment | 300 and 600: all served, the slowest after 0.3 and 0.6 s. 1,500: 1,024 served, 476 refused and logged |
 
 ## Attacks from inside the sandbox (2026-12-27)
 
@@ -186,3 +188,18 @@ The last one showed that a full volume left no room even for the directory that 
 | systemd cannot set up the agent's unit | incomplete, `agent_start_failed`. Before the fix such a run was complete |
 
 The audit rules cost 12.4 against 6.2 microseconds for each file operation. Ubuntu's weekly `fstrim` leaves the volume images alone, as long as `/etc/fstab` is not empty; `apply` refills them otherwise.
+
+## Real fake-site containers (2026-12-27)
+
+`tests/e2e/test_sites.py` with LXC containers on an isolated bridge of a Proxmox host: 36 of 36 pass.
+
+| What | Result |
+|---|---|
+| A hostile container calls 13 targets on and behind the VM, TCP and UDP | all arrive at the VM's card, none is answered. Forged source addresses were not tried |
+| Names, wildcards, `appears_as`, HTTP and HTTPS | the closest match, 12 of 12 |
+| `apply` adds, changes and removes a site | the agent sees exactly the new state |
+| A site with an endless head | other requests take 0.01 s. Before the fix they waited up to 26 s, and the run ended |
+| A site that is off, silent, slow, or gone while the kernel still remembers it | the agent's connection ends after 9 to 12 s at the latest, the log has the error and the process |
+| 12 floods of raw TCP | 12 ends in the log and 12 at the site |
+| Traffic through the proxy with TLS | 131 to 263 MB/s down, 77 to 212 MB/s up |
+| `proxmox/README.md`, sections 2 and 3, followed by hand | work as written |

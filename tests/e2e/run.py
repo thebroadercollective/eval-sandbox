@@ -16,7 +16,8 @@ the unit tests run during the installation, and each run is collected and checke
 
 Everything goes to build/e2e/<time>/: `results.json`, `timings.json` with the duration of every stage, and one directory
 per run. Exit code 0 means that everything that was planned was done and passed. A skipped test counts as a failure.
-Exit code 3: it passed, but without --tools something was left out. `left out` in `results.json` lists it.
+Exit code 3: it passed, but something was left out, without --tools or without EVAL_SITES. `left out` in `results.json`
+lists it.
 """
 
 import argparse
