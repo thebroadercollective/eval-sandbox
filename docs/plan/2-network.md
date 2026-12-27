@@ -54,6 +54,7 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStartPre=-/usr/sbin/ip link del agt0
 ExecStartPre=-/usr/sbin/ip netns del eval-agent
+ExecStart=/usr/sbin/sysctl -q -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=10
 ExecStart=/usr/sbin/ip netns add eval-agent
 ExecStart=/usr/sbin/ip link add agt0 type veth peer name eth0 netns eval-agent
 ExecStart=/usr/sbin/sysctl -qe -w net.ipv6.conf.agt0.disable_ipv6=1
@@ -796,7 +797,7 @@ Element lists come from the same functions that build the JSON files, so they ca
 ### 9.2 Units
 
 All: `Type=notify` except `eval-netns`, `Restart=no`, `BindsTo=` and `After=eval-netns.service`, `NoNewPrivileges=yes`,
-`EnvironmentFile=/run/eval-sandbox/run.env` (not for portowner), `LimitNOFILE=16384` and in any case more than twice the
+`EnvironmentFile=/run/eval-sandbox/run.env` (not for portowner), `LimitNOFILE=65536` and in any case more than twice the
 `ct count` cap, `OOMPolicy=stop`, `CPUWeight=500` so that a busy agent does not delay lookups.
 
 | Unit | In addition |

@@ -101,7 +101,7 @@ The answers in section 11 of `2-network.md` and section 9 of `3-llm.md` are acce
 
 **Rulings on `1-installer.md` section 7.2:** all proposals are accepted, including number 11: `eval-netns.service` starts with
 `ExecStartPre=/usr/sbin/nft list chain inet eval_sandbox agent_filter`, so nothing starts without our rules. Where plan 1 differs from plan 2 (the
-connection cap) and plan 3 (`LimitNOFILE=16384`, `-I`), plan 1 applies. In `command`, `./` marks a file in the harness directory.
+connection cap) and plan 3 (`LimitNOFILE`, now 65536, and `-I`), plan 1 applies. In `command`, `./` marks a file in the harness directory.
 
 **Rulings on `4-telemetry-runs.md` section 10:** all answers P1 to P19 are accepted. They change other plans as follows; this list wins over the
 text of those plans.

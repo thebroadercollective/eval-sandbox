@@ -234,7 +234,8 @@ The named counters are not rate-limited. Plan 4 reads them with `firewall.counte
   `ct count`, even when the answer is "too many", and removes at most nine stale ones per clock tick [doc: `nft_connlimit.c`, `nf_conncount.c` v6.8].
   With the cap placed first, a flood of refused packets would grow that list in kernel memory without limit and would then block the agent's
   legitimate traffic. A refused first packet never takes a slot in the connection table, so it needs no cap. 4,096 is far below the table size:
-  262,144 above 4 GB of RAM, 65,536 below [doc: `nf_conntrack_core.c` v6.8].
+  262,144 above 4 GB of RAM, 65,536 below [doc: `nf_conntrack_core.c` v6.8]. The cap does not count connections in `TIME_WAIT`, so `eval-netns` shortens that state from 120 to
+  10 seconds; at 2,000 new connections per second they then take at most 20,000 places on each side.
 - **`ct state invalid` is dropped, not refused.** Late packets of a finished redirected connection have no connection entry and so no `dnat` status.
   They would otherwise be logged as attempts to reach a forbidden address.
 - **The window cuts running connections too.** Accepting `established` would let a transfer continue after the window closes. New connections of the
@@ -450,7 +451,7 @@ Type=notify
 Restart=no
 TimeoutStartSec=30
 LimitCORE=0
-LimitNOFILE=16384
+LimitNOFILE=65536
 OOMPolicy=stop
 OOMScoreAdjust=-900
 CPUWeight=500

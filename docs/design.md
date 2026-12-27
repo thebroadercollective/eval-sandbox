@@ -85,7 +85,7 @@ inside it. nftables then controls every path:
 - **`prerouting` filter chain, just after `dstnat`:** for `iifname agt0`, accepts the gateway port and `ct status dnat`,
   then logs (rate-limited), counts (not rate-limited) and rejects the rest. It must be here: without forwarding, a packet
   for an unlisted address is discarded at routing and never reaches the input or forward chain. New connections from
-  `agt0` are capped with `ct count`, so the agent cannot fill the connection table and block the admin's SSH.
+  `agt0` are capped with `ct count`, and closed ones are forgotten after 10 seconds, so the agent cannot fill the connection table and block the admin's SSH.
 - **`input`:** default drop. SSH from `ssh_from`, loopback, replies, DHCP and IPv6 neighbour discovery.
 - **`forward`:** drop everything.
 - **`output`:** default drop. The `agent` uid is rejected and logged first; then replies are accepted, including the
@@ -455,7 +455,8 @@ chain, the agent unit's properties together, gap-free audit serials, and accepta
 3. Subagents that are threads of one process are separable only through the LLM log. When they run identical commands at the same moment, the
    match between tool call and process stays ambiguous, and is reported as such, unless the agent offers identifiers.
 4. An agent that rewrites its whole history on every request defeats automatic linking. Every request is still logged in full.
-5. Enabling registries opens a slow, visible channel out.
+5. Enabling registries opens a channel out. What an agent can choose is the names and versions that it asks for, up to about 550 characters per request and without a limit on
+   the number of requests. The registry's operator receives them, and every request is logged in full.
 6. A rejected UDP packet may have no process id.
 7. Traffic to vLLM is plain HTTP on the LAN unless the owner adds TLS.
 8. amd64 only.

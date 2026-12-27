@@ -18,3 +18,21 @@ forged log lines (60,000 random bodies and hostile headers); a cut reply that lo
 | 7 | medium | A burst of DNS queries is dropped by the kernel and makes the run incomplete | Fix: a queue limited by bytes, a larger receive buffer |
 | 8 | unproven | A very large tool schema can slow the model server for everybody | Schemas are capped at 256 KiB; the rest is an accepted limit |
 | 9 | low | `"stream": 1` is forwarded but logged as false | Fix: refused |
+
+## Site and registry proxies, firewall rules
+
+**Held:** reaching another address, port or registry path (absolute-form requests, foreign Host and SNI, CONNECT, upgrades, h2c, reused connections; 17,700 registry requests);
+ending the run with malformed input (55,000 mutated connections); data that is missing from the log, apart from findings 2 and 3 (99,839 tagged pieces of text).
+
+| # | Severity | Finding | Decision |
+|---|---|---|---|
+| 1 | high | The process is looked up once per connection and reused | Fix: one lookup per request, chunk and message from the agent |
+| 2 | high | A ClientHello reaches a silent site before anything about it is logged | Fix: SNI and ALPN are logged before anything is sent |
+| 3 | medium | The reason phrase of a response is not logged | Fix: `reason` in `http.response` |
+| 4 | low | Two different paths look alike in the log; long messages of `proxy.log` are cut without a mark | Fix |
+| 5 | high | A one-character SNI, or a silent site, leaves connections open for an hour | Fix: cleanup, a deadline for the handshake, a cap in the process |
+| 6 | high | 164 HTTP/2 connections use up all descriptors | Fix: no open file per body; `LimitNOFILE=65536` |
+| 7 | high | One connection can exceed the memory limit | Fix: limits for request heads, WebSocket messages and send buffers |
+| 8 | medium | One small request blocks all others for up to 30 s | Fix: linear instead of quadratic, a limit for the hello |
+| 9 | unproven | Closed connections can fill the kernel's connection table and block SSH | Fix: forgotten after 10 s; to be tried on the VM |
+| 10 | medium | Registry requests carry about 590 freely chosen bytes in their headers, at any rate | Fix: constant headers. The choice of names remains and is documented; no rate limit, because honest installs are bursts too |

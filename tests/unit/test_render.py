@@ -540,6 +540,7 @@ def test_agent_namespace():
     assert not [command for command in service["ExecStart"] if command.startswith("-")]
     netns, host, agent = constants.AGENT_NETNS, constants.HOST_IF, constants.AGENT_IF
     for command in (
+        "/usr/sbin/sysctl -q -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=10",
         f"/usr/sbin/ip netns add {netns}",
         f"/usr/sbin/ip link add {host} type veth peer name {agent} netns {netns}",
         f"/usr/sbin/ip addr add {constants.HOST_IP}/30 dev {host}",
