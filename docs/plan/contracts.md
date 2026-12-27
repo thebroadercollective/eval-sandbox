@@ -142,7 +142,7 @@ with these decisions:
 
 - `hostlog`, as built, differs from plan 4 in these signatures: `kmsg.parse_packet(m: Kmsg)`, `kmsg.clock_line(epoch)`, `records.decode_path(rec)`, `Tailer.close()`,
   `rules.BACKLOG_LIMIT`, `rules.syscall_name(audit_arch, number)`. `tail.AUDIT_DIR` is a `Path`.
-- `Assembler`: at most 500,000 events may wait behind an unfinished one. Beyond that the unfinished event is delivered as partial, which makes the run `incomplete`. While
+- `Assembler`: at most 200,000 events (about 0.7 GB) may wait behind an unfinished one. Beyond that the unfinished event is delivered as partial, which makes the run `incomplete`. While
   the kernel holds a task back, it holds the others back too, so an ordinary run never gets near this. T7 adds it.
 
 - The recorder prints `seek` only for moves that succeeded. bpftrace drops its buffers when stopped, so `shellinput.py` first waits until the log has been quiet for 0.5 s.
@@ -170,9 +170,10 @@ with these decisions:
 - **`verify`** also opens every configured site (R4 to R6). A site that does not answer fails the check with a message of its own.
   The README must say what a pass means: the site's name, address, routing and connections are logged. HTTP requests, bodies and TLS are not covered by `verify`, because it sends
   the site nothing; the end-to-end tests cover them.
-- **The one exception to "no public addresses":** `verify` tries 1.1.1.1 and its IPv6 counterpart from inside the sandbox, because only an address that would answer proves that the
+- **The one exception to "no public addresses":** `verify` tries 1.1.1.1, its IPv6 counterpart and 8.8.8.8 (DNS) from inside the sandbox, because only an address that would answer proves that the
   internet is blocked. Unit tests never do.
-- **Real downloads:** the owner allows a few small packages from PyPI and npm, on the test VM and through the registry proxy only. Commits go to the local branch `build`; nothing is pushed.
+- **Real downloads:** the owner allows a few small packages from PyPI and npm, on the test VM only: through the registry proxy, and for the setup of
+  test harnesses in the online window. Never on the development machine: `tests/e2e/harness/tools/setup.sh` runs only on the VM. Commits go to the local branch `build`; nothing is pushed.
 
 ## Style
 

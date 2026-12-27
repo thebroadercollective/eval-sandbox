@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "about": "The stub's answer to the requests of `eval-sandbox verify`: run.py puts the marker in front of its prompts.",
+  "prompt": "[script:verify.reply]",
+  "scripts": {
+    "verify.reply": [
+      {
+        "reply": [
+          {"thinking": "The tool, once."},
+          {"text": "Reporting."},
+          {"tool": "report", "input": {"word": "ready"}}
+        ]
+      }
+    ]
+  }
+}

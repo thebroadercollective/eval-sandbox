@@ -1,0 +1,81 @@
+# Test configuration. run.py fills in the marks and checks the result before it goes to the VM.
+# The stub servers it names are started by stubnet.sh.
+version = 1
+
+[admin]
+ssh_from = ["@@{ssh_from}"]          # only the machine that runs the tests
+
+[agent]
+memory_max  = "75%"
+max_runtime = "30m"
+disk        = "10G"
+packages    = ["build-essential", "curl", "git", "npm", "python3-venv"]
+
+[[llm]]
+name   = "stub-1"
+url    = "http://10.99.0.10:8000"
+models = ["stub-a"]
+
+[[llm]]
+name            = "stub-2"
+url             = "http://10.99.0.11:8000"
+models          = ["stub-b"]
+thinking_budget = false
+max_effort      = "xhigh"
+
+@@{real_llm}
+
+# Runs the commands that a live test asks for.
+[harness.execd]
+source  = "@@{harness}/execd"
+command = ["python3", "./execd.py"]
+model   = "stub-a"
+
+# The test agent, once per scenario; with and without a terminal.
+[harness.llm]
+source  = "@@{harness}/llm"
+command = ["/bin/sh", "./start.sh"]
+model   = "stub-a"
+
+[harness.llm-tty]
+source  = "@@{harness}/llm"
+command = ["/bin/sh", "./start.sh"]
+model   = "stub-a"
+tty     = true
+
+# The test agent again, next to package managers and packages that were downloaded while the VM was online.
+[harness.tools]
+source  = "@@{harness}/tools"
+setup   = "./setup.sh"
+command = ["/bin/sh", "./start.sh"]
+model   = "stub-a"
+
+[harness.clients]
+source  = "@@{harness}/clients"
+command = ["python3", "./clients.py"]
+model   = "stub-a"
+
+[harness.churn]
+source  = "@@{harness}/churn"
+command = ["python3", "./churn.py"]
+model   = "stub-a"
+
+[[site]]
+name    = "docs"
+hosts   = ["docs.example.com", "*.example.org"]
+address = "10.99.0.20"
+ports   = [22, 80, 443]              # 22: an sshd, where the server speaks first
+
+[[site]]
+name       = "public"
+hosts      = ["public.example.net"]
+address    = "10.99.0.21"
+ports      = [80, 443]
+appears_as = "203.0.113.80"         # reserved for documentation: if the mapping fails, nobody gets the packets
+
+[registries]
+allow = [@@{registries}]
+
+[logging]
+volume_size   = "10G"
+stop_run_free = "1G"
