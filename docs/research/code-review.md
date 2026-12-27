@@ -36,3 +36,24 @@ ending the run with malformed input (55,000 mutated connections); data that is m
 | 8 | medium | One small request blocks all others for up to 30 s | Fix: linear instead of quadratic, a limit for the hello |
 | 9 | unproven | Closed connections can fill the kernel's connection table and block SSH | Fix: forgotten after 10 s; to be tried on the VM |
 | 10 | medium | Registry requests carry about 590 freely chosen bytes in their headers, at any rate | Fix: constant headers. The choice of names remains and is documented; no rate limit, because honest installs are bursts too |
+
+## Host logging and run supervisor
+
+**Held:** forging records through markers, the audit socket, `/dev/kmsg`, process names or stdout; outliving the end of a run; 20,000 random names and arguments (all identical);
+file and process calls without a record, apart from finding 11; ending hostlog with a single event.
+
+| # | Severity | Finding | Decision |
+|---|---|---|---|
+| 1 | high, unproven | With `ptrace` a program can falsify the arguments and shell input that are logged for its children | Fix: `kernel.yama.ptrace_scope=2`. Debuggers do not work for the agent; documented |
+| 2 | high | After one backwards seek, commands that a shell reads are skipped as already reported | Fix: only identical bytes are skipped |
+| 3 | high, unproven | 65,536 short threads switch the shell recorder off without a trace | Fix in the recorder, and failed map updates count as lost input |
+| 4 | medium | Shells that read a script from another descriptor or a variable are not recorded | Documented: the programs, files and connections are logged |
+| 5 | high | Files in a very deep directory fill the log volume with long paths | Fix: no path above 256 levels or 16 KiB |
+| 6 | high | Cheap calls cost hostlog 50 to 150 times more, and `rebuild` has no time limit | Fix: one time budget per run, negative answers are saved, a limit for `rebuild` |
+| 7 | high | hostlog keeps the arguments of killed processes for ever | Fix: arguments are not kept |
+| 8 | high | If hostlog and `rebuild` run out of space, the next run deletes the only copy of the raw log | Fix: the space guard counts the backlog; the raw files stay with the run |
+| 9 | medium, unproven | The kernel keyring can carry notes into the next run | Fix: its calls are refused |
+| 10 | medium | Calls that an agent's own filter only logs are reported as blocked | Fix |
+| 11 | low, unproven | `RENAME_WHITEOUT` leaves a file without a record | Documented |
+| 12 | low | The inodes of the agent volume are not checked before a run | Fix |
+| 13 | low | Tool matching trusts `argv[0]` | Fix: `exe` is shown, and a shell must be one |

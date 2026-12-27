@@ -476,6 +476,10 @@ chain, the agent unit's properties together, gap-free audit serials, and accepta
 18. A file's path can be wrong, not only unknown, if one thread uses a directory while another thread renames or removes it, and the log shows no overlap. In simulations of programs that do
     this all the time it happened to 0.3 % of the paths; programs that wait for their own calls had none among 10 million. Two files or directories of the same name that are
     exchanged in one step (`RENAME_EXCHANGE`) are logged as a rename of the wrong one.
+19. Commands that a shell reads from anywhere but its standard input are not recorded as text: `bash script.sh`, `bash <(curl ...)`, a named pipe, or an environment variable that a
+    command evaluates. The programs they start, the files they touch and their connections are logged, and what `curl` fetched is in the proxy's log.
+20. Debuggers and tracers (`gdb`, `strace`, LeakSanitizer) do not work for the agent: with `ptrace` it could falsify the logged arguments of its programs.
+21. `renameat2` with `RENAME_WHITEOUT` leaves an empty special file under the old name, which the log does not mention.
 
 ## 14. Review outcome
 
