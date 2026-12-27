@@ -24,7 +24,9 @@ HARNESS = "_verify"  # `config` allows no such name
 PYTHON = "/usr/bin/python3"
 BASE_SECONDS = 180
 MODEL_SECONDS = 120  # for each model
-WAITING_MS = 3000  # a connection to a site that is still open after this time was not kept open by the probe
+# A connection to a site that is still open after this time was not kept open by the probe, which stays for 1 s. The run
+# can end less than 3 s after it, before the kernel gives up.
+WAITING_MS = 1500
 
 _MISSING = object()
 

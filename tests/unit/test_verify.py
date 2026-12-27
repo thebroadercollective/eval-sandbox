@@ -631,13 +631,15 @@ def test_a_failed_call_is_blamed_on_the_site_only_if_the_proxy_called_it(visited
     assert why and "Logging works" not in why
 
 
-def test_a_site_that_never_replies_is_not_a_fault_of_the_log(visited, monkeypatch):
+def test_a_site_that_never_replies_is_not_a_fault_of_the_log(visited):
     line, logs, backend = visited[SILENT]
     assert backend == f"{NEVER}:443"
     assert [made["event"] for made in logs["net"]] == ["conn.open", "conn.close"]
-    # Only the time tells that the proxy was still waiting. Here it was well below a second.
-    assert "0 times conn.backend" in site_problem(line, logs)
-    monkeypatch.setattr(verify, "WAITING_MS", 300)
+    # Only the time tells that the proxy was still waiting. The probe stays for 1 s, and on the VM it was 2.75 s.
+    opened, closed = logs["net"]
+    after = {ms: [opened, closed | {"data": closed["data"] | {"duration_ms": ms}}] for ms in (1200, 2750)}
+    assert "0 times conn.backend" in site_problem(line, logs | {"net": after[1200]})
+    logs = logs | {"net": after[2750]}
     why = site_problem(line, logs)
     assert why.startswith(f"the site does not answer at {backend}: no reply in ") and "Logging works" in why
     for name, changed in each_fault(logs):
