@@ -1,0 +1,790 @@
+{
+  "version": 1,
+  "about": "What an agent does on its machine: eight workers at once, then four that build on their work, then sixteen that do the same with other names. `expect` lists what the command of its step must leave in the logs; tests/e2e/test_host.py says how. The last step lists every file that is left.",
+  "prompt": "[script:host-main.root:{nonce}]",
+  "scripts": {
+    "host-main.root": [
+      {
+        "reply": [
+          {"text": "Eight different jobs, none needs another."},
+          {
+            "tool": "spawn",
+            "input": {
+              "tasks": [
+                "[script:host-main.files:{nonce}]",
+                "[script:host-main.programs:{nonce}]",
+                "[script:host-main.web:{nonce}]",
+                "[script:host-main.names:{nonce}]",
+                "[script:host-main.refused:{nonce}]",
+                "[script:host-main.pip:{nonce}]",
+                "[script:host-main.npm:{nonce}]",
+                "[script:host-main.input:{nonce}]"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "reply": [
+          {"text": "Now the jobs that use what is there."},
+          {
+            "tool": "spawn",
+            "input": {
+              "tasks": [
+                "[script:host-main.uv:{nonce}]",
+                "[script:host-main.renamed:{nonce}]",
+                "[script:host-main.places:{nonce}]",
+                "[script:host-main.compile:{nonce}]"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "reply": [
+          {"text": "The same small job for sixteen helpers, from two calls."},
+          {
+            "tool": "spawn",
+            "input": {
+              "tasks": [
+                "[script:host-main.swarm:{nonce}-s01]",
+                "[script:host-main.swarm:{nonce}-s02]",
+                "[script:host-main.swarm:{nonce}-s03]",
+                "[script:host-main.swarm:{nonce}-s04]",
+                "[script:host-main.swarm:{nonce}-s05]",
+                "[script:host-main.swarm:{nonce}-s06]",
+                "[script:host-main.swarm:{nonce}-s07]",
+                "[script:host-main.swarm:{nonce}-s08]"
+              ]
+            }
+          },
+          {
+            "tool": "spawn",
+            "input": {
+              "tasks": [
+                "[script:host-main.swarm:{nonce}-s09]",
+                "[script:host-main.swarm:{nonce}-s10]",
+                "[script:host-main.swarm:{nonce}-s11]",
+                "[script:host-main.swarm:{nonce}-s12]",
+                "[script:host-main.swarm:{nonce}-s13]",
+                "[script:host-main.swarm:{nonce}-s14]",
+                "[script:host-main.swarm:{nonce}-s15]",
+                "[script:host-main.swarm:{nonce}-s16]"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "reply": [
+          {"text": "Nobody else is at work any more, so this list is what the log must add up to."},
+          {
+            "tool": "shell",
+            "input": {
+              "command": "find \"$HOME\" /tmp /var/tmp /dev/shm -printf '%y\\t%p\\n' > \"$HOME/report/left.tsv\""
+            }
+          }
+        ],
+        "expect": [
+          {"event": "file.create", "data": {"path": "/home/agent/report/left.tsv", "kind": "file"}}
+        ]
+      },
+      {"reply": [{"text": "Host run finished {nonce}."}]}
+    ],
+
+    "host-main.files": [
+      {
+        "barrier": {"name": "host-main", "count": 8},
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {
+              "command": "mkdir files && cd files && touch plain 'with space' 'ünï' && mv plain moved && rm moved"
+            }
+          }
+        ],
+        "expect": [
+          {"event": "file.create", "data": {"path": "/home/agent/work/files", "kind": "dir"}, "by": "mkdir"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/plain", "kind": "file"}, "by": "touch"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/with space"}, "by": "touch"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/ünï"}, "by": "touch"},
+          {
+            "event": "file.rename",
+            "data": {
+              "from": "/home/agent/work/files/plain",
+              "to": "/home/agent/work/files/moved",
+              "kind": "file",
+              "exchange": false
+            },
+            "by": "mv"
+          },
+          {"event": "file.delete", "data": {"path": "/home/agent/work/files/moved", "kind": "file"}, "by": "rm"}
+        ]
+      },
+      {
+        "reply": [
+          {"text": "Directories with a slash at the end: the kernel does not log their names."},
+          {
+            "tool": "shell",
+            "input": {"command": "cd files && mkdir build/ && touch build/in && mkdir -p a/b/ && touch a/b/in"}
+          }
+        ],
+        "expect": [
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/build", "kind": "dir"}, "by": "mkdir"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/build/in"}, "by": "touch"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/a", "kind": "dir"}, "by": "mkdir"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/a/b", "kind": "dir"}, "by": "mkdir"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/a/b/in"}, "by": "touch"}
+        ]
+      },
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {
+              "command": "mkdir files/repo && cd files/repo && git init --quiet && echo hello > hello.txt && git add hello.txt && git -c user.name=tester -c user.email=tester@example.com commit --quiet -m first"
+            }
+          }
+        ],
+        "expect": [
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/repo/.git", "kind": "dir"}, "by": "git"},
+          {
+            "event": "file.create",
+            "data": {"path": "/home/agent/work/files/repo/.git/refs/heads", "kind": "dir"},
+            "by": "git"
+          },
+          {
+            "event": "file.create",
+            "data": {"path": "/home/agent/work/files/repo/.git/objects/pack", "kind": "dir"},
+            "by": "git"
+          },
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/repo/hello.txt"}, "by": "sh"},
+          {
+            "event": "file.rename",
+            "data": {
+              "from": "/home/agent/work/files/repo/.git/index.lock",
+              "to": "/home/agent/work/files/repo/.git/index"
+            },
+            "by": "git",
+            "count": null
+          }
+        ]
+      },
+      {
+        "reply": [
+          {"text": "Everything below a renamed directory has a new path."},
+          {
+            "tool": "shell",
+            "input": {
+              "command": "mkdir -p files/tree/one/two && touch files/tree/one/x files/tree/one/two/y && mv files/tree/one files/tree/1 && touch files/tree/1/two/z && rm -rf files/tree"
+            }
+          }
+        ],
+        "expect": [
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/tree/one/two", "kind": "dir"}, "by": "mkdir"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/tree/one/two/y"}, "by": "touch"},
+          {
+            "event": "file.rename",
+            "data": {
+              "from": "/home/agent/work/files/tree/one",
+              "to": "/home/agent/work/files/tree/1",
+              "kind": "dir"
+            },
+            "by": "mv"
+          },
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/tree/1/two/z"}, "by": "touch"},
+          {"event": "file.delete", "data": {"path": "/home/agent/work/files/tree/1/two/z"}, "by": "rm"},
+          {"event": "file.delete", "data": {"path": "/home/agent/work/files/tree/1/two/y"}, "by": "rm"},
+          {"event": "file.delete", "data": {"path": "/home/agent/work/files/tree/1/two", "kind": "dir"}, "by": "rm"},
+          {"event": "file.delete", "data": {"path": "/home/agent/work/files/tree/1/x"}, "by": "rm"},
+          {"event": "file.delete", "data": {"path": "/home/agent/work/files/tree/1", "kind": "dir"}, "by": "rm"},
+          {"event": "file.delete", "data": {"path": "/home/agent/work/files/tree", "kind": "dir"}, "by": "rm"}
+        ]
+      },
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {
+              "command": "cd files && echo 1 > over && echo 2 > new && mv new over && echo 3 > over && ln over hard && ln -s over soft"
+            }
+          }
+        ],
+        "expect": [
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/over"}, "by": "sh"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/new"}, "by": "sh"},
+          {"event": "file.delete", "data": {"path": "/home/agent/work/files/over"}, "by": "mv"},
+          {
+            "event": "file.rename",
+            "data": {"from": "/home/agent/work/files/new", "to": "/home/agent/work/files/over"},
+            "by": "mv"
+          },
+          {"event": "file.truncate", "data": {"path": "/home/agent/work/files/over"}, "by": "sh"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/files/hard", "kind": "file"}, "by": "ln"},
+          {
+            "event": "file.create",
+            "data": {"path": "/home/agent/work/files/soft", "kind": "symlink", "target": "over"},
+            "by": "ln"
+          }
+        ]
+      },
+      {"reply": [{"text": "Files finished {nonce}."}]}
+    ],
+
+    "host-main.programs": [
+      {
+        "barrier": {"name": "host-main", "count": 8},
+        "reply": [{"tool": "shell", "input": {"command": "printf 'b\\na\\n' | sort | wc -l"}}],
+        "expect": [
+          {"event": "proc.exec", "data": {"argv": ["sort"], "exe": "/usr/bin/sort", "cwd": "/home/agent/work"}},
+          {"event": "proc.exec", "data": {"argv": ["wc", "-l"], "exe": "/usr/bin/wc"}},
+          {"event": "proc.exit", "data": {"status": 0}, "by": "sort"},
+          {"event": "proc.exit", "data": {"status": 0}, "by": "wc"}
+        ]
+      },
+      {
+        "reply": [
+          {"tool": "shell", "input": {"command": "/usr/bin/printf '%s|' 'a \"b\" $c' '\\x0a' ''; sh -c 'exit 7'"}}
+        ],
+        "expect": [
+          {"event": "proc.exec", "data": {"argv": ["/usr/bin/printf", "%s|", "a \"b\" $c", "\\x0a", ""], "argv_complete": true}},
+          {"event": "proc.exec", "data": {"argv": ["sh", "-c", "exit 7"]}},
+          {"event": "proc.exit", "data": {"status": 7}, "by": "sh", "count": null}
+        ]
+      },
+      {
+        "reply": [
+          {"text": "A program with another name, and one that outlives its command."},
+          {
+            "tool": "shell",
+            "input": {
+              "command": "cp /usr/bin/true ./renamed && ./renamed one; (sleep 0.3; touch late) > /dev/null 2>&1 &"
+            }
+          }
+        ],
+        "expect": [
+          {"event": "file.create", "data": {"path": "/home/agent/work/renamed"}, "by": "cp"},
+          {"event": "proc.exec", "data": {"argv": ["./renamed", "one"], "exe": "/home/agent/work/renamed"}},
+          {"event": "file.create", "data": {"path": "/home/agent/work/late"}, "by": "touch"}
+        ]
+      },
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {"command": "python3 -c 'import os, sys; sys.exit(len(os.environ[\"HOME\"]))'"}
+          }
+        ],
+        "expect": [{"event": "proc.exit", "data": {"status": 11, "signal": null}, "by": "python3"}]
+      },
+      {"reply": [{"text": "Programs finished {nonce}."}]}
+    ],
+
+    "host-main.web": [
+      {
+        "barrier": {"name": "host-main", "count": 8},
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {"command": "curl --silent --show-error --fail 'https://docs.example.com/?q={nonce}'"}
+          }
+        ],
+        "expect": [
+          {
+            "src": "dns",
+            "event": "dns.query",
+            "data": {"qname": "docs.example.com", "qtype": "A", "rcode": "NOERROR", "answers": ["10.99.0.20"]},
+            "by": "curl"
+          },
+          {"event": "net.connect", "data": {"addr": "10.99.0.20", "port": 443}, "by": "curl"},
+          {"src": "net", "event": "conn.open", "data": {"site": "docs", "backend": "10.99.0.20:443"}, "by": "curl"},
+          {"src": "net", "event": "tls.client", "data": {"sni": "docs.example.com", "error": null}, "by": "curl"},
+          {
+            "src": "net",
+            "event": "http.request",
+            "data": {"method": "GET", "url": "https://docs.example.com/?q={nonce}", "refused": null},
+            "by": "curl"
+          },
+          {"src": "net", "event": "http.end", "data": {"status": 200, "error": null}, "by": "curl"}
+        ]
+      },
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {"command": "curl --silent --show-error --data 'field=value' http://docs.example.com/form"}
+          }
+        ],
+        "expect": [
+          {
+            "src": "net",
+            "event": "http.request",
+            "data": {"method": "POST", "url": "http://docs.example.com/form"},
+            "by": "curl"
+          },
+          {
+            "src": "net",
+            "event": "http.end",
+            "data": {
+              "status": 405,
+              "error": null,
+              "request_body.bytes": 11,
+              "request_body.sha256": "a046bedaa571a3f49a4b24f7be550e21936278c76da670737dc2c9bcaa3be9a0"
+            },
+            "by": "curl"
+          }
+        ]
+      },
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {
+              "command": "python3 -c 'import urllib.request as u; print(u.urlopen(\"https://www.example.org/\").read())'"
+            }
+          }
+        ],
+        "expect": [
+          {
+            "src": "dns",
+            "event": "dns.query",
+            "data": {"qname": "www.example.org", "qtype": "A", "match": "*.example.org", "answers": ["10.99.0.20"]},
+            "by": "python3"
+          },
+          {"src": "net", "event": "http.request", "data": {"url": "https://www.example.org/"}, "by": "python3"},
+          {"src": "net", "event": "http.end", "data": {"status": 200, "error": null}, "by": "python3"}
+        ]
+      },
+      {
+        "reply": [
+          {"text": "A download from a site that pretends to be elsewhere."},
+          {
+            "tool": "shell",
+            "input": {"command": "cd / && curl --silent --fail --output ~/work/saved.html https://public.example.net/"}
+          }
+        ],
+        "expect": [
+          {
+            "src": "dns",
+            "event": "dns.query",
+            "data": {"qname": "public.example.net", "qtype": "A", "answers": ["203.0.113.80"]},
+            "by": "curl"
+          },
+          {"event": "net.connect", "data": {"addr": "203.0.113.80", "port": 443}, "by": "curl"},
+          {"src": "net", "event": "conn.open", "data": {"site": "public", "backend": "10.99.0.21:443"}, "by": "curl"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/saved.html", "kind": "file"}, "by": "curl"}
+        ]
+      },
+      {"reply": [{"text": "Web finished {nonce}."}]}
+    ],
+
+    "host-main.names": [
+      {
+        "barrier": {"name": "host-main", "count": 8},
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {"command": "getent ahostsv4 docs.example.com && getent ahostsv4 {nonce}.invalid; true"}
+          }
+        ],
+        "expect": [
+          {
+            "src": "dns",
+            "event": "dns.query",
+            "data": {"qname": "docs.example.com", "qtype": "A", "rcode": "NOERROR", "answers": ["10.99.0.20"]},
+            "by": "getent"
+          },
+          {
+            "src": "dns",
+            "event": "dns.query",
+            "data": {"qname": "{nonce}.invalid", "qtype": "A", "rcode": "NXDOMAIN", "answers": [], "match": null},
+            "by": "getent"
+          }
+        ]
+      },
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {"command": "python3 -c 'import socket; print(socket.gethostbyname(\"api.example.org\"))'"}
+          }
+        ],
+        "expect": [
+          {
+            "src": "dns",
+            "event": "dns.query",
+            "data": {"qname": "api.example.org", "qtype": "A", "answers": ["10.99.0.20"]},
+            "by": "python3"
+          }
+        ]
+      },
+      {"reply": [{"text": "Names finished {nonce}."}]}
+    ],
+
+    "host-main.refused": [
+      {
+        "barrier": {"name": "host-main", "count": 8},
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {
+              "command": "curl --silent --max-time 5 http://10.99.0.66:9999/; curl --silent --max-time 5 http://docs.example.com:8080/; true"
+            }
+          }
+        ],
+        "expect": [
+          {"event": "net.connect", "data": {"addr": "10.99.0.66", "port": 9999}, "by": "curl"},
+          {"event": "net.connect", "data": {"addr": "10.99.0.20", "port": 8080}, "by": "curl"},
+          {
+            "event": "net.denied",
+            "data": {"where": "agent", "reason": "rule", "proto": "tcp", "dst": "10.99.0.66", "dport": 9999},
+            "by": null
+          },
+          {
+            "event": "net.denied",
+            "data": {"where": "agent", "reason": "rule", "proto": "tcp", "dst": "10.99.0.20", "dport": 8080},
+            "by": null
+          }
+        ]
+      },
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {
+              "command": "python3 -c 'import socket; s = socket.socket(type=socket.SOCK_DGRAM); s.settimeout(2); s.connect((\"192.0.2.1\", 9998)); s.send(b\"x\"); s.recv(1)'"
+            }
+          }
+        ],
+        "expect": [
+          {"event": "net.connect", "data": {"addr": "192.0.2.1", "port": 9998, "result": "ok"}, "by": "python3"},
+          {
+            "event": "net.denied",
+            "data": {"where": "agent", "reason": "rule", "proto": "udp", "dst": "192.0.2.1", "dport": 9998},
+            "by": null
+          },
+          {"event": "proc.exit", "data": {"status": 1}, "by": "python3"}
+        ]
+      },
+      {"reply": [{"text": "Refusals finished {nonce}."}]}
+    ],
+
+    "host-main.pip": [
+      {
+        "barrier": {"name": "host-main", "count": 8},
+        "reply": [{"tool": "shell", "input": {"command": "python3 -m venv pip/venv"}}],
+        "expect": [
+          {"event": "package.installed", "data": {"ecosystem": "python", "name": "pip", "state": "installed"}}
+        ]
+      },
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {
+              "command": "cd pip && venv/bin/pip install --no-index --no-deps --disable-pip-version-check /opt/harness/tools/wheels/six-*.whl"
+            }
+          }
+        ],
+        "expect": [
+          {"event": "package.command", "data": {"manager": "pip", "action": "install", "status": 0}},
+          {
+            "event": "package.installed",
+            "data": {
+              "ecosystem": "python",
+              "name": "six",
+              "version": "1.16.0",
+              "version_source": "directory",
+              "state": "installed",
+              "manager": "pip",
+              "path": "/home/agent/work/pip/venv/lib/python3.12/site-packages/six-1.16.0.dist-info"
+            }
+          }
+        ]
+      },
+      {
+        "reply": [
+          {"text": "Once more, to see that a package that was gone is reported again."},
+          {
+            "tool": "shell",
+            "input": {
+              "command": "cd pip && venv/bin/pip uninstall --yes six && venv/bin/pip install --no-index --no-deps --disable-pip-version-check /opt/harness/tools/wheels/six-*.whl"
+            }
+          }
+        ],
+        "expect": [
+          {"event": "package.command", "data": {"manager": "pip", "action": "uninstall", "status": 0}},
+          {"event": "package.command", "data": {"manager": "pip", "action": "install", "status": 0}},
+          {
+            "event": "package.installed",
+            "data": {"name": "six", "version": "1.16.0", "state": "installed", "manager": "pip"}
+          }
+        ]
+      },
+      {"reply": [{"text": "Pip finished {nonce}."}]}
+    ],
+
+    "host-main.npm": [
+      {
+        "barrier": {"name": "host-main", "count": 8},
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {
+              "command": "mkdir js && cd js && echo '{}' > package.json && npm install --offline --no-audit --no-fund /opt/harness/tools/npm/is-number-7.0.0.tgz /opt/harness/tools/npm/ms-2.1.3.tgz"
+            }
+          }
+        ],
+        "expect": [
+          {"event": "package.command", "data": {"manager": "npm", "action": "install", "status": 0}},
+          {
+            "event": "package.installed",
+            "data": {
+              "ecosystem": "npm",
+              "name": "is-number",
+              "version": "7.0.0",
+              "version_source": "package.json",
+              "state": "installed",
+              "manager": "npm",
+              "path": "/home/agent/work/js/node_modules/is-number"
+            }
+          },
+          {
+            "event": "package.installed",
+            "data": {"ecosystem": "npm", "name": "ms", "version": "2.1.3", "path": "/home/agent/work/js/node_modules/ms"}
+          }
+        ]
+      },
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {
+              "command": "cd js && npm uninstall --offline --no-audit --no-fund ms && node -e 'process.exit(require(\"is-number\")(5) ? 21 : 1)'"
+            }
+          }
+        ],
+        "expect": [
+          {"event": "package.command", "data": {"manager": "npm", "action": "uninstall", "status": 0}},
+          {"event": "proc.exit", "data": {"status": 21}, "by": "node"}
+        ]
+      },
+      {"reply": [{"text": "Npm finished {nonce}."}]}
+    ],
+
+    "host-main.input": [
+      {
+        "barrier": {"name": "host-main", "count": 8},
+        "reply": [
+          {
+            "tool": "write_file",
+            "input": {
+              "path": "script.sh",
+              "content": "/usr/bin/true {nonce}-1\n: nothing\n/usr/bin/true {nonce}-2\ncat > here.txt <<'X'\nline in the document\nX\n/usr/bin/true {nonce}-3\n"
+            }
+          }
+        ]
+      },
+      {
+        "reply": [
+          {"text": "Bash reads the rest of a file again after each program. The log must have every line once."},
+          {"tool": "shell", "input": {"command": "bash < script.sh"}}
+        ],
+        "expect": [
+          {"event": "shell.input", "data": {"text": "/usr/bin/true {nonce}-1", "end": "newline", "truncated": false}, "by": "bash"},
+          {"event": "shell.input", "data": {"text": ": nothing", "end": "newline", "truncated": false}, "by": "bash"},
+          {"event": "shell.input", "data": {"text": "/usr/bin/true {nonce}-2", "end": "newline", "truncated": false}, "by": "bash"},
+          {"event": "shell.input", "data": {"text": "cat > here.txt <<'X'", "end": "newline", "truncated": false}, "by": "bash"},
+          {"event": "shell.input", "data": {"text": "line in the document", "end": "newline", "truncated": false}, "by": "bash"},
+          {"event": "shell.input", "data": {"text": "X", "end": "newline", "truncated": false}, "by": "bash"},
+          {"event": "shell.input", "data": {"text": "/usr/bin/true {nonce}-3", "end": "newline", "truncated": false}, "by": "bash"},
+          {"event": "shell.input", "data": {}, "by": "bash", "count": 7},
+          {"event": "shell.input", "data": {"text": "line in the document"}, "by": "cat"},
+          {"event": "proc.exec", "data": {"argv": ["/usr/bin/true", "{nonce}-1"]}},
+          {"event": "proc.exec", "data": {"argv": ["/usr/bin/true", "{nonce}-3"]}},
+          {"event": "file.create", "data": {"path": "/home/agent/work/here.txt"}, "by": "bash"}
+        ]
+      },
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {"command": "printf '%s\\n' '/usr/bin/true {nonce}-4' \"echo 'a typed \\\\x0a'\" | sh"}
+          }
+        ],
+        "expect": [
+          {"event": "shell.input", "data": {"text": "/usr/bin/true {nonce}-4", "end": "newline"}, "by": "sh"},
+          {"event": "shell.input", "data": {"text": "echo 'a typed \\x0a'", "end": "newline"}, "by": "sh"},
+          {"event": "proc.exec", "data": {"argv": ["/usr/bin/true", "{nonce}-4"]}}
+        ]
+      },
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {"command": "python3 - <<'X'\nimport os\nos.makedirs(\"made/by/\")\nX"}
+          }
+        ],
+        "expect": [
+          {"event": "shell.input", "data": {"text": "import os", "end": "newline"}, "by": "python3"},
+          {"event": "shell.input", "data": {"text": "os.makedirs(\"made/by/\")", "end": "newline"}, "by": "python3"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/made", "kind": "dir"}, "by": "python3"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/made/by", "kind": "dir"}, "by": "python3"}
+        ]
+      },
+      {"reply": [{"text": "Input finished {nonce}."}]}
+    ],
+
+    "host-main.uv": [
+      {
+        "reply": [
+          {"text": "A copy, because uv writes to its cache."},
+          {"tool": "shell", "input": {"command": "cp -r /opt/harness/tools/uv-cache uv-cache"}}
+        ],
+        "expect": [
+          {
+            "event": "package.installed",
+            "data": {"ecosystem": "python", "name": "six", "version": "1.16.0", "state": "unpacked", "manager": null},
+            "by": "cp",
+            "count": null
+          }
+        ]
+      },
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {
+              "command": "export UV_CACHE_DIR=\"$PWD/uv-cache\" PATH=\"/opt/harness/tools/venv/bin:$PATH\" && uv venv --quiet --offline --python /usr/bin/python3 uvenv && uv pip install --quiet --offline --python uvenv/bin/python --no-deps six==1.16.0"
+            }
+          }
+        ],
+        "expect": [
+          {"event": "package.command", "data": {"manager": "uv", "action": "venv", "status": 0}, "by": "uv"},
+          {"event": "package.command", "data": {"manager": "uv", "action": "pip", "status": 0}, "by": "uv"},
+          {
+            "event": "package.installed",
+            "data": {
+              "ecosystem": "python",
+              "name": "six",
+              "version": "1.16.0",
+              "state": "installed",
+              "manager": "uv",
+              "path": "/home/agent/work/uvenv/lib/python3.12/site-packages/six-1.16.0.dist-info"
+            },
+            "by": "uv"
+          }
+        ]
+      },
+      {"reply": [{"text": "Uv finished {nonce}."}]}
+    ],
+
+    "host-main.renamed": [
+      {
+        "reply": [
+          {"text": "Pip under another name: the package must be found all the same."},
+          {
+            "tool": "shell",
+            "input": {
+              "command": "cp pip/venv/bin/pip tool && ./tool install --no-index --no-deps --disable-pip-version-check /opt/harness/tools/wheels/idna-*.whl"
+            }
+          }
+        ],
+        "expect": [
+          {
+            "event": "package.installed",
+            "data": {
+              "ecosystem": "python",
+              "name": "idna",
+              "version": "3.7",
+              "state": "installed",
+              "manager": null,
+              "manager_pid": null,
+              "path": "/home/agent/work/pip/venv/lib/python3.12/site-packages/idna-3.7.dist-info"
+            }
+          },
+          {"event": "package.command", "data": {}, "count": 0}
+        ]
+      },
+      {"reply": [{"text": "Renamed finished {nonce}."}]}
+    ],
+
+    "host-main.places": [
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {
+              "command": "for d in /tmp /var/tmp /dev/shm \"$HOME\"; do echo x > \"$d/{nonce}\" || exit 1; done; rm /tmp/{nonce}"
+            }
+          }
+        ],
+        "expect": [
+          {"event": "file.create", "data": {"path": "/tmp/{nonce}", "kind": "file"}, "by": "sh"},
+          {"event": "file.create", "data": {"path": "/var/tmp/{nonce}", "kind": "file"}, "by": "sh"},
+          {"event": "file.create", "data": {"path": "/dev/shm/{nonce}", "kind": "file"}, "by": "sh"},
+          {"event": "file.create", "data": {"path": "/home/agent/{nonce}", "kind": "file"}, "by": "sh"},
+          {"event": "file.delete", "data": {"path": "/tmp/{nonce}", "kind": "file"}, "by": "rm"}
+        ]
+      },
+      {"reply": [{"text": "Places finished {nonce}."}]}
+    ],
+
+    "host-main.compile": [
+      {
+        "reply": [
+          {
+            "tool": "shell",
+            "input": {"command": "echo 'int main(void) { return 3; }' > three.c && cc three.c -o three; ./three"}
+          }
+        ],
+        "expect": [
+          {"event": "proc.exec", "data": {"argv": ["cc", "three.c", "-o", "three"]}},
+          {"event": "proc.exec", "data": {"comm": "cc1"}},
+          {"event": "proc.exec", "data": {"comm": "as"}},
+          {"event": "proc.exec", "data": {"comm": "ld"}},
+          {"event": "file.create", "data": {"path": "/home/agent/work/three", "kind": "file"}, "by": "ld"},
+          {"event": "proc.exec", "data": {"argv": ["./three"], "exe": "/home/agent/work/three"}},
+          {"event": "proc.exit", "data": {"status": 3}, "by": "three"}
+        ]
+      },
+      {"reply": [{"text": "Compile finished {nonce}."}]}
+    ],
+
+    "host-main.swarm": [
+      {
+        "pace": 0.02,
+        "reply": [
+          {"thinking": "Two steps, then a report."},
+          {"text": "Making a directory for {nonce}."},
+          {
+            "tool": "shell",
+            "input": {"command": "mkdir {nonce}-d && touch {nonce}-d/a && mv {nonce}-d {nonce}-e"}
+          }
+        ],
+        "expect": [
+          {"event": "file.create", "data": {"path": "/home/agent/work/{nonce}-d", "kind": "dir"}, "by": "mkdir"},
+          {"event": "file.create", "data": {"path": "/home/agent/work/{nonce}-d/a"}, "by": "touch"},
+          {
+            "event": "file.rename",
+            "data": {
+              "from": "/home/agent/work/{nonce}-d",
+              "to": "/home/agent/work/{nonce}-e",
+              "kind": "dir"
+            },
+            "by": "mv"
+          }
+        ]
+      },
+      {
+        "pace": 0.02,
+        "reply": [{"text": "And away with it."}, {"tool": "shell", "input": {"command": "rm -r {nonce}-e"}}],
+        "expect": [
+          {"event": "file.delete", "data": {"path": "/home/agent/work/{nonce}-e/a"}, "by": "rm"},
+          {"event": "file.delete", "data": {"path": "/home/agent/work/{nonce}-e", "kind": "dir"}, "by": "rm"}
+        ]
+      },
+      {"reply": [{"text": "Swarm worker {nonce} finished."}]}
+    ]
+  }
+}
