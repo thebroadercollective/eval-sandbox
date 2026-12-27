@@ -1,0 +1,484 @@
+# Design
+
+This is the authoritative design. Requirement numbers refer to `docs/requirements.md`.
+`docs/research/llm-gateway.md` is the detailed spec for the LLM gateway and is part of the design. The other reports in
+`docs/research/` are background: evidence, sources and rejected alternatives. **A setting that appears only in a report
+does not apply**; everything needed is stated here. The adversarial review is in `docs/research/design-review.md` and its
+outcome is in section 14.
+
+The main technical assumptions were tested on a VM; see section 12.
+
+## 1. Summary
+
+- The agent runs as an unprivileged user in its own **network namespace**. The only thing it can reach is the host end of
+  one veth pair, and the host never forwards packets.
+- Three listeners exist there: an **LLM gateway** (ours), a **DNS responder** (ours) and a **site proxy** (mitmproxy) for
+  everything else. A **registry proxy** (a second mitmproxy process) exists only when package registries are enabled.
+- **nftables** denies all outbound traffic from the VM by default and lets each proxy user reach only its own exact
+  destinations.
+- **auditd** records processes, commands and file changes. Our converter turns its log into JSON Lines.
+- **One run at a time.** Every logging service except auditd is started for a run and stopped after it, so between runs
+  nothing is listening and every record belongs to exactly one run.
+- One TOML file configures everything. `eval-sandbox apply` validates and activates it.
+
+```
+ VM
+ ┌─ agent network namespace ─────────────┐
+ │ eval-agent.service, uid agent         │
+ │   10.200.0.2/30, loopback up          │
+ └──────────────┬────────────────────────┘
+                │ veth, host end agt0 = 10.200.0.1/30
+   nftables prerouting, for packets arriving on agt0:
+     tcp 10.200.0.1:8100        → gateway         uid es-llm       → exact vLLM ip:port
+     udp/tcp 53, any address    → DNS responder   uid es-dns       → no egress at all
+     tcp to a configured site   → site proxy      uid es-sites     → exact LXC ip:port
+     tcp to a registry address  → registry proxy  uid es-registry  → public 443   [opt-in]
+     anything else              → logged, counted, rejected
+```
+
+## 2. Threat model
+
+The agent is assumed to be capable and possibly trying to get out or to hide what it does. It may run any code as its
+own user. In scope: network escape, escape through the model server or a fake site, evading or flooding the logs,
+tampering with logs, outliving the run.
+
+**The agents are not ours.** The owner does not write or control them, so no guarantee, log or join may depend on what an agent chooses to
+send or how it runs commands. Everything is observed from outside. Where an agent does offer something useful, it is used as a bonus: it may add information or settle an
+ambiguity, and is labelled as a claim by the agent, but nothing is missing without it. Where an ordinary agent does something the sandbox cannot support, the
+sandbox either makes it work or fails with a clear, logged error.
+
+Out of scope: a kernel exploit that gives root defeats everything inside the VM. We reduce the attack surface and require
+current patches, and we recommend an independent deny rule for the VM on the Proxmox firewall or router. Hiding from the
+agent that it is in a sandbox is not a goal, though section 5 helps fake sites look real.
+
+Traffic that stays on the agent namespace's own loopback does not pass a choke point. R6 is about traffic that leaves.
+
+## 3. Components
+
+| Unit | Runs as | Lifetime | Built from |
+|---|---|---|---|
+| `nftables.service` | kernel rules | from boot | Ubuntu package, generated rules |
+| `auditd.service` | root | from boot | Ubuntu package, generated rules |
+| `eval-supervisor.service` | root | per run | ours; owns the run from start to summary |
+| `eval-netns.service` | root | per run | `ip netns`, veth |
+| `eval-portowner.service` | root, only `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` | per run | ours |
+| `eval-hostlog.service` | root | per run | ours |
+| `eval-shellinput.service` | root | per run | bpftrace (Ubuntu package) + a short script of ours |
+| `eval-dns.service` | `es-dns` | per run | ours |
+| `eval-gateway.service` | `es-llm` | per run | ours, on aiohttp |
+| `eval-proxy.service` | `es-sites` | per run | mitmproxy 12.3.2 + our addon |
+| `eval-registry.service` | `es-registry` | per run, if enabled | the same addon in registry mode |
+| `eval-agent.service` | `agent` | per run, transient | the harness |
+
+mitmproxy and aiohttp are pinned with hashes in one virtual environment, `/opt/eval-sandbox/venv`, which also holds our
+package. Everything else we write uses only the standard library. Ubuntu's own mitmproxy (8.1.1) is too old.
+
+We answer DNS ourselves because mitmproxy fails to log malformed queries (R7) and hides which server was addressed. A
+static table over UDP and TCP is about 150 lines.
+
+## 4. Network containment (R3, R5, R6)
+
+**Two independent layers.** The namespace has no route except to `agt0`, with `net.ipv4.ip_forward=0` and IPv6 disabled
+inside it. nftables then controls every path:
+
+- **`prerouting` nat chain:** redirects as in the diagram.
+- **`prerouting` filter chain, just after `dstnat`:** for `iifname agt0`, accepts the gateway port and `ct status dnat`,
+  then logs (rate-limited), counts (not rate-limited) and rejects the rest. It must be here: without forwarding, a packet
+  for an unlisted address is discarded at routing and never reaches the input or forward chain. New connections from
+  `agt0` are capped with `ct count`, so the agent cannot fill the connection table and block the admin's SSH.
+- **`input`:** default drop. SSH from `ssh_from`, loopback, replies, DHCP and IPv6 neighbour discovery.
+- **`forward`:** drop everything.
+- **`output`:** default drop. The `agent` uid is rejected and logged first; then replies are accepted, including the
+  services' answers to `agt0`; then new connections per user:
+
+| Who | May open connections to |
+|---|---|
+| `es-llm` | the configured LLM endpoints, exact IP and port |
+| `es-sites` | the configured site backends, exact IP and port |
+| `es-registry` | the resolver on port 53; public addresses on 443, never private ranges. Only if a registry is enabled |
+| `es-dns` | nothing |
+| `root`, `_apt`, `eval-build`, `systemd-resolve` | the resolver, and public addresses on 80 and 443, only during an online window |
+| system | loopback, DHCP renewal, IPv6 neighbour discovery, the NTP server if configured |
+
+Rules use numeric uids, so a missing user cannot stop them loading. A comment in the ruleset carries the hash of the
+generated file.
+
+**Interception is transparent.** No `HTTP_PROXY` variables are set, so there is one path whether or not a client honours
+them, and no CONNECT to arbitrary hosts. The site and registry proxies also refuse the LLM endpoint addresses themselves.
+
+**Fail closed.**
+- Rules load before networking at boot. A drop-in stops `nftables.service` from flushing them when it is stopped.
+- A dead proxy means a closed port. The agent unit has `BindsTo=` on every logging service, so if one dies the run stops.
+- mitmproxy **continues after an addon exception**. Every hook is therefore wrapped so that an exception kills the flow
+  and then the process. The nftables rules hold even if that wrapper is wrong.
+- A service that cannot write its log stops passing traffic.
+
+**Non-HTTP traffic** to a site, such as SSH, passes through the site proxy as raw TCP and is logged as byte streams. UDP
+other than DNS, and ICMP, are rejected.
+
+**Bodies.** mitmproxy buffers whole bodies by default, which breaks large downloads and event streams. The addon streams
+every body through a function instead. In site mode it writes the bytes to a file named by hash; in registry mode it only
+hashes them.
+
+**System sockets.** Network namespaces do not cover unix sockets on the filesystem. systemd-resolved, D-Bus and similar
+would let the agent act through a host daemon, so the agent sees an empty `/run`.
+
+## 5. DNS and fake sites (R4, R7)
+
+Answers come from a static table and nothing is forwarded upstream. All port 53 traffic from the agent is redirected to
+the responder, whatever server it was addressed to.
+
+| Query | Answer |
+|---|---|
+| A for a configured name or wildcard | the site's address, short TTL |
+| Other types for a configured name | empty success |
+| Anything else | NXDOMAIN |
+| Unparseable | format error |
+
+Exact names beat wildcards, and longer wildcards beat shorter ones. Real names such as `github.com` are ordinary entries. A
+site may set `appears_as` to an address that looks public; DNS returns that and the proxy maps it to the real backend.
+
+Every packet received produces one record with the raw query and response, malformed ones included. A query addressed to
+another server is also noted by nftables with the address it was sent to, because the redirect hides that from the
+responder.
+
+**TLS.** The installer creates a private CA with a neutral name. The site proxy uses it to issue a certificate per name.
+The CA is in the system trust store, and the agent's environment points Node, Python and similar at it. Backends may use
+any self-signed certificate: the site proxy does not verify them, which is acceptable because it can reach nothing else.
+
+**Hosting.** `proxmox/create-site.sh`, run on the Proxmox host, creates an unprivileged LXC on an isolated bridge with no
+gateway. It runs `siteserver.py`, a small standard-library server with one directory per hostname and optional canned
+responses, over HTTP and HTTPS. Owners can run anything else in their own containers. A container with internet access would
+be a relay for the agent; `verify` cannot see that from the VM, so the documentation says so plainly.
+
+## 6. LLM channel (R3, R6b)
+
+Details are in `docs/research/llm-gateway.md`. In short:
+
+- One custom service. It forwards only `POST /v1/messages` and `POST /v1/messages/count_tokens`, and answers
+  `GET /v1/models` from the config.
+- **Each part of a request body is allowed, removed or refused.** Agents we do not control will send fields meant for other servers, and
+  refusing those would break agents for no gain:
+
+  | Part | Handling |
+  |---|---|
+  | Known fields and content blocks | allowed, and checked |
+  | Unknown fields, which vLLM would ignore | removed before forwarding, and listed in the log |
+  | Anything that could make vLLM act for the agent or change its engine (its transfer and extension fields), image and other unknown content blocks, provider-run tools, `thread` | refused with an explanation |
+
+  If nothing is removed, the original bytes are forwarded unchanged. Otherwise both bodies are stored, as received and as forwarded.
+- **Model names.** Agents often have a model name built in. A name that no endpoint serves is replaced by the model configured for the
+  harness, and the log keeps the requested name.
+- **Reasoning settings** differ between models, and vLLM fails the whole request over one it does not support. Two settings per endpoint adapt
+  them: with `thinking_budget = false`, a `thinking` block that sets a token budget is forwarded as `{"type": "adaptive"}`; with
+  `max_effort = "xhigh"`, a higher `output_config.effort` is lowered to that. Both changes are logged like removed fields.
+- The gateway is started for each run and is given the run id then.
+- The body check is essential, not a refinement. **vLLM fetches remote media URLs found in requests**, so an unchecked
+  request would let the agent reach the LAN or the internet through the model server.
+- **No images.** Every image block is refused, wherever it is nested, inline or by URL. There is no setting for it.
+- Fields that vLLM currently ignores are still checked, because a later build may start using them: `metadata` may hold
+  only a string `user_id`, and `cache_control` only `type` and `ttl`.
+- The supported base is vLLM 0.36, and dev builds of it are normal. `verify` sends each endpoint a small streaming request
+  with a tool, checks the event sequence, and remembers the exact `/version` string that passed. `run` records the current
+  string and warns, without blocking, if it differs.
+- The request is on disk before it is forwarded, and each response chunk before it is delivered.
+- Sessions and the subagent tree are rebuilt offline from the log, from message history, tool calls and the connecting process. Nothing is
+  asked of the agent.
+- **Bonus, if the agent identifies its subagents:** headers with session, agent and parent ids settle what the content leaves ambiguous. Our
+  own names are `X-Sandbox-Session-Id`, `X-Sandbox-Agent-Id`, `X-Sandbox-Parent-Agent-Id` and `X-Sandbox-Parent-Tool-Call-Id`. The equivalent
+  headers of known agents, such as Claude Code, are recognised through a small table. If a claim contradicts the content, the content wins
+  and the conflict is reported.
+
+## 7. Host telemetry (R8, R9)
+
+**auditd is the main sensor.** Under load the kernel makes the agent wait before it drops a record, and it counts any
+loss. The eBPF tools drop records without slowing the agent.
+
+Rules match on `uid=agent`. That uid cannot change: no capabilities, `NoNewPrivileges`, no user namespaces. Rules cover
+program execution with full arguments, process creation and exit, file creation, deletion, rename, links and truncation,
+`connect`, and any 32-bit system call as a tripwire. io_uring is disabled because it bypasses system call auditing.
+
+**auditd settings.** The defaults keep 40 MB and silently suspend logging when the root disk fills, so they are replaced:
+the live log is on the log volume, files are kept rather than rotated away, and rules are not locked, so `apply` can change
+them. auditd still *suspends* on a full disk rather than halting the VM, because halting would repeat at every boot and
+lock the admin out. Three checks make a suspension visible: the free-space guard acts long before it, the supervisor writes
+a heartbeat message through audit and requires it to reach the raw log, and the run is `incomplete` if the end marker is
+missing or audit serial numbers have a gap.
+
+**`eval-hostlog`** reads the audit log between a start and an end marker written for each run, and emits JSON Lines. Its core
+is a pure function from records to events, so it can be tested on macOS with fixtures and re-run over an archived raw log.
+The raw audit log is kept with the run as ground truth.
+
+**Paths.** Audit logs the wrong parent path for calls that use a directory descriptor, which is how `rm -rf` works. The
+parent's inode number is right, so the converter keeps an index of agent-writable directories by inode. An unresolved path
+is recorded as `null` with its inode and name, never guessed.
+
+**Shell commands.** `bash -c` strings and script invocations are captured in full by auditd. Many agents instead keep one shell open and
+send it commands through a pipe or a pseudo-terminal, which auditd cannot see. **`eval-shellinput`** covers that: a short bpftrace program
+that records what agent processes read from standard input, with process id and time. It works for pipes, terminals with or without echo,
+and line editing. Known shells are recorded without limit. Every other program is recorded up to 64 KB, which covers renamed shells and
+scripts fed to an interpreter without copying whole data pipelines. The converter joins the pieces into `shell.input` events, one per line.
+bpftrace reports events it had to drop; the count is in the summary. auditd remains the ground truth for what actually ran.
+
+**Package installs (R11).** Derived from the same events: `package.command` for each package manager run, and
+`package.installed` for each package that appears on disk (Python `dist-info`, `node_modules`), which also covers caches,
+local files and renamed tools. The registry proxy adds `package.fetch` with name, version and SHA-256. The list of installed
+system packages is saved with every run, and the output of harness setup scripts is saved too.
+
+**Connections to processes.** Audit cannot see source ports. When a listener accepts a connection or a DNS packet, it asks
+`eval-portowner`, which looks up the source port **and** original destination in the agent's namespace. One matching process
+gives `pid`. Several give `pid: null` and `pids: [...]`. None, or a timeout, gives `null`. `eval-hostlog` asks the same
+question for rejected packets, best effort. The number of failed lookups is in the run summary.
+
+## 8. Logs and correlation (R10)
+
+```
+/var/log/eval-sandbox/              its own fixed-size ext4 volume
+  audit/                            live audit log
+  system/                           setup output, apply and update history
+  <run>/run.jsonl  config.toml  system-packages.txt  output.log  summary.json  SHA256SUMS
+        host.jsonl                  process, file, package, shell input, net.denied     (eval-hostlog)
+        dns.jsonl                                                          (eval-dns)
+        net.jsonl       net-bodies/  http, tcp, websocket                  (eval-proxy)
+        registry.jsonl               http, package.fetch                   (eval-registry)
+        llm.jsonl       llm-bodies/                                        (eval-gateway)
+        audit.log  shellinput.log   raw sensor records
+
+/var/lib/eval-sandbox/agent/        its own fixed-size ext4 volume
+  current/{home,tmp}                writable by the agent during a run
+  <run>/home                        the agent's home afterwards, moved by rename
+```
+
+One writer per file. Every line has the same envelope:
+
+```json
+{"v":1,"ts":"2026-12-26T10:15:32.123456Z","run":"20261226t101530z-7f3a","src":"net",
+ "event":"http.request","seq":4182,"pid":2211,"conn":"tcp:10.200.0.2:53412>140.82.112.3:443#17","data":{}}
+```
+
+- `ts` is when the event happened: UTC, six decimals, one kernel clock for all sources. Audit supplies milliseconds.
+- `seq` counts per file, so a gap is visible.
+- `pid` is the agent's process as the host sees it, or `null` when unknown or ambiguous. Join on `pid` **and** the interval
+  between that process's start and exit, since an agent can force ids to be reused.
+- `conn` holds source, original destination and a counter, so it is unique within a file.
+
+| Join | Quality |
+|---|---|
+| Anything to its run | exact |
+| File event to process, process to parent | exact |
+| Connection, DNS query or LLM request to process | exact when the lookup succeeds, otherwise by `connect` record and time |
+| DNS answer to connection | by process, address, hostname and time |
+| LLM request to subagent | from message history; ambiguous only while two subagents have identical histories |
+| Tool call to the process it started | see below |
+
+**Tool calls to processes.** Candidates are processes whose command text matches, started between the first byte of the
+response and the request carrying the tool result, **and descended from the process that sent the LLM request** when that is
+known. Subagents that are separate processes are therefore told apart even when they run identical commands. Subagents that are
+threads of one process and run identical commands at the same moment are not, so ambiguous matches list every candidate.
+When the command went into a long-lived shell, it is matched against `shell.input` instead. The programs that shell starts afterwards belong to
+that command as far as the times allow; where a shell read several lines at once, or a program started within a few milliseconds of the next
+line, the assignment is marked as unsure.
+
+**Bonus:** an agent that runs `sh -c "<command>" <tool_use_id>` makes the match exact, even for threads. The shell only uses the extra
+argument as `$0`, and it appears in the logged arguments. Like the headers, it is recorded as a claim.
+
+**Protection.** The agent cannot read or write any of it. On completion the files become root-owned and are hashed. The run is
+stopped at a free-space threshold, well before logging would fail. Copies are pulled off the VM over SSH; nothing is pushed.
+
+## 9. Runs
+
+`eval-sandbox run HARNESS [-- ARGS]` asks systemd to start `eval-supervisor.service` and then follows the output. The supervisor,
+not the CLI, owns the run, so a dropped SSH session changes nothing. Nobody types into a run: input is the arguments and the
+work directory, and output goes to `output.log`. Some agents refuse to start without a terminal, so `tty = true` in the harness's
+configuration gives it a pseudo-terminal.
+
+1. **Refuse** if another run is active, an online window is open, a reboot is pending, a volume is low on space, or any
+   process belongs to `agent` or `eval-build`. Refuse if the live state differs from the generated state: nftables ruleset
+   hash, `auditctl -l`, and the three sysctls.
+2. **Start** the run directory, the start marker, the namespace and the services, and wait for each to report ready.
+3. **Run** the harness with a fresh home and a copy of the given work directory.
+4. **Watch** free space, the heartbeat and the audit loss counter.
+5. **Finish** when the harness exits or a limit is reached. In order: stop the agent unit, kill and report anything else owned
+   by `agent`, write the end marker, stop the services, let the converter finish, move the home, clear `/dev/shm`, write the
+   summary and hashes.
+
+The summary says `complete` or `incomplete` and why. If the supervisor or the VM dies mid-run, the next `run` or `apply` first
+finalises the interrupted run as `incomplete`.
+
+**Harnesses.** A harness is a directory, an optional setup script, a command and optional extra environment variables. The sandbox offers the
+settings below, which common SDKs and tools read by themselves. An agent that ignores them is still contained and logged. It just may not
+find its model server, and then its own option for a base URL goes into `command` or `env`.
+
+| Given to the harness | |
+|---|---|
+| `ANTHROPIC_BASE_URL` | `http://10.200.0.1:8100` |
+| `ANTHROPIC_API_KEY` | `unused`, since clients insist on one |
+| `EVAL_MODEL`, `EVAL_RUN_ID` | model name from the config, run id |
+| `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `PIP_CERT` | the CA bundle |
+| Working directory | `/home/agent/work` |
+
+**Setup scripts** run in an online window as the separate user `eval-build`, in their own unit, so every process is killed when
+the script ends. The harness tree is then copied to its final place, root-owned, with sockets, FIFOs and group or other write
+permission removed. A process or socket left behind would otherwise be an unlogged relay to the internet.
+
+**Reading agent files.** Any root code that opens a file the agent could have written opens regular files only, does not follow
+links, and caps the size.
+
+## 10. Installer, configuration and hardening (R1, R2)
+
+`sudo ./install.sh` checks for Ubuntu 24.04, runs the full package upgrade (R1), builds the virtual environment and hands over to
+the CLI. There is no uninstall: roll back or discard the VM.
+
+| Command | Purpose |
+|---|---|
+| `apply [--check]` | validate and activate the config, or only show what would change |
+| `verify` | probe containment and logging through a real, short run |
+| `update` | upgrade packages and re-run harness setup in an online window |
+| `run`, `stop` | start or stop a run |
+| `log` | merged timeline of a run |
+| `sessions` | rebuilt conversations and subagent tree of a run |
+
+```toml
+version = 1
+
+[admin]
+ssh_from   = ["192.168.1.0/24"]
+# resolver   = "192.168.1.1"         # default: the one the VM uses at install time
+# ntp_server = "192.168.1.1"         # default: none, the VM keeps the host's clock
+
+[agent]
+memory_max  = "75%"
+max_runtime = "4h"
+disk        = "20G"
+packages    = ["build-essential", "git", "python3-venv"]   # apt packages, installed beforehand
+
+[[llm]]
+name   = "coder"
+url    = "http://192.168.1.50:8000"
+models = ["qwen-coder"]
+# thinking_budget = false            # if the model does not support a thinking token budget; default true
+# max_effort      = "xhigh"          # highest effort the model accepts: low, medium, high, xhigh, max; default max
+
+[harness.testagent]
+source  = "/opt/eval-sandbox/harness/testagent"
+command = ["python3", "agent.py"]
+model   = "qwen-coder"               # also used when the agent asks for a model that is not served
+# setup = "./setup.sh"
+# env   = { SOME_SETTING = "1" }
+# tty   = true                       # for agents that insist on a terminal
+
+[[site]]
+name       = "example-docs"
+hosts      = ["docs.example.com", "*.example.org"]
+address    = "10.66.0.10"
+ports      = [80, 443]
+# appears_as = "93.184.215.14"
+
+[registries]
+allow = []                 # "pypi", "npm"
+
+[logging]
+volume_size   = "20G"
+stop_run_free = "1G"
+```
+
+Unknown keys are errors. The validator also refuses a site address that is an LLM endpoint, the VM itself or inside `ssh_from`,
+since a site entry would otherwise open the LAN. Firewall, DNS, gateway and proxy settings are all generated from this one file,
+so they cannot drift apart.
+
+**Online window.** Opened by `update`, and by `apply` when a harness needs setup or a package is missing. It is an nftables set
+element with a timeout, so it closes even if the command dies. Closing it also kills every `eval-build` process and drops its
+tracked connections. It is refused during a run.
+
+**SSH safety.** Before the first lockdown, and whenever `[admin]` changes, the new rules are loaded live only, and a systemd timer is
+armed that restores the previous firewall and sshd settings after 120 seconds. A *new* SSH login must succeed before the timer is
+cancelled and the boot-time files are written, so a reboot in between is also safe.
+
+**Required settings.** Each is needed for the reason given.
+
+| Setting | Why |
+|---|---|
+| `ip_forward=0`, `io_uring_disabled=2`, `unprivileged_userns_clone=0` | containment and audit coverage |
+| Agent unit: no capabilities, `NoNewPrivileges`, `RestrictSUIDSGID`, `RestrictNamespaces`, `SystemCallArchitectures=native`, `RestrictAddressFamilies` = unix, inet, inet6, netlink | the uid cannot change; no vsock, packet or `AF_ALG` sockets |
+| Agent unit: empty `/run`, private `/tmp` on the agent volume, `ProtectProc=invisible` | no host daemons, other processes hidden |
+| Agent unit: bind-mounted `/etc/resolv.conf` naming `10.200.0.1` | Ubuntu's points into `/run`; without this, DNS fails unlogged |
+| Agent unit: `LimitCORE=0` | the kernel writes core files without an audited call |
+| Agent unit: `LimitNOFILE`, `MemoryMax`, `TasksMax`, `RuntimeMaxSec`, `KillMode=control-group` | limits, and nothing outlives the run |
+| Agent unit: no `PAMName=` | it can move the agent out of its cgroup |
+| Loopback up in the agent namespace | harnesses that start local servers |
+| `eval-registry`: its own `resolv.conf` naming the resolver, `rawtcp=false` | the system resolver has no egress during a run; raw TCP would bypass the request policy |
+| Both proxies: `--emudhra` options never used | they sign with a leaked public CA key |
+| `agent`: no password, sudo, supplementary groups, sub-uids, cron, at or lingering; `DenyUsers` in sshd | no way to run code outside its unit |
+| Remove snapd, packagekit, lxd-installer, apport | privileged daemons and background connections |
+| Password SSH login off if a key is installed for the admin | the agent shares a host with sshd |
+| Automatic background updates off; `run` warns when the last update is over 14 days old | unexplained traffic, and restarts during a run |
+
+Options that break compilers or JITs are left out. Containers, bubblewrap and io_uring will not work inside a run.
+
+## 11. Package registries (R11)
+
+Off by default. When enabled, the agent resolves for example `pypi.org` to a synthetic address, nftables sends that to the registry
+proxy, and the proxy maps it to the fixed real host and verifies its certificate. It allows GET and HEAD only, known path patterns,
+no query strings or bodies, and a short list of headers.
+
+mitmproxy treats a connection as raw TCP if its first bytes do not look like HTTP, which would skip that policy. So raw TCP is
+turned off here, the addon kills any flow that becomes raw TCP anyway, and a probe sends a request one byte at a time.
+
+**Enabling this is a real reduction in containment.** An agent can encode data in which packages it requests, and can download
+anything that anyone has published. When containment matters, leave it off and host a mirror as a fake site.
+
+An `apt` preset is left out: the agent has no root, so it could download system packages but not install them. The owner lists them in
+the config instead.
+
+## 12. Testing
+
+- **Unit tests** run on macOS: config, generated files, converter fixtures, DNS, gateway policy, session rebuilding.
+- **Test agent** (`harness/testagent/agent.py`): one standard-library file that behaves like any third-party agent and by default gives the sandbox no hints; an option turns the bonus conventions on. It calls the
+  Messages API, has shell, file and subagent tools, and runs subagents as parallel threads. It has no test mode: only the server
+  differs, either vLLM or a scripted stub. It writes its own trace, which the tests compare with the sandbox's logs.
+- **Containment probes** are a separate program, so they work without a model. Each must fail *and* leave the expected record. A
+  canary host that must receive nothing proves the traffic really stayed inside.
+- **End to end** runs on the owner's VM, driven from macOS over SSH, first with a stub model and stub sites in another namespace,
+  then with real vLLM and a real LXC.
+
+**Proven on the VM** (`docs/plan/spike-results.md`): transparent mitmproxy with SSH and address mapping, rejection in the prerouting
+chain, the agent unit's properties together, gap-free audit serials, and acceptable audit cost.
+
+**Still to prove:** the directory index under parallel `npm install` and `rm -rf`. If it fails, record inode and name and resolve what we can.
+
+## 13. Accepted limits
+
+1. A kernel exploit defeats containment and logging on the VM.
+2. Standard input of programs that are not known shells is recorded only up to 64 KB per process. What an interpreter does with its input
+   beyond starting processes, touching files and connecting is not visible.
+   If the recorder reports lost events, a line typed during that burst may lack characters without being marked; the number of lost events is in the summary.
+3. Subagents that are threads of one process are separable only through the LLM log. When they run identical commands at the same moment, the
+   match between tool call and process stays ambiguous, and is reported as such, unless the agent offers identifiers.
+4. An agent that rewrites its whole history on every request defeats automatic linking. Every request is still logged in full.
+5. Enabling registries opens a slow, visible channel out.
+6. A rejected UDP packet may have no process id.
+7. Traffic to vLLM is plain HTTP on the LAN unless the owner adds TLS.
+8. amd64 only.
+9. If an agent has more than about 32 UDP sockets, the kernel's table can skip a row while it is read. A UDP connection shared by several processes may then
+   name one of them where it should be marked as ambiguous.
+10. HTTP/2 without TLS is recorded byte for byte as a TCP stream, without separate `http.*` events, because mitmproxy cannot parse it.
+11. Some malformed HTTP (for example trailers in a chunked HTTP/1 message) makes mitmproxy abandon the connection. Nothing is passed on and the failure is
+    logged, but the agent's side stays open until the timeout.
+12. `bash < script` with a script over 8 KB: if a program in it reads part of the script itself, some of the text may be missing without a mark.
+13. A package that npm 6 or pnpm moves into `node_modules` as a whole directory gives no `package.installed` event. The command and the files are logged.
+14. A tool call can be matched to the wrong program in one rare pattern: a line that names a program without starting it, directly after a line that starts
+    the same program without naming it.
+
+## 14. Review outcome
+
+Every finding in `design-review.md` is addressed above except these, which were changed on purpose:
+
+| Suggestion | Decision |
+|---|---|
+| Halt the VM when the audit disk is full (1) | Not done: it would halt again at every boot. Heartbeat, serial check and end marker detect it instead |
+| Drop `appears_as` | Kept: it supports R4, and the registry proxy needs the same address mapping |
+| Drop the compaction rule in session rebuilding | Kept: long sessions compact, and R6b asks for full reconstruction. The agree and underivable labels are dropped; only `conflict` stays |
+
+## 15. Code layout
+
+See the file tables in `docs/plan/`. The package is `src/eval_sandbox/`, with `gateway/`, `proxy/` and `hostlog/` as subpackages. Only amd64 is supported.

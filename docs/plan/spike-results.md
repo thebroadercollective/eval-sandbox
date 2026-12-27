@@ -1,0 +1,121 @@
+# Spike results
+
+Run 2026-12-26 on the test VM: Ubuntu 24.04.5 amd64, kernel 6.8.0-163, nftables 1.0.9, auditd 3.1.2, systemd 255, Python 3.12.3,
+mitmproxy 12.3.2 from PyPI. These answer most of the "prove first" list in `docs/design.md` section 12.
+
+## Network: works as designed
+
+- Redirect in the nat prerouting chain plus a filter chain at `priority dstnat + 10` behaves as intended. From the agent namespace,
+  every unlisted TCP target (LAN, internet, the VM's own SSH on both addresses, the proxy's real port, other host ports) gets an
+  immediate `ECONNREFUSED` from `reject with tcp reset`, and UDP gets `EHOSTUNREACH`. Each leaves a kernel log line with addresses and ports.
+- **Without rules loaded, the agent namespace reached the VM's SSH and every service on `10.200.0.1`.** `ip_forward=0` alone only stopped
+  forwarding, silently. The live-rules check before each run is essential.
+- `SO_ORIGINAL_DST` on accepted connections returns the original destination. The agent's source address and port are unchanged.
+- nftables 1.0.9 needs a newline or `;` before a closing `}`.
+
+## Agent unit: works as designed
+
+`NetworkNamespacePath`, `BindsTo`, `TemporaryFileSystem=/run`, a bind-mounted `resolv.conf`, bind-mounted home and `/tmp`, no capabilities,
+`NoNewPrivileges`, `RestrictNamespaces`, `RestrictAddressFamilies`, `SystemCallArchitectures`, `ProtectProc` and the limits all work together.
+
+- vsock, `AF_ALG` and packet sockets: `EAFNOSUPPORT`. `clone3`: `ENOSYS`. `io_uring_setup`: `EPERM`. `unshare -U` and `sudo`: refused.
+- `/run` holds only an empty root-owned `systemd/incoming`. No unix socket is reachable by path.
+- The harness's exit status is passed through `systemd-run --wait`.
+- Killing a service that the agent unit is bound to stops the agent within a second.
+- systemd needs a real group entry: with only a numeric gid the unit fails with status 216. Create the group first.
+- `useradd -r` with uid 6100 warns that it is above `SYS_UID_MAX`. Harmless.
+- **World-writable paths besides home and `/tmp`: `/var/tmp`, `/var/crash`, `/dev/shm`, `/dev/mqueue`** (`/dev/hugepages` is not writable by the agent).
+  Each needs to be redirected, hidden, or cleaned and indexed.
+
+## mitmproxy: works as designed
+
+- Transparent mode works across the veth for HTTP, HTTPS with our CA, server-first TCP (an SSH banner) and event streams. Streamed response
+  chunks reach the addon as they are produced.
+- Changing `data.server.address` in `server_connect` maps the public-looking address to the real backend.
+- **The reviewer's bypass is real.** Sending `P`, then the rest of a `PUT`, reached the backend as raw TCP with no HTTP hook called. With
+  `rawtcp=false` the same bytes were parsed as HTTP and all hooks ran. Non-HTTP bytes and server-first protocols then simply hang.
+- Each process used about 51 MB.
+
+## Audit: works as designed
+
+20,000 file creates and 20,000 deletes by uid 6100, with exec, fork, exit, file and connect rules:
+
+| | |
+|---|---|
+| Events, lost, missing serial numbers | 40,326, 0, **0** |
+| Serials out of order in the file | 15 |
+| Time without and with rules | 321 ms and 1,196 ms, about 22 µs per operation |
+| Raw log | 34 MB, about 850 bytes per event, including `PROCTITLE`, which must be kept: auditd writes no `EOE`, so nothing else marks the end of an event |
+
+- The wrong parent path is confirmed: deleting `/srv/a/w/t/d1/sub/f135` with `rm -rf` logs `name="/"` for the parent, with the correct inode.
+- **Ubuntu's auditd.conf sets `log_format = ENRICHED`**, which appends interpreted fields. Set `RAW`. Its other defaults are the upstream ones:
+  8 MB, 5 files, `ROTATE`, `SUSPEND`.
+- Unrelated events (sudo, sessions, services) are mixed into the same serial sequence.
+
+## Shell input: works, with bpftrace 0.20.2 from the Ubuntu archive
+
+Text read from standard input by processes of uid 6100, captured at the `read` system call:
+
+| Case | Result |
+|---|---|
+| bash on a pipe (reads one byte at a time), including a 3,000-character command and a heredoc | complete |
+| dash on a pipe (reads blocks of up to 8 KB) | complete |
+| bash on a terminal with echo off and no line editing | complete |
+| bash on a terminal with line editing | complete |
+| A renamed copy of bash, and a script piped into `python3 -` | complete, within the 64 KB limit for unknown programs |
+| 80,000 one-byte reads at full speed | complete, 0 lost; 105 ms instead of about 55 ms |
+| 50 MB through `cat` | stops at the limit as intended |
+
+- It needs `BPFTRACE_MAX_STRLEN=128`. With the default of 64 every piece is cut in half without any message.
+- It needs `BPFTRACE_PERF_RB_PAGES=2048`. With the default size the same load lost 70,143 events, which bpftrace reported.
+- It used about 130 MB of memory. bpftrace 0.20 limits one copy to 200 bytes, so blocks are read in 127-byte pieces with a masked length;
+  without the mask the kernel refuses the program.
+- The working program is below. `ready` marks the moment it is attached. Fields: ns since boot, pid, bytes read, offset, data.
+  `%r` cannot tell a typed `\x0a` from a real newline, so the final program in `4-telemetry-runs.md` section 6.6 uses `%rh`.
+
+```
+BEGIN { printf("ready\n"); }
+tracepoint:syscalls:sys_enter_read
+/uid == 6100 && args.fd == 0 && (@t[pid] < 65536 || comm == "bash" || comm == "sh" || comm == "dash" || comm == "zsh")/
+{ @b[tid] = args.buf; }
+tracepoint:syscalls:sys_exit_read /@b[tid] != 0 && args.ret == 1/
+{ @t[pid] += 1; printf("%llu|%d|1|0|%r\n", nsecs, pid, buf(@b[tid], 1)); delete(@b[tid]); }
+tracepoint:syscalls:sys_exit_read /@b[tid] != 0/
+{ $p = @b[tid]; $n = args.ret; $i = 0;
+  if ($n > 0) { @t[pid] += $n; unroll(65) { if ($i < $n) { $l = $n - $i; if ($l > 127) { $l = 127; }
+     printf("%llu|%d|%d|%d|%r\n", nsecs, pid, $n, $i, buf($p + $i, $l & 0x7f)); $i = $i + 127; } } }
+  delete(@b[tid]); }
+tracepoint:sched:sched_process_exit /@t[pid] != 0 && pid == tid/ { delete(@t[pid]); }
+END { clear(@t); clear(@b); }
+```
+
+## Complete firewall: works
+
+The full ruleset of `1-installer.md` section 1.2, with the VM's real addresses, was loaded on the clean VM over SSH:
+
+- The syntax is accepted by nftables 1.0.9, the SSH session that loaded it survived, a new SSH login worked, and DHCP renewal worked.
+- Window closed: root has no internet or DNS. DNS fails only after the client's timeout (5 s), because systemd-resolved does not pass the
+  refusal on. Window open: the internet works, the LAN router and the vLLM server stay refused at once.
+- Only uid 6101 reached vLLM. It could not reach the VM's own SSH over loopback. uids 6100 and 6102 were refused at once.
+- Closing the window stops a running download. The program still reads what the kernel had already buffered, about 400 KB here.
+
+## Telemetry assumptions
+
+Run with the exact audit rules, agent unit and recorder program of `4-telemetry-runs.md`, with the agent's directories on a loop-mounted volume:
+
+- `auditctl -l` prints the nine rules exactly as written, so they can be compared as text.
+- Renames log the **new** parent first, then the old one, in all three forms tried. Overwriting a file of the same name merges the two `DELETE`
+  records as predicted: old name, overwritten file's inode.
+- All 18 syscall events ended with `PROCTITLE`; no serial was missing.
+- The complete agent unit works, including `ProtectSystem=strict`, the hidden paths with bind mounts from below them, and the exit status file
+  (`exit-code exited 5`). `/usr`, `/etc`, `/opt` and `/var/crash` are read-only; the log, state and config directories are not accessible.
+- A bound unit stops when the supervisor's process ends.
+- A crash leaves an `ANOM_ABEND` record and no core file; the agent cannot raise the core limit. A 32-bit call kills the process and leaves a
+  `SECCOMP` record.
+- The final recorder program passes the kernel's check and records a typed `\x0a` correctly. 80,000 one-byte reads and a 20,017-byte command to dash
+  were complete, 0 lost.
+
+## Not tested yet
+
+The directory index under parallel `npm install` and `rm -rf`, the SSH revert timer, boot order, and anything against real vLLM or a real LXC.
+Delivery timing of streamed chunks at the client was not measured, because curl buffered its output.
