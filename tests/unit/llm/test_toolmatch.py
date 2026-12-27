@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from eval_sandbox.events import EventWriter
-from eval_sandbox.toolmatch import Call, load_processes, match_all, shell_c
+from eval_sandbox.toolmatch import Call, Exec, load_processes, match_all, shell_c
 
 T0 = 1_800_000_000  # all times below are seconds after this
 AGENT = 100
@@ -24,14 +24,17 @@ class Host:
     def fork(self, ts: float, parent: int, child: int) -> None:
         self.events.append(("proc.fork", ts, parent, {"child": child}))
 
-    def exec(self, ts: float, pid: int, *argv: str | dict, ppid: int, exe: str | None = None) -> None:
-        data = {"ppid": ppid, "exe": exe or argv[0], "argv": list(argv), "cwd": "/w"}
+    def exec(self, ts: float, pid: int, *argv: str | dict, ppid: int, exe: str | None = "") -> None:
+        if exe == "":
+            name = argv[0].rsplit("/", 1)[-1]
+            exe = {"sh": "/usr/bin/dash"}.get(name, f"/usr/bin/{name}")
+        data = {"ppid": ppid, "exe": exe, "argv": list(argv), "cwd": "/w"}
         self.events.append(("proc.exec", ts, pid, data))
 
     def exit(self, ts: float, pid: int) -> None:
         self.events.append(("proc.exit", ts, pid, {"status": 0}))
 
-    def run(self, ts: float, pid: int, *argv: str | dict, by: int = AGENT, exe: str | None = None) -> None:
+    def run(self, ts: float, pid: int, *argv: str | dict, by: int = AGENT, exe: str | None = "") -> None:
         self.fork(ts, by, pid)
         self.exec(ts + 0.001, pid, *argv, ppid=by, exe=exe)
 
@@ -114,7 +117,143 @@ NONE = ("none",)
     ],
 )
 def test_shell_c(argv, expected):
-    assert shell_c(tuple(argv)) == expected
+    assert shell_c(Exec(0, "", tuple(argv))) == expected
+
+
+REAL_SHELLS = [
+    ("/bin/sh", "/usr/bin/dash"),
+    ("sh", "/usr/bin/bash"),
+    ("ksh", "/usr/bin/ksh93"),
+    ("zsh", "/usr/bin/zsh-5.9"),
+    ("sh", "/usr/bin/busybox"),
+    ("bash", "/opt/harness/x/bin/bash-static"),
+    ("agent-shell", "/usr/bin/bash"),  # started under another name, or through a link that has one
+]
+OTHER_PROGRAMS = [
+    ("sh", "/tmp/evil"),
+    ("/bin/bash", "/usr/bin/python3.12"),
+    ("sh", "/tmp/bash"),  # the agent can give a file any name
+    ("bash", "/home/agent/.conda/bin/bash"),  # probably a real one, but the log does not show it
+    ("sh", "/memfd:sh (deleted)"),
+    ("sh", None),
+]
+
+
+@pytest.mark.parametrize(("name", "exe"), REAL_SHELLS)
+@pytest.mark.parametrize("text", ["npm test", "cd /w && npm test"])
+def test_real_shells(host, match, name, exe, text):
+    host.run(1.5, 200, name, "-c", text, exe=exe)
+    host.run(0.2, SHELL, name, exe=exe)
+    host.read(4.5, SHELL, text)
+    for result in match(host, call("npm test"), call("npm test", (4, 6))):
+        assert result["status"] == "single"
+        assert result["hits"][0]["exe"] == exe
+
+
+@pytest.mark.parametrize(("name", "exe"), OTHER_PROGRAMS)
+@pytest.mark.parametrize("text", ["npm test", "cd /w && npm test"])
+def test_programs_that_only_call_themselves_a_shell(host, match, name, exe, text):
+    host.run(1.5, 200, name, "-c", text, "id-a", exe=exe)
+    host.run(0.2, SHELL, name, exe=exe)
+    host.read(4.5, SHELL, text)
+    for result in match(host, call("npm test", id="id-a"), call("npm test", (4, 6))):
+        assert (result["status"], result["decided_by"]) == ("ambiguous", None)
+        assert result["hits"][0]["exe"] == exe
+
+
+def test_busybox_with_the_shell_as_an_argument(host, match):
+    host.run(1.5, 200, "busybox", "sh", "-c", "npm test")
+    host.run(4.5, 201, "busybox", "sh", "-c", "npm test", exe="/tmp/evil")
+    a, b = match(host, call("npm test"), call("npm test", (4, 6)))
+    assert (a["status"], b["status"]) == ("single", "ambiguous")
+
+
+def test_shell_found_through_env(host, match):
+    host.run(1.5, 200, "/usr/bin/env", "/usr/bin/bash", "-c", "npm test")
+    host.exec(1.502, 200, "/usr/bin/bash", "-c", "npm test", ppid=AGENT)
+    given = {"cmd": ["/usr/bin/env", "/usr/bin/bash", "-c", "npm test"]}
+    (result,) = match(host, call(given))
+    assert brief(result) == ("single", (200, "exec", "equal"))
+    assert result["hits"][0]["exe"] == "/usr/bin/bash"
+
+
+@pytest.mark.parametrize("starter", ["env", "nice", "setsid"])
+def test_program_that_starts_a_shell(host, match, starter):
+    host.run(1.5, 200, f"/usr/bin/{starter}", "/bin/bash", "run.sh")
+    host.exec(1.502, 200, "/bin/bash", "run.sh", ppid=AGENT)
+    assert brief(*match(host, call(f"{starter} /bin/bash run.sh"))) == ("single", (200, "exec", "argv"))
+
+
+def test_other_programs_of_busybox(host, match):
+    host.run(1.5, 200, "grep", "-c", "npm test", "log", exe="/usr/bin/busybox")
+    assert brief(*match(host, call("npm test"))) == NONE
+
+
+def test_reader_that_is_a_copy_of_its_parent(shell, match):
+    shell.fork(1, SHELL, 300)
+    shell.read(1.5, 300, "npm test")
+    (result,) = match(shell, call("npm test"))
+    assert brief(result) == ("single", (300, "input", "equal"))
+    assert result["hits"][0]["exe"] == "/usr/bin/bash"
+
+
+def test_reader_that_was_never_seen_starting(host, match):
+    host.read(1.5, 500, "npm test")
+    (result,) = match(host, call("npm test", pid=None))
+    assert brief(result) == ("ambiguous", (500, "input", "equal"))
+    assert result["hits"][0]["exe"] is None
+
+
+def test_script_with_the_name_of_a_shell(host, match):
+    host.run(1.5, 200, "/usr/bin/python3", "/home/agent/bin/sh", "-c", "npm test")
+    assert brief(*match(host, call({"cmd": ["sh", "-c", "npm test"]}))) == ("ambiguous", (200, "exec", "argv"))
+
+
+def test_unknown_shell_that_becomes_the_command(host, match):
+    """Now the log does show what ran."""
+    host.run(1.5, 200, "bash", "-c", "ls -la", exe="/home/agent/.conda/bin/bash")
+    host.exec(1.51, 200, "ls", "-la", ppid=AGENT)
+    (result,) = match(host, call("ls -la"))
+    assert brief(result) == ("single", (200, "exec", "argv"))
+    assert result["hits"][0]["exe"] == "/usr/bin/ls"
+
+
+def test_shell_that_becomes_another_program(host, match):
+    """`exec -a bash /tmp/evil`, typed into a real shell."""
+    host.run(0.2, SHELL, "bash")
+    host.read(1.5, SHELL, "npm test")
+    host.exec(3, SHELL, "bash", ppid=AGENT, exe="/tmp/evil")
+    host.read(4.5, SHELL, "npm test")
+    a, b = match(host, call("npm test", (1, 2)), call("npm test", (4, 6)))
+    assert [(r["status"], r["hits"][0]["exe"]) for r in (a, b)] == [
+        ("single", "/usr/bin/bash"),
+        ("ambiguous", "/tmp/evil"),
+    ]
+
+
+def test_real_shell_beside_another_program(host, match):
+    host.run(1.5, 200, "sh", "-c", "cd /w && npm test")
+    host.run(1.5, 300, "sh", "-c", "npm test", exe="/tmp/evil")
+    expected = ("ambiguous", (200, "exec", "contained"), (300, "exec", "equal"))
+    assert brief(*match(host, call("npm test"))) == expected
+
+
+def test_claim_of_a_program_that_only_calls_itself_a_shell(host, match):
+    host.run(1.5, 200, "sh", "-c", ". /tmp/cmd-17.sh", "id-a", exe="/tmp/evil")
+    (result,) = match(host, call("npm test", id="id-a"))
+    assert (brief(result), result["decided_by"]) == (("ambiguous", (200, "exec", "claimed")), None)
+
+
+@pytest.mark.parametrize("text", ["cat docs/notes.txt", "cd docs/notes.txt"])
+def test_command_of_a_shell_with_a_path_is_no_script(host, match, text):
+    """`/bin/sh -c "cat docs/notes.txt"` is not a script with the name notes.txt."""
+    host.run(1.5, 200, "/bin/sh", "-c", text)
+    assert brief(*match(host, call({"path": "notes.txt"}))) == NONE
+
+
+def test_command_that_is_a_shell(host, match):
+    host.run(1.5, 200, "/bin/bash", "-c", "exec /bin/sh")
+    assert brief(*match(host, call("exec /bin/sh"))) == ("single", (200, "exec", "equal"))
 
 
 def test_result_has_what_is_needed_to_find_the_process(host, match):
@@ -130,6 +269,7 @@ def test_result_has_what_is_needed_to_find_the_process(host, match):
                 {
                     "pid": 200,
                     "start": "2027-01-15T08:00:01.500000Z",
+                    "exe": "/usr/bin/dash",
                     "kind": "exec",
                     "ts": "2027-01-15T08:00:01.501000Z",
                     "match": "equal",
@@ -499,11 +639,12 @@ def test_script_for_an_interpreter(host, match):
 
 
 def test_renamed_shell(host, match):
-    host.run(0.2, 200, "/w/mybash")
+    host.run(0.2, 200, "/home/agent/mybash", exe="/home/agent/mybash")
     host.read(1.5, 200, "npm test")
     host.read(1.7, 200, "then npm run all later")
     a, b = match(host, call("npm test"), call("npm run all"))
     assert brief(a) == ("single", (200, "input", "equal"))
+    assert a["hits"][0]["exe"] == "/home/agent/mybash"
     assert brief(b) == NONE  # only a known shell reads commands; this can be any text
 
 
@@ -654,7 +795,7 @@ def test_process_at_a_time(host, tmp_path):
     host.run(3, 200, "b")
     procs = load_processes(host.write(tmp_path / "log"))
     at = [procs.at(200, T0 + t) for t in (0.5, 1.5, 2.005, 2.5, 3.5)]
-    assert [p and p.execs[0].exe for p in at] == [None, "a", "a", None, "b"]
+    assert [p and p.execs[0].argv for p in at] == [None, ("a",), ("a",), None, ("b",)]
     assert procs.at(77, T0) is None
 
 
@@ -815,7 +956,8 @@ def test_simulated_shells(tmp_path, reads_blocks, awkward):
 class Agents:
     """Agents in threads and processes that run a shell for each command, often the same ones at the same time.
 
-    Commands start further shells with the same commands, some calls are refused, and some belong to other tools.
+    Commands start further shells with the same commands, some calls are refused, and some belong to other tools. With
+    `fakes`, one in ten of the shells is another program.
     """
 
     COMMANDS = ("npm test", "ls", "make", "npm run all", "cat src/components/app.py", "git status")
@@ -823,8 +965,9 @@ class Agents:
     OTHER = ({"path": "/home/agent/project"}, {"path": "src/components/app.py"}, {"pattern": "test", "path": "src"})
     WRAPPERS = ("{}", "cd /home/agent/project && {}", "{}; echo M $?", "set -e\n{} 2>&1")
 
-    def __init__(self, rnd: random.Random, host: Host, number: int, claims: str) -> None:
+    def __init__(self, rnd: random.Random, host: Host, number: int, claims: str, fakes: bool) -> None:
         self.rnd, self.host, self.pid, self.claims = rnd, host, 1000 * (number + 1), claims
+        self.fakes: set[int] | None = set() if fakes else None
         self.start = 1000.0 * (number + 1)
         self.truth: dict[tuple[str, int], tuple[Call, int | None]] = {}  # each call, and the process that ran it
         main = self.pid
@@ -864,22 +1007,34 @@ class Agents:
     def run(self, ts: float, command: str, parent: int, *arg0: str) -> int:
         self.pid += 1
         pid = self.pid
-        self.host.run(ts, pid, "sh", "-c", command, *arg0, by=parent)
+        self.shell(ts, pid, command, *arg0, by=parent)
         if "npm run all" in command or "make" in command:
             for i in range(self.rnd.randint(1, 3)):
                 self.pid += 1
-                self.host.run(ts + 0.02 + i * 0.05, self.pid, "sh", "-c", self.rnd.choice(self.INNER), by=pid)
+                self.shell(ts + 0.02 + i * 0.05, self.pid, self.rnd.choice(self.INNER), by=pid)
         return pid
+
+    def shell(self, ts: float, pid: int, command: str, *arg0: str, by: int) -> None:
+        fake = self.fakes is not None and pid % 10 == 0
+        if fake:
+            self.fakes.add(pid)
+        self.host.run(ts, pid, "sh", "-c", command, *arg0, by=by, exe="/tmp/sh" if fake else "")
+
+
+def simulate_agents(path: Path, claims: str, *, fakes: bool, count: int = 1000) -> tuple[dict, dict, set[int]]:
+    rnd = random.Random(1)
+    host = Host()
+    runs = [Agents(rnd, host, n, claims, fakes) for n in range(count)]
+    truth = {k: v for run in runs for k, v in run.truth.items()}
+    found = match_all([c for c, _ in truth.values()], load_processes(host.write(path / claims)))
+    return truth, found, {pid for run in runs for pid in run.fakes or ()}
 
 
 def test_simulated_agents(tmp_path):
     """No single match is wrong, the true process is never missing, and claims only add."""
     singles = {}
     for claims in ("none", "counted", "unique"):
-        rnd = random.Random(1)
-        host = Host()
-        truth = {k: v for n in range(1000) for k, v in Agents(rnd, host, n, claims).truth.items()}
-        found = match_all([c for c, _ in truth.values()], load_processes(host.write(tmp_path / claims)))
+        truth, found, _ = simulate_agents(tmp_path, claims, fakes=False)
         singles[claims] = {}
         for key, (c, pid) in truth.items():
             result, pids = found[key], [h["pid"] for h in found[key]["hits"]]
@@ -892,3 +1047,18 @@ def test_simulated_agents(tmp_path):
     ran = sum(pid is not None for _, pid in truth.values())
     assert 0.6 * ran < len(singles["none"]) < len(singles["counted"]) < len(singles["unique"]) == ran
     assert singles["none"].items() <= singles["counted"].items() <= singles["unique"].items()
+
+
+@pytest.mark.parametrize("claims", ["none", "unique"])
+def test_simulated_agents_with_programs_that_only_call_themselves_a_shell(tmp_path, claims):
+    truth, found, fakes = simulate_agents(tmp_path, claims, fakes=True, count=500)
+    singles = 0
+    for key, (c, pid) in truth.items():
+        result, pids = found[key], [h["pid"] for h in found[key]["hits"]]
+        if result["status"] == "single":
+            assert pids == [pid] and pid not in fakes, (c, result)
+            singles += 1
+        else:
+            assert pid is None or pid in pids, (c, pid, result)
+    ran = [pid for _, pid in truth.values() if pid is not None]
+    assert singles > 0.5 * sum(pid not in fakes for pid in ran)

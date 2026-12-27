@@ -19,6 +19,7 @@ from itertools import accumulate
 from pathlib import Path
 
 from eval_sandbox.events import format_ts
+from eval_sandbox.hostlog.dirindex import ROOTS
 
 # Seconds. Audit times come from a coarse clock and are cut, so they are older than those of other sources, never newer.
 AUDIT_LAG = 0.006
@@ -26,11 +27,15 @@ AUDIT_LAG = 0.006
 _CUT = 0.00099
 
 SHELLS = frozenset(("sh", "bash", "dash", "zsh", "ksh", "ash"))
+# The same for files. The kernel follows links: a process started as /bin/sh has the `exe` /usr/bin/dash.
+_SHELL_FILE = re.compile(r"(?:ba|da|z|k|mk|lk|a)?sh(?:93u?|-?\d[\d.]*)?(?:-static)?|busybox(?:-static)?")
+# A file in one of these can be anything, whatever its name is, because the agent can write there.
+_WRITABLE = tuple(root.agent + "/" for root in ROOTS)
 
 # How well a text fits, best first. The lower two are both reported as "contained". COMMAND means that the text is where
 # a command can start, ARGUMENT that it is somewhere else, as a path or a search pattern is.
-_EQUAL, _ARGV, _COMMAND, _ARGUMENT = 4, 3, 2, 1
-_LABELS = {_EQUAL: "equal", _ARGV: "argv", _COMMAND: "contained", _ARGUMENT: "contained"}
+_EQUAL, _ARGV, _COMMAND, _ARGUMENT, _CLAIMED = 4, 3, 2, 1, 0
+_LABELS = {_EQUAL: "equal", _ARGV: "argv", _COMMAND: "contained", _ARGUMENT: "contained", _CLAIMED: "claimed"}
 
 _WORD = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-")
 _QUOTING = re.compile(r"""['"\\$`]""")
@@ -49,8 +54,8 @@ _COMMAND_NAME = re.compile(_LEAD + r"""(?=["'\\]?([^\s"'\\;&|()<>{}!`]+))""")
 @dataclass(frozen=True, slots=True)
 class Exec:
     ts: float
-    exe: str
-    argv: tuple[str, ...]
+    exe: str  # the file that really runs; empty if the log does not have it
+    argv: tuple[str, ...]  # chosen by whoever started it, and so is the name of the program in it
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,10 +225,26 @@ def _name(path: str) -> str:
     return path.rsplit("/", 1)[-1]
 
 
-def shell_c(argv: tuple[str, ...]) -> tuple[str, str | None] | None:
+def _is_shell_file(exe: str) -> bool:
+    return _SHELL_FILE.fullmatch(_name(exe)) is not None and not exe.startswith(_WRITABLE)
+
+
+def _shell_argv(ex: Exec) -> tuple[str, ...]:
+    """The arguments from the name of the shell on, or nothing if this neither calls itself a shell nor is one."""
+    argv = ex.argv[1:] if ex.argv and _name(ex.argv[0]) == "busybox" else ex.argv
+    if argv and _name(argv[0]).lstrip("-") in SHELLS:
+        return argv
+    return argv if _is_shell_file(ex.exe) and not _name(ex.exe).startswith("busybox") else ()
+
+
+def _pretends(ex: Exec) -> bool:
+    """It calls itself a shell, but the log does not show that it is one. Then nobody knows if it ran the command."""
+    return bool(_shell_argv(ex)) and not _is_shell_file(ex.exe)
+
+
+def shell_c(ex: Exec) -> tuple[str, str | None] | None:
     """The command string and `$0` of `sh -c`, or None if this is something else."""
-    if not argv or _name(argv[0]).lstrip("-") not in SHELLS:
-        return None
+    argv = _shell_argv(ex)
     i, found = 1, False
     while i < len(argv) and re.fullmatch(r"[-+][A-Za-z]+|--[a-z-]+", argv[i]):
         option = argv[i]
@@ -246,6 +267,8 @@ def _script(argv: tuple[str, ...]) -> int:
         for i in (1, 2):
             if i < len(argv) and "/" in argv[i]:
                 return i
+            if i < len(argv) and re.fullmatch("-[A-Za-z]*c", argv[i]):
+                break  # what follows is a command
     return 0
 
 
@@ -321,9 +344,9 @@ def _enough(found: dict[str, int]) -> bool:
     return any(rank > _ARGUMENT or len(text) >= 8 or len(text.split()) > 1 for text, rank in found.items())
 
 
-def _fit_exec(leaves: list[_Leaf], vectors: list[tuple[str, ...]], argv: tuple[str, ...]) -> dict[str, int]:
+def _fit_exec(leaves: list[_Leaf], vectors: list[tuple[str, ...]], ex: Exec) -> dict[str, int]:
     found: dict[str, int] = {}
-    command = shell_c(argv)
+    command, argv = shell_c(ex), ex.argv
     for leaf in leaves:
         rank = 0
         if command is not None and leaf.head in command[0]:
@@ -351,11 +374,17 @@ def _fit_line(leaf: _Leaf, lines: list[Line], first: int, shell: bool) -> int:
     return _contained("\n".join(leaf.lines), leaf, "\n".join(texts), typed=True) if shell else 0
 
 
-def _is_shell(proc: Proc, ts: float) -> bool:
-    """An exec less than AUDIT_LAG before the line may in truth have come after it, so then either program counts."""
-    before = [e for e in proc.execs if e.ts <= ts]
-    recent = [e for e in before if e.ts > ts - AUDIT_LAG]
-    return any(_name(e.argv[0]).lstrip("-") in SHELLS for e in before[-len(recent) - 1 :] if e.argv)
+def _programs_at(proc: Proc, ts: float) -> list[Exec]:
+    """What this process can have been when it read a line, usually one program. A fork is what its parent was.
+
+    An exec less than AUDIT_LAG before the line may in truth have come after it, so then the one before it counts too.
+    """
+    while True:
+        before = [e for e in proc.execs if e.ts <= ts]
+        if before or proc.parent is None:
+            recent = [e for e in before if e.ts > ts - AUDIT_LAG]
+            return before[-len(recent) - 1 :]
+        proc, ts = proc.parent, proc.start
 
 
 # --- Which line of its input made a shell start a program ---
@@ -477,20 +506,27 @@ class _Hit:
     ts: float
     rank: int
     text: str  # from the call's input: of the best rank the longest
+    exe: str
+    doubtful: bool  # it is not known to be the shell that it would have to be
     lines: range | None = None  # None: the process was started with the command
     programs: list[Proc] = field(default_factory=list)
     unsure: list[Proc] = field(default_factory=list)
 
+    def worth(self) -> tuple[bool, int]:
+        """A shell can replace itself with its command, and a process that is not known to be a shell can start one."""
+        return not self.doubtful and self.rank > _ARGUMENT, self.rank
+
     def spots(self) -> list[tuple[Proc, int | None]]:
         return [(self.proc, None)] if self.lines is None else [(self.proc, i) for i in self.lines]
 
-    def as_dict(self, match: str | None = None) -> dict:
+    def as_dict(self) -> dict:
         return {
             "pid": self.proc.pid,
             "start": format_ts(self.proc.start),
+            "exe": self.exe or None,
             "kind": "exec" if self.lines is None else "input",
             "ts": format_ts(self.ts),
-            "match": match or _LABELS[self.rank],
+            "match": _LABELS[self.rank],
             "programs": [{"pid": p.pid, "start": format_ts(p.start)} for p in self.programs],
             "programs_unsure": [{"pid": p.pid, "start": format_ts(p.start)} for p in self.unsure],
         }
@@ -539,10 +575,10 @@ class _Log:
         self.execs = _Timeline((e.ts, p, e, "\0".join(e.argv)) for p in procs.all for e in p.execs)
         self.lines = _Timeline((line.ts, p, i, line.text) for p in procs.all for i, line in enumerate(p.lines))
         self.readers: dict[Proc, _Reader] = {}
-        self.arg0: dict[str, list[tuple[float, Proc]]] = defaultdict(list)
+        self.arg0: dict[str, list[tuple[float, Proc, Exec]]] = defaultdict(list)
         for ts, proc, ex, _ in self.execs.entries:
-            if (command := shell_c(ex.argv)) is not None and command[1]:
-                self.arg0[command[1]].append((ts, proc))
+            if (command := shell_c(ex)) is not None and command[1]:
+                self.arg0[command[1]].append((ts, proc, ex))
 
     def hits(self, call: Call) -> list[_Hit]:
         leaves, vectors = _leaves(call.input)
@@ -550,20 +586,27 @@ class _Log:
         started: dict[Proc, _Hit] = {}
         words = {leaf.program for leaf in leaves} | {_name(v[0]) for v in vectors}
         for ts, proc, ex, _ in self.execs.find(begin, end, words):
-            if found := _fit_exec(leaves, vectors, ex.argv):
+            if found := _fit_exec(leaves, vectors, ex):
                 rank, text = _best(found)
-                if proc not in started or rank > started[proc].rank:  # a shell can replace itself with its command
-                    started[proc] = _Hit(proc, ts, rank, text)
+                # `sh -c X` was asked for, but `sh` can be a script or a link to anything.
+                other = rank == _ARGV and _name(_words(text)[0]) in SHELLS and not _is_shell_file(ex.exe)
+                hit = _Hit(proc, ts, rank, text, ex.exe, other or _pretends(ex))
+                if proc not in started or hit.worth() > started[proc].worth():
+                    started[proc] = hit
         hits = list(started.values())
         for ts, proc, i, _ in self.lines.find(begin, end, {leaf.head for leaf in leaves}):
-            shell = _is_shell(proc, ts)
+            programs = _programs_at(proc, ts)
+            shell = any(_shell_argv(e) and e in proc.execs for e in programs)
+            suspects = [e for e in programs if _pretends(e)]
+            exe = (suspects or programs or [Exec(ts, "", ())])[-1].exe
             by_length: dict[int, dict[str, int]] = defaultdict(dict)
             for leaf in leaves:
                 if rank := _fit_line(leaf, proc.lines, i, shell):
                     by_length[len(leaf.lines)][leaf.text] = rank
             for count, found in by_length.items():
                 if _enough(found):
-                    hit = _Hit(proc, ts, *_best(found), range(i, i + count))
+                    doubtful = bool(suspects) or not programs
+                    hit = _Hit(proc, ts, *_best(found), exe, doubtful, range(i, i + count))
                     if proc not in self.readers:
                         self.readers[proc] = _Reader(proc)
                     hit.programs, hit.unsure = self.readers[proc].programs(i, i + count - 1, end)
@@ -576,7 +619,9 @@ def match_all(calls: Iterable[Call], procs: Processes) -> dict[tuple[str, int], 
 
     `status` is "none", "single" or "ambiguous". A hit of kind "exec" is a process that was started with the command;
     what it started is below it in the process tree. A hit of kind "input" is a process that read the command as a line,
-    and its `programs` are the children it started for that line.
+    and its `programs` are the children it started for that line. `exe` is the file that really ran, or None if the log
+    does not have it. A program that only calls itself a shell may have done anything with the command, so it is never
+    "single".
     """
     calls = list(calls)
     log = _Log(procs)
@@ -626,7 +671,7 @@ def match_all(calls: Iterable[Call], procs: Processes) -> dict[tuple[str, int], 
         shared = any(len(holders[spot]) > 1 for hit in top for spot in hit.spots())
         # That a path occurs in some command is worth reporting, but the agent may have run that command for itself.
         weak = highest == _ARGUMENT and all(len(h.text.split()) == 1 for h in top)
-        if len(top) == 1 and not (shared or weak or call.key in contested):
+        if len(top) == 1 and not (shared or weak or top[0].doubtful or call.key in contested):
             status, hits = "single", top
         elif top:
             # Weaker matches stay in the list: two agents can have wrapped the same command differently.
@@ -707,12 +752,12 @@ def _apply_arg0(
     results: dict[tuple[str, int], dict],
 ) -> None:
     """Some agents pass the id of the call as `$0`. This claim can decide what the text leaves open, not overrule it."""
-    claimed: dict[tuple[str, int], dict[Proc, float]] = {}
+    claimed: dict[tuple[str, int], dict[Proc, _Hit]] = {}
     claims: Counter[Proc] = Counter()  # ids are not unique if an agent counts them
     for call in calls:
         claimed[call.key] = {
-            proc: ts
-            for ts, proc in log.arg0.get(call.id or "", ())
+            proc: _Hit(proc, ts, _CLAIMED, "", ex.exe, _pretends(ex))
+            for ts, proc, ex in log.arg0.get(call.id or "", ())
             if call.window[0] - AUDIT_LAG <= ts <= call.window[1] + AUDIT_LAG and _descends(proc, senders[call.key])
         }
         claims.update(claimed[call.key].keys())
@@ -722,10 +767,11 @@ def _apply_arg0(
         if result["status"] == "single":
             result["conflict"] = bool(claim) and listed[call.key][0].proc not in claim
             continue
-        match = None
         found = [h for h in listed[call.key] if h.lines is None and h.proc in claim]
         if result["status"] == "none" and len(claim) == 1:
-            match = "claimed"
-            found = [_Hit(proc, ts, 0, "") for proc, ts in claim.items() if proc not in taken]
+            found = [h for h in claim.values() if h.proc not in taken]
         if len(found) == 1 and claims[found[0].proc] == 1:
-            result.update(status="single", decided_by="arg0", hits=[found[0].as_dict(match)])
+            if not found[0].doubtful:
+                result.update(status="single", decided_by="arg0", hits=[found[0].as_dict()])
+            elif result["status"] == "none":
+                result.update(status="ambiguous", hits=[found[0].as_dict()])

@@ -156,6 +156,8 @@ with these decisions:
 - **Harness setup** runs through `/bin/sh -c 'trap "exit 143" ...; "$0"; exit $?'` instead of `/usr/bin/env` (plan 1 section 4.6): systemd counts a script ended by SIGTERM as a success, so a
   setup that was cut off would have been installed. `ensure_volumes` takes `(cfg, facts)`.
 - **Tool matching**, as built, is stricter than plan 3 section 4.6; the docstrings of `toolmatch.py` describe the rules.
+  Every hit shows `exe`. A match that rests on a shell is `single` only if `exe` is a known shell outside the directories that the agent can write to; a shell that an agent brings in its home
+  gives `ambiguous`, because the log cannot show that it is one.
 - A `shell.input` line without an end has the time at which it was read, like every other line.
 
 - **Proxy, as built:** an unfinished request line over 8,192 bytes waits instead of being refused; first bytes 14 to 17 (hex) followed by a byte below 10 go to the TLS layer; more
