@@ -9,6 +9,7 @@ Everything about the owner's network comes from the environment and is never wri
     EVAL_PVE_TOKEN         USER@REALM!NAME=SECRET
     EVAL_PVE_FINGERPRINT   SHA-256 of the server's certificate, with or without colons
     EVAL_PVE_SNAPSHOT      default: eval-clean-8g
+    EVAL_SSH_FROM          the network that may log in, for example 192.0.2.0/24; default: only the address we have now
 """
 
 import hashlib

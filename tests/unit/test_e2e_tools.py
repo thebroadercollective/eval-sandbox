@@ -1202,6 +1202,15 @@ def test_our_address_is_taken_from_the_connection() -> None:
         runner.render_config(runner.client_address("fe80::1%ens18 50000 fe80::2%ens18 22"))
 
 
+def test_who_may_log_in() -> None:
+    connection = "192.0.2.10 50000 198.51.100.5 22"
+    assert runner.login_network(connection, {}) == "192.0.2.10"
+    assert runner.login_network(connection, {"EVAL_SSH_FROM": "192.0.2.0/24"}) == "192.0.2.0/24"
+    for wrong, why in (("203.0.113.0/24", "lock us out"), ("192.0.2.10/24", "not a network"), ("lan", "not a network")):
+        with pytest.raises(vm.VmError, match=why):
+            runner.login_network(connection, {"EVAL_SSH_FROM": wrong})
+
+
 def test_an_installation_is_recognised_by_what_it_consists_of(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     before = runner.fingerprint(CONFIG)
     assert before == runner.fingerprint(CONFIG) != runner.fingerprint(CONFIG + "\n")

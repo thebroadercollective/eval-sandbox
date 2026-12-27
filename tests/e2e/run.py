@@ -32,7 +32,7 @@ import time
 import tomllib
 import urllib.request
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -178,6 +178,23 @@ def client_address(ssh_connection: str) -> str:
         return str(ipaddress.ip_address(ssh_connection.split()[0]))
     except (IndexError, ValueError):
         raise VmError(f"$SSH_CONNECTION on the VM is {ssh_connection!r}: no address in it") from None
+
+
+def login_network(ssh_connection: str, env: Mapping[str, str] = os.environ) -> str:
+    """Who may log in to the VM: the network in EVAL_SSH_FROM, by default only our own address.
+
+    With only one address, the firewall locks us out for good as soon as DHCP gives us another one.
+    """
+    ours = client_address(ssh_connection)
+    network = env.get("EVAL_SSH_FROM")
+    if not network:
+        return ours
+    try:
+        if ipaddress.ip_address(ours) in ipaddress.ip_network(network):
+            return network
+    except ValueError as exc:
+        raise VmError(f"EVAL_SSH_FROM is not a network: {exc}") from None
+    raise VmError(f"EVAL_SSH_FROM is {network}, but we are connected from {ours}: the VM would lock us out")
 
 
 def served_models(url: str) -> list[str]:
@@ -376,7 +393,7 @@ class Pass:
             self.set_clock()
         connection = self.vm.ssh("echo $SSH_CONNECTION").stdout.decode()
         url = self.options.real_llm
-        self.ssh_from = client_address(connection)
+        self.ssh_from = login_network(connection)
         self.real_llm = (url, served_models(url)) if url else None
         self.config = render_config(self.ssh_from, tools=self.options.tools, real_llm=self.real_llm)
         with self.stage("copy"):

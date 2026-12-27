@@ -38,7 +38,7 @@ if __name__ == "__main__":
     sys.path[0] = str(ROOT)  # not this directory, which has an sshguard.py
 
 from eval_sandbox import config, constants  # noqa: E402
-from tests.e2e.run import Pass, client_address, unit_command  # noqa: E402
+from tests.e2e.run import Pass, login_network, unit_command  # noqa: E402
 from tests.e2e.vm import STUBNET, WORK, Vm, VmError  # noqa: E402
 from tests.vm.on_vm import (  # noqa: E402
     AGENT_IMAGE,
@@ -806,7 +806,7 @@ class Acceptance(Pass):
         with self.stage("clock and copy"):
             self.set_clock()
             self.copy()
-        self.ssh_from = client_address(self.vm.ssh("echo $SSH_CONNECTION").stdout.decode())
+        self.ssh_from = login_network(self.vm.ssh("echo $SSH_CONNECTION").stdout.decode())
         self.config = render_config(self.ssh_from, downloads=self.options.downloads)
         if first == "install":
             self.before = self.remote("before")

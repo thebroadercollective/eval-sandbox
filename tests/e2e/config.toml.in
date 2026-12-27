@@ -3,7 +3,7 @@
 version = 1
 
 [admin]
-ssh_from = ["@@{ssh_from}"]          # only the machine that runs the tests
+ssh_from = ["@@{ssh_from}"]          # the machine that runs the tests, or EVAL_SSH_FROM
 
 [agent]
 memory_max  = "75%"
