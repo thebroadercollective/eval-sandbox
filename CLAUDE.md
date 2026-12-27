@@ -32,7 +32,7 @@ The agent runs as uid 6100 in its own network namespace. The only thing it can r
 
 ## Constraints that shape the code
 
-- Development happens on macOS, but the target is Ubuntu only. Never run `install.sh` or `eval-sandbox` on the development machine. Code that needs Linux keeps its logic in pure functions so that it can be tested here.
+- Development happens on macOS, but the target is Ubuntu only. Never run `install.sh` or `eval-sandbox` on the development machine. The same goes for the `host-*` scenarios in `tests/e2e/scenarios/`: their commands write outside the work directory and contact real host names. The `llm-*` scenarios are safe. Code that needs Linux keeps its logic in pure functions so that it can be tested here.
 - Every feature must work with an agent that cooperates in no way. Identifiers an agent happens to send are used as extra information, labelled as claims.
 - A change must not open a path around the gateway or the proxies, and a failed component must leave the agent with no network, not an open one. A service that cannot write its log stops.
 - When the logs cannot settle something, say so in the output (`null`, `ambiguous`, `unsure`). Never guess.

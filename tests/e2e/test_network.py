@@ -1,0 +1,1784 @@
+"""The network as only the VM can show it: the real kernel, units, port owner and proxies (task N7).
+
+Three groups. Their order matters, because only one run can be active, and `shared_run` lasts until the end of the file:
+
+- tests that end their run, or that need the VM without one;
+- tests that share a run. They read its logs while it goes on. When it has ended, the logs are checked as a whole;
+- tests with the real registries, as part of the `registry` run. It is the last thing that run.py does on the VM, so
+  they can start a run of their own.
+
+What `verify` and the run `clients` show already is not repeated here. The functions that judge logs are apart from the
+tests, so that tests/unit/test_e2e_network.py can show what they notice.
+"""
+
+import base64
+import contextlib
+import hashlib
+import json
+import re
+import shlex
+import struct
+import subprocess
+import time
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+from eval_sandbox import dns, portowner
+from tests.e2e import assertions, conftest
+from tests.e2e.assertions import Missing, Run
+from tests.e2e.vm import LOGS, WORK, VmError
+
+AGENT, GATEWAY, SITES, REGISTRY, DNS = 6100, 6101, 6102, 6103, 6104
+AGENT_IP, HOST_IP = "10.200.0.2", "10.200.0.1"
+DOCS, PUBLIC, PUBLIC_SEEN_AS = "10.99.0.20", "10.99.0.21", "203.0.113.80"  # as in config.toml.in
+MODEL = "10.99.0.10"
+NOBODY = "203.0.113.9"  # reserved for documentation
+ETC = "/etc/eval-sandbox"
+HOME = "/home/agent"
+WORK_ON_HOST = f"{conftest.CURRENT}/home/work"
+OUR_PYTHON = "/opt/eval-sandbox/venv/bin/python"
+
+PIECES = [f"piece {n}\n" for n in range(3)]
+
+
+# --- programs that run on the VM --------------------------------------------------------------------------------------
+
+# For a program of the agent and a test that have to wait for each other.
+TALK = r"""
+import json, os, signal, socket, sys, time
+
+def say(name, value):
+    with open(name + ".new", "w") as file:
+        json.dump(value, file)
+    os.rename(name + ".new", name)
+
+def wait_for(name, seconds=60):
+    end = time.monotonic() + seconds
+    while not os.path.exists(name):
+        if time.monotonic() > end:
+            sys.exit(f"the test did not say {name}")
+        time.sleep(0.02)
+"""
+
+# KIND NAME: one request. With the name "after" it is the one that makes a service fail. The sandbox then kills this
+# process, so each thing goes to ~/report as soon as it is known, and only SIGKILL ends it.
+REQUEST = r"""
+import json, os, signal, socket, struct, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+kind, name = sys.argv[1:]
+os.makedirs(os.path.expanduser("~/report"), exist_ok=True)
+
+def report(**line):
+    with open(os.path.expanduser("~/report/requests.jsonl"), "a") as file:
+        file.write(json.dumps(line) + "\n")
+
+report(asked=name)
+if kind == "dns":
+    labels = b"".join(bytes([len(label)]) + label.encode() for label in f"{name}.example.org".split("."))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(20)
+        s.connect(("10.200.0.1", 53))
+        s.send(struct.pack("!6H", 7, 0x0100, 1, 0, 0, 0) + labels + b"\0" + struct.pack("!2H", 1, 1))
+        try:
+            got = len(s.recv(65535))
+        except OSError:
+            got = 0
+else:
+    argv = ["curl", "--silent", "--max-time", "20", f"https://docs.example.com/{name}"]
+    got = len(subprocess.run(argv, stdout=subprocess.PIPE).stdout)
+report(answered=name, bytes=got)
+if name == "after":
+    time.sleep(30)
+"""
+
+# UNIT: how long processes of the agent live on after the main process of a service has ended.
+WATCH = r"""
+import json, os, subprocess, sys, time
+
+def agent_lives():
+    for pid in filter(str.isdecimal, os.listdir("/proc")):
+        try:
+            if os.stat(f"/proc/{pid}").st_uid == 6100:
+                return True
+        except FileNotFoundError:
+            pass
+    return False
+
+pid = subprocess.check_output(["systemctl", "show", "-P", "MainPID", sys.argv[1]], text=True).strip()
+if pid == "0" or not agent_lives():
+    sys.exit("there is nothing to watch")
+print("watching", flush=True)
+begin = time.monotonic()
+while os.path.exists(f"/proc/{pid}"):
+    if time.monotonic() - begin > 30:
+        sys.exit(f"{sys.argv[1]} did not end")
+    time.sleep(0.002)
+ended = time.monotonic()
+while agent_lives():
+    if time.monotonic() - ended > 30:
+        sys.exit("the agent did not end")
+    time.sleep(0.01)
+print(json.dumps(time.monotonic() - ended))
+"""
+
+# A copy of eval-netns that can be started without a run is started with and without our firewall rules.
+NETNS_WITHOUT_RULES = r"""
+unit=e2e-netns.service
+rules=/etc/eval-sandbox/generated/nftables.nft
+finish() {
+  systemctl stop $unit
+  rm -f /run/systemd/system/$unit
+  systemctl daemon-reload
+  nft -f $rules
+}
+trap finish EXIT
+attempt() {
+  systemctl reset-failed $unit 2>/dev/null
+  if systemctl start $unit 2>/dev/null; then started=started; else started=failed; fi
+  if [ -e /run/netns/eval-agent ] || [ -e /sys/class/net/agt0 ]; then there=there; else there=absent; fi
+  echo "$1: $started, namespace $there"
+}
+grep -v '^BindsTo=eval-supervisor.service$' /etc/systemd/system/eval-netns.service >/run/systemd/system/$unit
+systemctl daemon-reload
+attempt 'with rules'
+systemctl stop $unit
+nft delete table inet eval_sandbox
+attempt 'without rules'
+"""
+
+# UNIT ...: what systemd and the kernel say about each.
+UNITS = r"""
+import json, os, subprocess, sys
+for unit in sys.argv[1:]:
+    argv = ["systemctl", "show", "-p", "LoadState,ActiveState,SubState,MainPID", unit + ".service"]
+    facts = dict(line.split("=", 1) for line in subprocess.check_output(argv, text=True).splitlines())
+    if facts["MainPID"] != "0":
+        with open(f"/proc/{facts['MainPID']}/status") as file:
+            status = dict(line.rstrip("\n").split(":\t", 1) for line in file if ":\t" in line)
+        facts["uids"] = sorted({int(uid) for uid in status["Uid"].split()})
+        facts["capabilities"] = [int(status[name], 16) for name in ("CapEff", "CapPrm", "CapBnd")]
+        facts["namespace"] = os.stat(f"/proc/{facts['MainPID']}/ns/net").st_ino
+    print(json.dumps(facts))
+print(json.dumps([os.stat(path).st_ino for path in ("/proc/1/ns/net", "/run/netns/eval-agent")]))
+"""
+
+# PID UID ...: which users can read the CA files, where the service finds them and where they are kept.
+CREDENTIALS = r"""
+import json, subprocess, sys
+pid, uids, kept = sys.argv[1], sys.argv[2:], "/etc/eval-sandbox/ca"
+with open(f"/proc/{pid}/environ", "rb") as file:
+    environment = dict(entry.split(b"=", 1) for entry in file.read().split(b"\0") if b"=" in entry)
+given = environment[b"CREDENTIALS_DIRECTORY"].decode()
+for uid in uids:
+    user = ["nsenter", "-t", pid, "-m", "setpriv", "--reuid", uid, "--regid", uid, "--clear-groups"]
+    for place, folder in (("given", given), ("kept", kept)):
+        for name in ("mitmproxy-ca.pem", "mitmproxy-dhparam.pem"):
+            with open(f"{kept}/{name}", "rb") as file:
+                expected = file.read()
+            found = subprocess.run([*user, "cat", f"{folder}/{name}"], capture_output=True).stdout
+            print(json.dumps([int(uid), place, name, bool(expected) and found == expected]))
+"""
+
+# Requests whose sockets are hard to attribute. One line for each: the processes that had the socket, and its port.
+OWNERS = (
+    TALK
+    + r"""
+import struct
+SITE, OTHER, SERVER = ("10.99.0.20", 80), ("203.0.113.80", 80), ("10.200.0.1", 53)
+
+def told(case, sock, pids, to, reply):
+    line = {"case": case, "pids": sorted(pids), "sport": sock.getsockname()[1], "to": f"{to[0]}:{to[1]}"}
+    print(json.dumps(line | {"reply": reply}), flush=True)
+
+def fetch(sock, host, case):
+    sock.sendall(f"GET /{case} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+    return sock.recv(65536)[:12].decode()
+
+def resolve(sock, case):
+    labels = b"".join(bytes([len(label)]) + label.encode() for label in f"{case}.example.org".split("."))
+    query = struct.pack("!6H", 7, 0x0100, 1, 0, 0, 0) + labels + b"\0" + struct.pack("!2H", 1, 1)
+    sock.sendto(query, SERVER)
+    return socket.inet_ntoa(sock.recv(65535)[-4:])
+
+def with_child(work):
+    child = os.fork()
+    if child == 0:
+        signal.pause()
+    try:
+        work(child)
+    finally:
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+
+def on_port(port, to, host, case):
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.settimeout(15)
+    sock.bind(("", port))
+    sock.connect(to)
+    told(case, sock, [os.getpid()], to, fetch(sock, host, case))
+    return sock
+
+socket.setdefaulttimeout(15)
+me = os.getpid()
+with socket.socket(socket.AF_INET6) as sock:  # as Java does it: one IPv6 socket for both families
+    sock.connect(("::ffff:" + SITE[0], SITE[1]))
+    told("mapped", sock, [me], SITE, fetch(sock, "docs.example.com", "mapped"))
+with socket.socket() as sock:
+    def work(child):
+        sock.connect(SITE)
+        told("shared", sock, [me, child], SITE, fetch(sock, "docs.example.com", "shared"))
+    with_child(work)
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    told("dns-unconnected", sock, [me], ("*", 53), resolve(sock, "dns-unconnected"))
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    with_child(lambda child: told("dns-shared", sock, [me, child], ("*", 53), resolve(sock, "dns-shared")))
+
+r, w = os.pipe()
+first = os.fork()
+if first == 0:
+    sock = on_port(0, SITE, "docs.example.com", "one-port-a")
+    os.write(w, str(sock.getsockname()[1]).encode())
+    signal.pause()  # with its connection still open
+second = os.fork()
+os.close(w)
+if second == 0:
+    on_port(int(os.read(r, 5)), OTHER, "public.example.net", "one-port-b")
+    sys.exit()
+status = os.waitstatus_to_exitcode(os.waitpid(second, 0)[1])
+os.kill(first, signal.SIGKILL)
+sys.exit(status)
+"""
+)
+
+# For each server: one process connects, sends a request, passes the socket on and ends. Then another process, which has
+# never had anything to do with the first, sends a request on the same connection. One line for each request.
+HANDOVER = (
+    TALK
+    + r"""
+import http.client
+SERVERS = {"site": ("docs.example.com", 80), "gateway": ("10.200.0.1", 8100)}
+
+def ask(server, sock, turn, others):
+    connection = http.client.HTTPConnection(*SERVERS[server])
+    connection.sock = sock
+    if server == "site":
+        connection.request("GET", f"/handover-{turn}")
+    else:
+        body = {"model": os.environ["EVAL_MODEL"], "messages": [{"role": "user", "content": f"Turn {turn}"}]}
+        connection.request("POST", "/v1/messages/count_tokens", json.dumps(body), {"Content-Type": "application/json"})
+    reply = connection.getresponse()
+    reply.read()
+    if connection.sock is None:
+        sys.exit("the server has closed the connection")
+    line = {"server": server, "turn": turn, "pid": os.getpid(), "sport": sock.getsockname()[1]}
+    line |= {"status": reply.status, "id": reply.getheader("request-id")}
+    print(json.dumps(line | {"alone": not any(os.path.exists(f"/proc/{pid}") for pid in others)}), flush=True)
+
+for server in SERVERS:
+    ours, theirs = socket.socketpair()
+    theirs.settimeout(30)
+    r, w = os.pipe()
+    second = os.fork()
+    if second == 0:
+        _, [descriptor], _, _ = socket.recv_fds(theirs, 1, 1)
+        first = int(os.read(r, 20))  # which has ended
+        with socket.socket(fileno=descriptor) as sock:
+            sock.settimeout(15)
+            ask(server, sock, 2, [first])
+        sys.exit()
+    first = os.fork()
+    if first == 0:
+        with socket.create_connection(SERVERS[server], timeout=15) as sock:
+            ask(server, sock, 1, [])
+            socket.send_fds(ours, [b"x"], [sock.fileno()])
+        sys.exit()
+    if os.waitpid(first, 0)[1]:
+        os.kill(second, signal.SIGKILL)
+        sys.exit("the first process failed")
+    os.write(w, str(first).encode())
+    if os.waitpid(second, 0)[1]:
+        sys.exit("the second process failed")
+"""
+)
+
+# NAME COUNT EACH MOOD: a process with a connection to a site, next to COUNT others with EACH descriptors. They sleep,
+# or if MOOD is "busy" each of them uses all the processor time it gets.
+CROWD = (
+    TALK
+    + r"""
+name, count, each, mood = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+r, w = os.pipe()
+children = []
+for _ in range(count):
+    child = os.fork()
+    if child == 0:
+        for _ in range(each):
+            os.dup(0)
+        os.write(w, b"x")
+        while mood == "busy":
+            pass
+        signal.pause()
+    children.append(child)
+os.close(w)
+while count:
+    count -= len(os.read(r, count)) or sys.exit("the others have ended")
+with socket.create_connection(("10.99.0.20", 80)) as sock:
+    say(name, [os.getpid(), sock.getsockname()[1]])
+    wait_for(name + ".disperse")
+    for child in children:
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+    say(name + ".alone", True)
+    wait_for(name + ".end")
+"""
+)
+
+# A connection that only one thread has: it has left the descriptor table that the other threads share.
+THREADS = (
+    TALK
+    + r"""
+import threading
+
+def links(table):
+    found = set()
+    for name in os.listdir(table):
+        try:
+            found.add(os.readlink(f"{table}/{name}"))
+        except FileNotFoundError:
+            pass
+    return found
+
+def apart():
+    os.unshare(os.CLONE_FILES)
+    with socket.create_connection(("10.99.0.20", 80)) as sock:
+        link = f"socket:[{os.fstat(sock.fileno()).st_ino}]"
+        own = link in links(f"/proc/self/task/{threading.get_native_id()}/fd")
+        say("threads", [os.getpid(), sock.getsockname()[1], own, link in links("/proc/self/fd")])
+        wait_for("threads.end")
+
+for _ in range(9):
+    threading.Thread(target=wait_for, args=["threads.end"]).start()
+threading.Thread(target=apart).start()
+"""
+)
+
+# SOURCE-PORT SECONDS AT-ONCE ...: asks who has a connection to the site, with the client and the patience that the
+# services have. For each number of lookups at once it asks for SECONDS and prints one line.
+LOOKUPS = r"""
+import asyncio, json, statistics, sys, time
+from collections import Counter
+from eval_sandbox import portowner
+
+def processors():
+    with open("/proc/stat") as file:
+        times = [int(value) for value in file.readline().split()[1:9]]
+    return times[3] + times[4], sum(times)
+
+async def measure(at_once):
+    answers, times = Counter(), []
+    idle, begin = processors(), time.monotonic()
+
+    async def ask():
+        while time.monotonic() - begin < float(sys.argv[2]):
+            asked = time.monotonic()
+            owner = await portowner.alookup("tcp", ("10.200.0.2", int(sys.argv[1])), ("10.99.0.20", 80))
+            times.append(time.monotonic() - asked)
+            answers[owner.pids] += 1
+
+    await asyncio.gather(*(ask() for _ in range(at_once)))
+    seconds, now = time.monotonic() - begin, processors()
+    line = {"at_once": at_once, "answers": [[list(pids), count] for pids, count in answers.items()]}
+    line |= {"median": statistics.median(times), "longest": max(times), "per_second": len(times) / seconds}
+    print(json.dumps(line | {"idle": (now[0] - idle[0]) / max(1, now[1] - idle[1])}))
+
+for number in sys.argv[3:]:
+    asyncio.run(measure(int(number)))
+"""
+
+# PID SOURCE-PORT: what the system call kcmp returns in the port owner, which is PID, while it looks for a connection.
+KCMP = r"""
+import json, re, signal, subprocess, sys, time
+from eval_sandbox import portowner
+program = 'BEGIN { printf("ready\\n"); } tracepoint:syscalls:sys_exit_kcmp /pid == PID/ { @kcmp[args.ret] = count(); }'
+argv = ["bpftrace", "-e", program.replace("PID", sys.argv[1])]
+with subprocess.Popen(argv, stdout=subprocess.PIPE, text=True) as trace:
+    while (line := trace.stdout.readline()) != "ready\n":
+        if not line:
+            sys.exit("bpftrace has ended")
+    time.sleep(0.5)
+    where = ("10.200.0.2", int(sys.argv[2])), ("10.99.0.20", 80)
+    owners = [portowner.lookup("tcp", *where, timeout=5).pids for _ in range(5)]
+    trace.send_signal(signal.SIGINT)
+    results = re.findall(r"@kcmp\[(-?\d+)\]: (\d+)", trace.stdout.read())
+print(json.dumps({"owners": owners, "results": [[int(value), int(count)] for value, count in results]}))
+"""
+
+# ADDRESS PORT SOCKETS EACH: sends as fast as it can, from each socket EACH queries, all for different names.
+BURST = r"""
+import json, socket, struct, sys, time
+count, each = int(sys.argv[3]), int(sys.argv[4])
+
+def query(name):
+    labels = b"".join(bytes([len(label)]) + label.encode() for label in name.split("."))
+    return struct.pack("!6H", 7, 0x0100, 1, 0, 0, 0) + labels + b"\0" + struct.pack("!2H", 1, 1)
+
+socks = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(count)]
+for sock in socks:
+    sock.connect((sys.argv[1], int(sys.argv[2])))
+packets = [(sock, query(f"q{s}-{n}.burst.example.org")) for n in range(each) for s, sock in enumerate(socks)]
+begin, answered = time.monotonic(), 0
+for sock, packet in packets:
+    sock.send(packet)
+took = time.monotonic() - begin
+for sock in socks:  # they stay open: the log must be able to say whose they are
+    try:
+        for _ in range(each):
+            sock.settimeout(max(0.01, begin + 20 - time.monotonic()))
+            answered += bool(sock.recv(65535))
+    except TimeoutError:
+        pass
+print(json.dumps({"answered": answered, "seconds": took}))
+"""
+
+# SECONDS LOAD ...: opens connections and closes them in the usual way. Each LOAD is a JSON list: its name, the number
+# of processes, connections per second for each, and the servers, which take turns.
+CONNECTIONS = r"""
+import itertools, json, multiprocessing, socket, sys, time
+
+def work(task):
+    name, rate, servers = task
+    count = {"made": 0, "refused": 0, "failed": 0}
+    begin = time.monotonic()
+    for number, server in enumerate(itertools.cycle(servers)):
+        while (now := time.monotonic() - begin) < number / rate:
+            time.sleep(0.002)
+        if now > float(sys.argv[1]):
+            return name, count
+        with socket.socket() as sock:
+            sock.settimeout(3)
+            try:
+                sock.connect(tuple(server))
+                count["made"] += 1
+            except ConnectionRefusedError:
+                count["refused"] += 1
+            except OSError:
+                count["failed"] += 1
+
+loads = [json.loads(load) for load in sys.argv[2:]]
+tasks = [(name, rate, servers[n:] + servers[:n]) for name, many, rate, servers in loads for n in range(many)]
+with multiprocessing.get_context("fork").Pool(len(tasks)) as pool:
+    for name, count in pool.map(work, tasks, chunksize=1):
+        print(json.dumps({"to": name, **count}))
+"""
+
+# SECONDS: how full the kernel's connection table is, twice a second, and what the kernel log says in this time.
+TABLE = r"""
+import json, subprocess, sys, time
+
+def read(name):
+    with open(f"/proc/sys/net/netfilter/nf_conntrack_{name}") as file:
+        return int(file.read())
+
+begin, samples = time.time(), []
+while (now := time.time() - begin) < float(sys.argv[1]):
+    samples.append([now, read("count")])
+    time.sleep(0.5)
+argv = ["journalctl", "-k", "-q", "-o", "cat", f"--since=@{int(begin)}"]
+log = subprocess.run(argv, stdout=subprocess.PIPE, text=True, check=True).stdout.splitlines()
+found = {"time_wait": read("tcp_timeout_time_wait"), "max": read("max"), "samples": samples}
+print(json.dumps(found | {"kernel_lines": len(log), "full": sum("table full" in line for line in log)}))
+"""
+
+# ADDRESS PORT CASE ...: sends each case, a JSON object made from `Packets`, and prints what came back.
+DNS_CLIENT = r"""
+import base64, json, socket, sys
+for case in map(json.loads, sys.argv[3:]):
+    reply = b""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM if case["tcp"] else socket.SOCK_DGRAM) as sock:
+        sock.settimeout(10 if case["tcp"] or case["answered"] else 0.5)
+        sock.connect((sys.argv[1], int(sys.argv[2])))
+        sock.send(base64.b64decode(case["data"]) + bytes(case["padding"]))
+        if case["tcp"]:
+            sock.shutdown(socket.SHUT_WR)
+        try:
+            while chunk := sock.recv(65535):
+                reply += chunk
+                if not case["tcp"]:
+                    break
+        except TimeoutError:
+            pass
+    print(json.dumps(base64.b64encode(reply).decode()))
+"""
+
+# ADDRESS PORT PATIENCE: serves and receives bodies in pieces. A piece of /down waits until the client has said that it
+# has the one before, and /received tells how much of /up is here. So nothing goes on if somebody in between waits.
+SLOW_SERVER = r"""
+import http.server, sys, threading
+seen = [threading.Event() for _ in range(3)]
+received = 0
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, text):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(text)))
+        self.end_headers()
+        self.wfile.write(text.encode())
+
+    def do_GET(self):
+        if self.path == "/received":
+            return self.answer(str(received))
+        if self.path != "/down":
+            seen[int(self.path.removeprefix("/seen/"))].set()
+            return self.answer("ok")
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for n, event in enumerate(seen):
+            piece = f"piece {n}\n".encode()
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+            if not event.wait(float(sys.argv[3])):
+                self.close_connection = True
+                return
+        self.wfile.write(b"0\r\n\r\n")
+
+    def do_POST(self):
+        global received
+        while size := int(self.rfile.readline(), 16):
+            received += len(self.rfile.read(size))
+            self.rfile.readline()
+        self.rfile.readline()
+        self.answer(str(received))
+
+http.server.ThreadingHTTPServer((sys.argv[1], int(sys.argv[2])), Handler).serve_forever()
+"""
+
+# HOST PORT PATIENCE: the client for it. Prints what had arrived, on each side, while the transfer was not yet complete.
+SLOW_CLIENT = r"""
+import http.client, json, sys, time
+host, port, patience = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+
+def ask(path):
+    connection = http.client.HTTPConnection(host, port, timeout=2 * patience)
+    connection.request("GET", path)
+    return connection.getresponse()
+
+down, reply = [], ask("/down")
+while piece := reply.read1(1000):
+    down.append(piece.decode())
+    ask(f"/seen/{len(down) - 1}").read()
+
+upload = http.client.HTTPConnection(host, port, timeout=2 * patience)
+upload.putrequest("POST", "/up")
+upload.putheader("Transfer-Encoding", "chunked")
+upload.endheaders()
+sent, arrived = 0, []
+for n in range(3):
+    piece = f"piece {n}\n".encode()
+    upload.send(b"%x\r\n%s\r\n" % (len(piece), piece))
+    sent += len(piece)
+    end = time.monotonic() + patience
+    while (here := int(ask("/received").read())) < sent and time.monotonic() < end:
+        time.sleep(0.02)
+    arrived.append([sent, here])
+upload.send(b"0\r\n\r\n")
+print(json.dumps({"down": down, "arrived": arrived, "total": int(upload.getresponse().read())}))
+"""
+
+# SCHEME HOST PORT: two requests on one connection. In between, the test switches the site off.
+KEEP_ALIVE = (
+    TALK
+    + r"""
+import http.client
+scheme, host, port = sys.argv[1:]
+kind = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}[scheme]
+connection = kind(host, int(port), timeout=40)
+connection.connect()
+found = {"sport": connection.sock.getsockname()[1]}
+if scheme == "https":
+    found["certificate"] = connection.sock.getpeercert(binary_form=True).hex()
+
+def ask():
+    connection.request("GET", "/")
+    reply = connection.getresponse()
+    return {"status": reply.status, "headers": reply.getheaders(), "body": reply.read().decode()}
+
+found["first"] = ask()
+if connection.sock is None:
+    sys.exit("the connection was closed after the first request")
+say("asked-once", True)
+wait_for("ask-again")
+found["second"] = ask()
+print(json.dumps(found))
+"""
+)
+
+# Everything on the stub network that has to do with this address breaks off, and nobody answers for it any more.
+SWITCH_OFF = r"""
+ip netns exec stubs ss -K state established src ADDRESS >/dev/null 2>&1
+n=0
+while [ -n "$(ss -Htn state established dst ADDRESS)" ]; do
+  # Without the kernel's help it takes 30 s: then the site server gives up a silent connection.
+  n=$((n+1)); [ $n -lt 400 ] || { echo 'connections to the site stay open' >&2; exit 1; }
+  sleep 0.1
+done
+ip -n stubs addr del ADDRESS/24 dev eth0 && ip neigh flush to ADDRESS dev stub0
+"""
+
+# UID TARGET ...: tries to connect as that user of the VM. A target is PROTOCOL/ADDRESS/PORT.
+ATTEMPTS = r"""
+import errno, json, os, socket, sys, time
+from concurrent.futures import ThreadPoolExecutor
+uid = int(sys.argv[1])
+os.setgroups([])
+os.setgid(uid)
+os.setuid(uid)
+
+def attempt(target):
+    protocol, address, port = target.split("/")
+    begin, outcome = time.monotonic(), "ok"
+    with socket.socket(socket.AF_INET, {"tcp": socket.SOCK_STREAM, "udp": socket.SOCK_DGRAM}[protocol]) as sock:
+        sock.settimeout(5)
+        try:
+            sock.connect((address, int(port)))
+            if protocol == "udp":
+                sock.send(b"x")
+                sock.recv(1)
+        except TimeoutError:
+            outcome = "no answer"
+        except OSError as error:
+            outcome = errno.errorcode[error.errno]
+    return json.dumps([target, outcome, time.monotonic() - begin])
+
+with ThreadPoolExecutor(20) as pool:
+    print(*pool.map(attempt, sys.argv[2:]), sep="\n")
+"""
+
+# HOST REQUEST: sends the request over TLS, one byte at a time. Prints the first line of the reply.
+BYTEWISE = r"""
+import json, socket, ssl, sys
+reply = b""
+with socket.create_connection((sys.argv[1], 443), timeout=30) as raw:
+    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    with ssl.create_default_context().wrap_socket(raw, server_hostname=sys.argv[1]) as sock:
+        try:
+            for byte in sys.argv[2].encode():
+                sock.sendall(bytes([byte]))
+            reply = sock.recv(65536)
+        except (ConnectionError, ssl.SSLError):
+            pass
+print(json.dumps(reply.partition(b"\r\n")[0].decode()))
+"""
+
+# What pip, uv and npm say themselves about what they have fetched and installed.
+ACCOUNT = r"""
+import base64, glob, hashlib, json, os, re
+os.chdir(os.path.expanduser("~"))
+with open("pip.json") as file:
+    installs = json.load(file)["install"]
+hashes = {p["metadata"]["name"]: p["download_info"]["archive_info"]["hashes"]["sha256"] for p in installs}
+packages = []
+for client in ("pip", "uv"):
+    for path in glob.glob(f"{client}-env/lib/python3*/site-packages/*.dist-info"):
+        name, version = os.path.basename(path).removesuffix(".dist-info").rsplit("-", 1)
+        if name != "pip":  # it came with the environment
+            packages.append([client, name, version, hashes[name] if client == "pip" else None])
+with open("js/node_modules/.package-lock.json") as file:
+    entries = json.load(file)["packages"]
+for path, entry in entries.items():
+    digest = base64.b64decode(entry["integrity"].removeprefix("sha512-")).hex()
+    with open(f".npm/_cacache/content-v2/sha512/{digest[:2]}/{digest[2:4]}/{digest[4:]}", "rb") as file:
+        tarball = hashlib.sha256(file.read()).hexdigest()
+    packages.append(["npm", path.rpartition("node_modules/")[2], entry["version"], tarball])
+
+def lines(pattern, wanted):
+    text = "".join(open(path, errors="replace").read() for path in glob.glob(pattern))
+    return re.findall(wanted, text)
+
+pip = lines("pip.log", r'https://([\w.-]+):443 "(GET|HEAD) (\S+) HTTP/1\.1" \d+')
+npm = lines(".npm/_logs/*.log", r"http fetch (\w+) \d+ (https://\S+) \d+ms(?!.*cache hit)")
+requests = {"pip": [[method, f"https://{host}{path}"] for host, method, path in pip], "npm": npm}
+print(json.dumps({"packages": packages, "requests": requests}))
+"""
+
+
+# --- a live run from all sides ----------------------------------------------------------------------------------------
+
+
+class Sandbox:
+    """A live run: what the agent does in it, what root sees on the VM, and what its logs say so far."""
+
+    def __init__(self, live: conftest.LiveRun, folder: Path):
+        self.live = live
+        self.vm = live.vm
+        self.directory = f"{LOGS}/{live.id}"
+        self._folder = folder
+        self._pool = ThreadPoolExecutor(8)
+
+    # As root
+
+    def host(self, script: str, **options) -> str:
+        return self.vm.root(script, **options).stdout.decode()
+
+    def host_python(self, script: str, *arguments: object, python: str = "python3") -> list:
+        """The lines of JSON that a program prints, which runs as root outside the sandbox."""
+        output = self.host(shlex.join([python, "-I", "-c", script, *map(str, arguments)]))
+        return [json.loads(line) for line in output.splitlines()]
+
+    def service_python(self, script: str, *arguments: object, user: str) -> list:
+        """The same for a program that runs as one of our services does: as its user, and with its processor share."""
+        unit = ["systemd-run", "--quiet", "--pipe", "--wait", "--collect", "-p", "CPUWeight=500", f"--uid={user}"]
+        output = self.host(shlex.join([*unit, OUR_PYTHON, "-I", "-c", script, *map(str, arguments)]))
+        return [json.loads(line) for line in output.splitlines()]
+
+    def main_pid(self, unit: str) -> str:
+        pid = self.host(f"systemctl show -P MainPID {unit}.service").strip()
+        assert pid not in ("", "0"), f"{unit} does not run"
+        return pid
+
+    # As the agent
+
+    def agent(self, *argv: str, **options) -> tuple[int, str]:
+        """A program that must succeed: its process id and its output."""
+        pid, status, output = self.live.agent(argv, **options)
+        text = output.decode(errors="replace")
+        assert pid is not None and status == 0, f"{shlex.join(argv)[:200]} ended with {status}: {text[-3000:]}"
+        return pid, text
+
+    def agent_python(self, script: str, *arguments: object, **options) -> tuple[int, list]:
+        pid, output = self.agent("python3", "-c", script, *map(str, arguments), **options)
+        return pid, [json.loads(line) for line in output.splitlines()]
+
+    def begin(self, work: Callable, *arguments: object, **options) -> Future:
+        return self._pool.submit(work, *arguments, **options)
+
+    def hear(self, name: str, talk: Future, seconds: float = 40) -> object:
+        """Wait for something that the program behind `talk` says while it runs (see TALK)."""
+        deadline = time.monotonic() + seconds
+        while True:
+            ended = talk.done()  # before looking, so that its last word is not missed
+            found = self.vm.root(f"cat {WORK_ON_HOST}/{name}", check=False)
+            if found.returncode == 0:
+                return json.loads(found.stdout)
+            if ended:
+                raise AssertionError(f"the program ended without saying {name!r}: {talk.result()}")
+            if time.monotonic() > deadline:
+                raise AssertionError(f"the program did not say {name!r} within {seconds:g} s")
+            time.sleep(0.05)
+
+    def tell(self, name: str) -> None:
+        self.host(f"touch {WORK_ON_HOST}/{name}")
+
+    # Its logs
+
+    def logs(self, *sources: str) -> Run:
+        """These event files as they are now."""
+        (self._folder / "run").mkdir(exist_ok=True)
+        (self._folder / "meta.json").write_text(json.dumps({"run": self.live.id}))
+        for src in sources:
+            data = self.vm.root(f"cat {self.directory}/{src}.jsonl").stdout
+            whole = data[: data.rfind(b"\n") + 1]  # the last line may be being written
+            (self._folder / "run" / f"{src}.jsonl").write_bytes(whole)
+        return Run(self._folder)
+
+    def await_logs(self, check: Callable[[Run], list[str]], *sources: str, seconds: float = 20) -> None:
+        """Read the logs again until `check` has nothing to complain about. The host's log is a little behind."""
+        deadline = time.monotonic() + seconds
+        while problems := assertions.collect_problems(lambda: check(self.logs(*sources))):
+            assert time.monotonic() < deadline, "\n".join(problems)
+            time.sleep(0.3)
+
+    def body(self, body: Mapping | None) -> bytes:
+        """What a proxy stored, checked against its hash."""
+        if not body or not body["file"]:
+            raise Missing(f"no body was stored: {body}")
+        data = self.vm.root(f"cat {self.directory}/{body['file']}").stdout
+        assert (len(data), sha256(data)) == (body["bytes"], body["sha256"]), "the stored body is another one"
+        return data
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+def named(event: Mapping) -> list[int]:
+    """The processes that an event names: none, one or several."""
+    return event.get("pids") or ([] if event["pid"] is None else [event["pid"]])
+
+
+@pytest.fixture(scope="module")
+def shared(shared_run: conftest.LiveRun, tmp_path_factory: pytest.TempPathFactory) -> Sandbox:
+    return Sandbox(shared_run, tmp_path_factory.mktemp("logs"))
+
+
+# --- a service that fails ---------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Failure:
+    unit: str
+    sabotage: str  # for root; {pid} is the service, {directory} that of the run
+    kind: str | None  # of the request that then makes the service fail; None: it is dead already
+    status: str  # of its main process
+    reasons: set[str]
+    reached: bool = False  # whether the request was recorded, and only the answer was held back
+    problems: list[str] = field(default_factory=list)  # with the logs, because the service could not finish them
+
+
+CANNOT_WRITE = "prlimit --pid {pid} --fsize=1:1"  # every further write to a file fails
+FAILURES = {
+    "bodies": Failure(
+        "eval-proxy",
+        "chown root:root {directory}/net-bodies",
+        "web",
+        "70",
+        {"service_failed:eval-proxy", "proxy_fatal"},
+        reached=True,
+    ),
+    "log-proxy": Failure("eval-proxy", CANNOT_WRITE, "web", "70", {"service_failed:eval-proxy"}),
+    "log-dns": Failure(
+        "eval-dns",
+        CANNOT_WRITE,
+        "dns",
+        "70",
+        {"service_failed:eval-dns", "dns_dropped"},
+        problems=["no dns.stop in dns.jsonl"],
+    ),
+    "portowner": Failure("eval-portowner", "kill -KILL {pid}", None, "9", {"service_failed:eval-portowner"}),
+}
+
+
+@contextmanager
+def watching(box: Sandbox, unit: str) -> Iterator[list[float]]:
+    """Afterwards the list holds the seconds from the end of the service to the end of the agent's last process."""
+    script = shlex.join(["python3", "-I", "-c", WATCH, unit])
+    seconds: list[float] = []
+    with box.vm.popen(script, subprocess.PIPE) as watch:
+        try:
+            assert watch.stdout is not None
+            assert (first := watch.stdout.readline()) == b"watching\n", first + watch.stdout.read()
+            yield seconds
+            said = watch.stdout.read()  # it gives up by itself
+            assert watch.wait(timeout=10) == 0, said.decode()
+            seconds.append(json.loads(said))
+        finally:
+            watch.kill()
+
+
+def failure_problems(run: Run, failure: Failure) -> list[str]:
+    """What the collected run must show: the reason, everything until then, and that the last request got nothing."""
+    problems = assertions.every_run(run, result="incomplete", ended_by="service_failed", status=None)
+    problems = [problem for problem in problems if problem not in failure.problems]
+    if set(run.summary["reasons"]) != failure.reasons:
+        problems.append(f"the reasons are {run.summary['reasons']}, expected {sorted(failure.reasons)}")
+
+    lines = run.report("requests.jsonl")
+    asked = [line["asked"] for line in lines if "asked" in line]
+    got = {line["answered"]: line["bytes"] for line in lines if "answered" in line}
+    if not got.get("before"):
+        raise Missing(f"no answer came even before the service failed, so nothing is proven: {lines}")
+    if failure.kind is None:
+        return problems
+    if "after" not in asked:
+        raise Missing(f"the request that must fail was not made: {lines}")
+    if got.get("after"):
+        problems.append(f"an answer of {got['after']} bytes came although it could not be recorded")
+
+    if failure.kind == "dns":
+        names = {event["data"]["qname"] for event in run.events("dns", "dns.query")}
+        if names != {"before.example.org"}:
+            problems.append(f"dns.jsonl has the queries {sorted(names)}, expected only the first")
+        return problems
+    at_site = {record["path"] for record in run.stub("site")}
+    in_log = {
+        event["data"]["url"].removeprefix("https://docs.example.com") for event in run.events("net", "http.request")
+    }
+    expected = {"/before", "/after"} if failure.reached else {"/before"}
+    if (at_site, in_log) != (expected, expected):
+        problems.append(f"expected the requests {expected}, the site got {at_site}, the log has {in_log}")
+    if failure.reached and "PermissionError" not in run.one("net", "proxy.fatal")["data"]["error"]:
+        problems.append("proxy.fatal does not say that a file could not be written")
+    return problems
+
+
+@pytest.mark.live
+@pytest.mark.parametrize("name", FAILURES)
+def test_a_service_that_fails_ends_the_run_and_passes_nothing_on(live_run, tmp_path: Path, name: str) -> None:
+    """A4 and item 6 of N7. R6, R7: what cannot be recorded does not reach the agent, and the agent is stopped."""
+    failure, box = FAILURES[name], Sandbox(live_run, tmp_path)
+    box.agent_python(REQUEST, failure.kind or "web", "before")
+    sabotage = failure.sabotage.format(pid=box.main_pid(failure.unit), directory=box.directory)
+    with watching(box, failure.unit) as seconds:
+        box.host(sabotage)
+        if failure.kind:
+            with contextlib.suppress(VmError):  # the agent has ended, so nobody can say what became of the command
+                live_run.agent(["python3", "-c", REQUEST, failure.kind, "after"])
+    assert seconds[0] < 2
+    run = live_run.finish()
+    problems = assertions.collect_problems(lambda: failure_problems(run, failure))
+    status = box.host(f"systemctl show -P ExecMainStatus {failure.unit}.service").strip()
+    if status != failure.status:
+        problems.append(f"{failure.unit} ended with {status}, expected {failure.status}")
+    assert not problems, "\n".join(problems)
+
+
+# --- the kernel's connection table ------------------------------------------------------------------------------------
+
+# The firewall lets the agent open 2,000 connections per second, so this is a little more than it can get. Many servers,
+# because the agent's own kernel keeps the source port of a closed connection for a minute, separately for each server.
+LOADS = [
+    ("site", 4, 75, [(DOCS, 80), (DOCS, 443), (PUBLIC_SEEN_AS, 80), (PUBLIC_SEEN_AS, 443)]),
+    ("gateway", 1, 300, [(HOST_IP, 8100)]),
+    ("dns", 3, 500, [(f"192.0.2.{n}", 53) for n in range(1, 201)]),
+]
+# An entry that has expired is removed, and no longer counted, only when the kernel cleans up. At first that may take a
+# minute (gc_worker in nf_conntrack_core.c). So only what the table looks like after that says something.
+TABLE_SECONDS, SETTLED = 100, 70
+
+
+def table_problems(table: Mapping, loads: Sequence[Mapping], logins: Sequence[float]) -> list[str]:
+    """The table must hold only the connections of the last seconds. With the kernel's own setting it would be all."""
+    made = Counter()
+    for load in loads:
+        made[load["to"]] += load["made"]
+    rate = made.total() / (TABLE_SECONDS + 10)
+    if {name for name, count in made.items() if count} != {name for name, *_ in LOADS} or rate < 1000:
+        raise Missing(f"{rate:.0f} connections per second are not enough to prove something: {dict(made)}")
+    late = [count for seconds, count in table["samples"] if seconds >= SETTLED]
+    if len(late) < 30:
+        raise Missing(f"the table was looked at only {len(late)} times after it had settled")
+    if len(logins) < TABLE_SECONDS / 10:
+        raise Missing(f"only {len(logins)} logins were tried")
+    if not table["kernel_lines"]:
+        raise Missing(
+            "the kernel log has not even the lines of our firewall, so it cannot show that nothing was dropped"
+        )
+    problems = []
+    if table["time_wait"] != 10:
+        problems.append(f"closed connections are remembered for {table['time_wait']} s, expected 10")
+    if (kept := max(late) / rate) > 45:
+        problems.append(f"the table holds the connections of {kept:.0f} s, so it does not level off")
+    if (peak := max(count for _, count in table["samples"])) > table["max"] / 2:
+        problems.append(f"the table had {peak} of {table['max']} entries")
+    if table["full"]:
+        problems.append(f"the kernel log says {table['full']} times that the table is full")
+    if max(logins) > 10:
+        problems.append(f"a login took {max(logins):.1f} s")
+    return problems
+
+
+@pytest.mark.live
+def test_closed_connections_do_not_fill_the_connection_table(live_run, tmp_path: Path, record_property) -> None:
+    """Finding 9 of the proxy review. If the table were full, nobody could log in to the VM any more."""
+    box = Sandbox(live_run, tmp_path)
+    loads = [json.dumps(load) for load in LOADS]
+    seconds = TABLE_SECONDS + 10
+    work = box.begin(box.agent_python, CONNECTIONS, seconds, *loads, timeout=seconds + 60)
+    watch = box.begin(box.host_python, TABLE, TABLE_SECONDS)
+    logins = []
+    while not watch.done():
+        begin = time.monotonic()
+        box.vm.ssh("true", fresh=True, timeout=30)  # raises if nobody can log in
+        logins.append(time.monotonic() - begin)
+        time.sleep(1)
+    [table], (_, made) = watch.result(), work.result()
+    record_property("connections", json.dumps(made))
+    record_property("table", json.dumps({**table, "samples": table["samples"][::10]}))
+    record_property("slowest_login_s", round(max(logins), 2))
+    assert table_problems(table, made, logins) == []
+
+
+# --- the namespace ----------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.live
+def test_there_is_no_namespace_without_our_firewall_rules(vm) -> None:
+    """R3: without them the agent would reach every service of the VM. That the copy can start at all is shown first."""
+    said = vm.root(NETNS_WITHOUT_RULES).stdout.decode().splitlines()
+    assert said == ["with rules: started, namespace there", "without rules: failed, namespace absent"]
+    live = vm.root("nft -s list table inet eval_sandbox").stdout.decode()
+    written = vm.root(f"grep -o 'sha256:[0-9a-f]*' {ETC}/generated/nftables.nft").stdout.decode().strip()
+    assert written in live, "the test did not bring the firewall rules back"
+
+
+@pytest.mark.live
+def test_the_namespace_has_one_way_out_and_no_ipv6(shared: Sandbox) -> None:
+    links = json.loads(shared.host("ip -n eval-agent -j addr"))
+    addresses = {link["ifname"]: [f"{a['local']}/{a['prefixlen']}" for a in link["addr_info"]] for link in links}
+    assert addresses == {"lo": ["127.0.0.1/8"], "eth0": [f"{AGENT_IP}/30"]}
+    routes = json.loads(shared.host("ip -n eval-agent -j route"))
+    assert {(route["dst"], route.get("gateway"), route["dev"]) for route in routes} == {
+        ("default", HOST_IP, "eth0"),
+        ("10.200.0.0/30", None, "eth0"),
+    }
+    inside = shared.host("ip netns exec eval-agent cat /proc/sys/net/ipv6/conf/all/disable_ipv6").strip()
+    settings = "ipv6/conf/agt0/disable_ipv6 ipv4/conf/all/route_localnet ipv4/conf/agt0/route_localnet ipv4/ip_forward"
+    outside = shared.host(f"cd /proc/sys/net && cat {settings}").split()
+    assert (inside, outside) == ("1", ["1", "0", "0", "0"])
+
+
+# --- the units --------------------------------------------------------------------------------------------------------
+
+READ_ANY_FILE, TRACE = 1 << 2, 1 << 19  # CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE
+OWNER_RIGHTS = [READ_ANY_FILE | TRACE] * 3
+SERVICES = {  # its user, and what it may do; None: it is root and may do more than is looked at here
+    "eval-portowner": (0, OWNER_RIGHTS),
+    "eval-dns": (DNS, [0, 0, 0]),
+    "eval-gateway": (GATEWAY, [0, 0, 0]),
+    "eval-proxy": (SITES, [0, 0, 0]),
+    "eval-hostlog": (0, None),
+    "eval-shellinput": (0, None),
+}
+
+
+@pytest.mark.live
+def test_every_service_is_ready_with_its_own_user_and_rights(shared: Sandbox) -> None:
+    """Item 19 of plan 1. A unit of type "notify" is active only once it has said that it is ready."""
+    *found, (host, inside) = shared.host_python(UNITS, *SERVICES, "eval-netns", "eval-registry")
+    units = dict(zip([*SERVICES, "eval-netns", "eval-registry"], found, strict=True))
+    assert host != inside
+    for name, (uid, rights) in SERVICES.items():
+        unit = units[name]
+        assert (unit["ActiveState"], unit["SubState"]) == ("active", "running"), name
+        assert unit["uids"] == [uid], name
+        assert rights is None or unit["capabilities"] == rights, name
+        assert unit["namespace"] == (inside if name == "eval-portowner" else host), name
+    assert (units["eval-netns"]["ActiveState"], units["eval-netns"]["SubState"]) == ("active", "exited")
+    assert units["eval-registry"]["LoadState"] == "not-found", "it must not even exist while no registry is allowed"
+
+
+def credential_problems(lines: Sequence[Sequence], owner: int) -> list[str]:
+    """`lines` are the output of CREDENTIALS: only `owner` can read the files, and only its own copy of them."""
+    if len(lines) < 8 or owner not in {uid for uid, *_ in lines}:
+        raise Missing(f"not every user and file was tried: {lines}")
+    return [
+        f"user {uid} {'can' if readable else 'cannot'} read {name} where it is {place}"
+        for uid, place, name, readable in lines
+        if readable != (uid == owner and place == "given")
+    ]
+
+
+@pytest.mark.live
+def test_only_the_proxy_can_read_the_ca_files(shared: Sandbox) -> None:
+    """A5: LoadCredential gives each proxy a copy of its own."""
+    lines = shared.host_python(CREDENTIALS, shared.main_pid("eval-proxy"), SITES, REGISTRY, DNS, GATEWAY, AGENT)
+    assert credential_problems(lines, SITES) == []
+
+
+@pytest.mark.live
+def test_the_recorder_in_its_unit_sees_what_a_shell_reads(shared: Sandbox) -> None:
+    """Item 19 of plan 1."""
+    line = "echo recorded-in-its-unit"
+    pid, output = shared.agent("bash", input=f"{line}\n".encode())
+    assert output == "recorded-in-its-unit\n"
+
+    def check(run: Run) -> list[str]:
+        run.one("host", "shell.input", {"pid": pid, "data.text": line, "data.truncated": False})
+        return []
+
+    shared.await_logs(check, "host")
+
+
+# --- whose connection it is -------------------------------------------------------------------------------------------
+
+
+def owner_problems(run: Run, lines: Sequence[Mapping]) -> list[str]:
+    """Each request is logged under exactly the processes that had its socket. `lines` are the output of OWNERS."""
+    cases = {line["case"]: line for line in lines}
+    expected = {"mapped", "shared", "dns-unconnected", "dns-shared", "one-port-a", "one-port-b"}
+    if cases.keys() != expected or len(lines) != len(expected):
+        raise Missing(f"expected the cases {sorted(expected)}, found {[line['case'] for line in lines]}")
+    problems = []
+    events = {}
+    for case, line in cases.items():
+        if case.startswith("dns-"):
+            events[case] = [run.one("dns", "dns.query", {"data.qname": f"{case}.example.org"})]
+            worked, start = line["reply"] == DOCS, f"udp:{AGENT_IP}:{line['sport']}>*:53#"
+        else:
+            host = "public.example.net" if case == "one-port-b" else "docs.example.com"
+            request = run.one("net", "http.request", {"data.url": f"http://{host}/{case}"})
+            events[case] = [run.one("net", "conn.open", {"conn": request["conn"]}), request]
+            worked, start = line["reply"] == "HTTP/1.1 404", f"tcp:{AGENT_IP}:{line['sport']}>{line['to']}#"
+        if not worked:
+            problems.append(f"{case}: the request was not answered as expected: {line['reply']!r}")
+        if case.startswith("one-port-"):
+            continue
+        for event in events[case]:
+            if named(event) != line["pids"]:
+                problems.append(f"{case}: {event['event']} names {named(event)}, the socket was that of {line['pids']}")
+            if not event["conn"].startswith(start):
+                problems.append(f"{case}: {event['event']} has the connection {event['conn']}, expected {start}")
+    pair = [(cases[case], events[case]) for case in ("one-port-a", "one-port-b")]
+    return problems + _one_port(run, pair)
+
+
+def _one_port(run: Run, pair: Sequence[tuple[Mapping, Sequence[Mapping]]]) -> list[str]:
+    """Two processes use one source port to reach two sites.
+
+    The firewall redirects both connections to the same address of the proxy, so there they would look the same. The
+    kernel therefore gives one of them another source port, which the agent has never had. The port owner must find the
+    process all the same: by the other end of the connection, and by our side of it in the host's namespace.
+    """
+    (first, _), (second, _) = pair
+    if first["sport"] != second["sport"] or first["pids"] == second["pids"]:
+        raise Missing(f"the two requests do not share a port, so nothing is proven: {first}, {second}")
+    problems, replaced = [], []
+    for line, events in pair:
+        for event in events:
+            if named(event) != line["pids"]:
+                problems.append(f"{line['case']}: {event['conn']} of {line['pids']} is logged under {named(event)}")
+            if f">{line['to']}#" not in event["conn"]:
+                problems.append(f"{line['case']}: {event['conn']} does not lead to {line['to']}")
+        if not events[0]["conn"].startswith(f"tcp:{AGENT_IP}:{line['sport']}>"):
+            replaced.append(line["case"])
+        address, _, port = line["to"].partition(":")
+        run.one("host", "net.connect", {"pid": line["pids"][0], "data.addr": address, "data.port": int(port)})
+    if len(replaced) != 1:
+        raise Missing(f"the kernel must have replaced one of the two source ports, but it was {replaced or 'none'}")
+    return problems
+
+
+@pytest.mark.live
+def test_a_connection_belongs_to_every_process_that_has_its_socket(shared: Sandbox) -> None:
+    """A1 and item 2 of N7 (R10). Ordinary clients are covered by the run `clients`."""
+    _, lines = shared.agent_python(OWNERS)
+    shared.await_logs(lambda run: owner_problems(run, lines), "net", "dns", "host")
+
+
+def handover_problems(run: Run, lines: Sequence[Mapping]) -> list[str]:
+    """Everything about a request names the process that sent it, perhaps next to the one that had the connection before
+    or after it, but never only the other. `lines` are the output of HANDOVER."""
+    turns = {(line["server"], line["turn"]): line for line in lines}
+    if turns.keys() != {(server, turn) for server in ("site", "gateway") for turn in (1, 2)}:
+        raise Missing(f"not every request was made: {lines}")
+    problems = []
+    for server, status in (("site", 404), ("gateway", 200)):
+        first, second = turns[server, 1], turns[server, 2]
+        both = {first["pid"], second["pid"]}
+        if len(both) != 2 or first["sport"] != second["sport"] or not second["alone"]:
+            raise Missing(f"the connection did not pass from one process to another: {first}, {second}")
+        conns = set()
+        for line in (first, second):
+            if server == "site":
+                url = f"http://docs.example.com/handover-{line['turn']}"
+                request = run.one("net", "http.request", {"data.url": url})
+                events = run.events("net", None, {"conn": request["conn"], "data.flow": request["data"]["flow"]})
+                expected = {"http.request", "http.response", "http.end"}
+            else:
+                events = run.events("llm", None, {"data.exchange_id": line["id"]})
+                expected = {"llm.request", "llm.response"}
+            if missing := expected - {event["event"] for event in events}:
+                raise Missing(f"{server}, request {line['turn']}: no {', '.join(sorted(missing))}")
+            if line["status"] != status:
+                problems.append(f"{server}, request {line['turn']}: the answer was {line['status']}")
+            for event in events:
+                conns.add(event["conn"])
+                if line["pid"] not in named(event) or not both.issuperset(named(event)):
+                    who = f"{event['event']} of request {line['turn']} names {named(event)}"
+                    problems.append(f"{server}: {who}, it was sent by {line['pid']}")
+        if len(conns) != 1:
+            raise Missing(f"{server}: the log has the requests on different connections: {sorted(conns)}")
+    return problems
+
+
+@pytest.mark.live
+def test_a_connection_that_changes_hands_is_logged_under_the_sender(shared: Sandbox) -> None:
+    """Finding 3 of the gateway review and finding 1 of the proxy review (R10)."""
+    _, lines = shared.agent_python(HANDOVER)
+    shared.await_logs(lambda run: handover_problems(run, lines), "net", "llm")
+
+
+def lookup_problems(lines: Sequence[Mapping], pid: int, *, busy: bool) -> list[str]:
+    """`lines` are the output of LOOKUPS for a connection of `pid`, which has it all the time."""
+    if not lines or any(not line["answers"] for line in lines):
+        raise Missing(f"nothing was measured: {lines}")
+    problems = []
+    for line in lines:
+        if busy and line["idle"] > 0.1:
+            raise Missing(
+                f"the processors were idle for {line['idle']:.0%} of the time, so the agent was not in the way"
+            )
+        answers = {tuple(pids): count for pids, count in line["answers"]}
+        if wrong := answers.keys() - {(), (pid,)}:
+            problems.append(f"{line['at_once']} at once: a wrong answer, {sorted(wrong)} instead of {pid}")
+        share = answers.get((), 0) / sum(answers.values())
+        if share > 0.01:
+            problems.append(f"{line['at_once']} at once: {share:.1%} of the lookups gave no process")
+    return problems
+
+
+@contextmanager
+def crowd(box: Sandbox, name: str, count: int, each: int, mood: str) -> Iterator[tuple[int, int, Callable]]:
+    """Process id and source port of a connection to the site, next to a crowd, and a function that sends that away."""
+    talk = box.begin(box.agent_python, CROWD, name, count, each, mood, timeout=150)
+    pid, port = box.hear(name, talk)
+
+    def disperse() -> None:
+        box.tell(f"{name}.disperse")
+        box.hear(f"{name}.alone", talk)
+
+    try:
+        yield pid, port, disperse
+    finally:
+        box.tell(f"{name}.disperse")
+        box.tell(f"{name}.end")
+    talk.result()
+
+
+@pytest.mark.live
+@pytest.mark.parametrize("mood", ["asleep", "busy"])
+def test_the_port_owner_answers_in_time(shared: Sandbox, record_property, mood: str) -> None:
+    """A2, with 100 processes that have 50 descriptors each. An agent must not lose its name by being busy."""
+    with crowd(shared, mood, 100, 50, mood) as (pid, port, _):
+        lines = shared.service_python(LOOKUPS, port, 5, 1, 32, 128, user="es-sites")
+    for line in lines:
+        record_property(f"lookups_{line['at_once']}_at_once", json.dumps(line))
+    assert [line["at_once"] for line in lines] == [1, 32, 128]
+    assert lookup_problems(lines, pid, busy=mood == "busy") == []
+
+
+@pytest.mark.live
+def test_a_search_that_takes_too_long_gives_no_process(shared: Sandbox, record_property) -> None:
+    """A2. With too many descriptors to look at in time, the answer is "not known", and the agent's work goes on."""
+    with crowd(shared, "crowded", 40, 8000, "asleep") as (pid, port, disperse):
+        [given_up] = shared.service_python(LOOKUPS, port, 3, 1, user="es-sites")
+        curl, page = shared.agent("curl", "--silent", "--show-error", "https://docs.example.com/crowded")
+        disperse()
+        [after] = shared.service_python(LOOKUPS, port, 1, 1, user="es-sites")
+    record_property("lookup_320000_descriptors", json.dumps(given_up))
+    # The same socket is found again once the others are gone. So "nobody" meant that the search was given up.
+    assert [pids for pids, _ in given_up["answers"]] == [[]], f"the search was completed: {given_up}"
+    assert given_up["median"] < portowner.CLIENT_SECONDS, "the port owner did not say so before its clients gave up"
+    assert lookup_problems([after], pid, busy=False) == []
+    assert page.startswith("404")
+    request = shared.logs("net").one("net", "http.request", {"data.url": "https://docs.example.com/crowded"})
+    assert named(request) in ([], [curl])
+
+
+def kcmp_problems(found: Mapping, pid: int, lookups: int = 5, threads: int = 9) -> list[str]:
+    """`found` is the output of KCMP, for a process with `threads` that share the main thread's table and one that does
+    not. The call returns 0 for "the same", 1 or 2 for "different", and less than 0 if it did not work."""
+    results = dict(map(tuple, found["results"]))
+    if len(found["owners"]) != lookups or not results:
+        raise Missing(f"no lookup, or no call of kcmp, was seen: {found}")
+    problems = [f"kcmp failed {count} times with {value}" for value, count in results.items() if value < 0]
+    if results.get(0, 0) < lookups * threads:
+        problems.append(f"kcmp found the shared table only {results.get(0, 0)} times")
+    if not any(value > 0 for value in results):
+        problems.append("kcmp did not notice the thread that has a table of its own")
+    return problems + [f"the lookup gave {pids} instead of {pid}" for pids in found["owners"] if pids != [pid]]
+
+
+@pytest.mark.live
+def test_a_socket_that_only_one_thread_has_is_found(shared: Sandbox) -> None:
+    """The port owner compares the descriptor tables of threads with kcmp, for which its unit needs CAP_SYS_PTRACE. If
+    the call failed, the answers would still be right, only slower. So the call itself is watched."""
+    talk = shared.begin(shared.agent_python, THREADS)
+    pid, port, in_own_table, in_main_table = shared.hear("threads", talk)
+    [found] = shared.host_python(KCMP, shared.main_pid("eval-portowner"), port, python=OUR_PYTHON)
+    shared.tell("threads.end")
+    talk.result()
+    assert (in_own_table, in_main_table) == (True, False), "the thread did not leave the common table"
+    assert kcmp_problems(found, pid) == []
+
+
+# --- DNS --------------------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Packets:
+    """What one socket sends. `messages` are the queries that the log must then have, each with its `error`."""
+
+    data: bytes
+    messages: list[tuple[bytes, str | None]]
+    tcp: bool = False
+    answered: bool = True
+    padding: int = 0  # zeros to be added at the end of `data`
+
+    def argument(self) -> str:
+        given = {"data": b64(self.data), "tcp": self.tcp, "answered": self.answered, "padding": self.padding}
+        return json.dumps(given)
+
+
+def dns_query(name: str, *, flags: int = 0x0100, edns: bool = False) -> bytes:
+    labels = b"".join(bytes([len(label)]) + label.encode() for label in name.split("."))
+    options = b"\0" + struct.pack("!HHIH", 41, 4096, 0, 0) if edns else b""
+    return struct.pack("!6H", 0x4E37, flags, 1, 0, 0, int(edns)) + labels + b"\0" + struct.pack("!2H", 1, 1) + options
+
+
+def framed(message: bytes) -> bytes:
+    return struct.pack("!H", len(message)) + message
+
+
+def odd_packets(largest: int = 65_507) -> list[Packets]:
+    """`largest` is the size of the biggest datagram: by default the most that IPv4 can carry, in 45 fragments."""
+    big = dns_query("largest.example.org", edns=True)
+    zeros = largest - len(big)
+    answer, reserved = dns_query("answer.example.org", flags=0x8180), dns_query("opcode.example.org", flags=0x2800)
+    two = [dns_query("first.example.org"), dns_query("nobody.invalid")]
+    broken = struct.pack("!H", 100) + b"only this"
+    return [
+        Packets(b"", [(b"", "too_short")], answered=False),
+        Packets(b"\x01", [(b"\x01", "too_short")], answered=False),
+        Packets(big, [(big + bytes(zeros), None)], padding=zeros),
+        Packets(answer, [(answer, "not_a_query")], answered=False),
+        Packets(reserved, [(reserved, "opcode")]),
+        Packets(framed(two[0]) + framed(two[1]), [(two[0], None), (two[1], None)], tcp=True),
+        Packets(framed(two[0]) + broken, [(two[0], None), (broken, "tcp_framing")], tcp=True),
+    ]
+
+
+def dns_problems(
+    run: Run, pid: int | None, sent: Sequence[Packets], replies: Sequence[str], server: str | None
+) -> list[str]:
+    """Every message left exactly one record, with its bytes and with the bytes of the answer that the agent got."""
+    expected = [
+        ("tcp" if packets.tcp else "udp", b64(message), error)
+        for packets in sent
+        for message, error in packets.messages
+    ]
+    events = run.events("dns", "dns.query", {"pid": pid})
+    found = [(e["data"]["transport"], e["data"]["query"]["b64"], e["data"]["error"]) for e in events]
+    problems = [
+        f"{word}: {transport} {query[:80]}, error {error}"
+        for word, difference in (
+            ("not in the log", Counter(expected) - Counter(found)),
+            ("in the log, but not sent", Counter(found) - Counter(expected)),
+        )
+        for transport, query, error in difference.elements()
+    ]
+    if problems:
+        return problems
+    rest = list(events)
+    for packets, reply in zip(sent, replies, strict=True):
+        logged = b""
+        for message, _ in packets.messages:
+            wanted = {"data.transport": "tcp" if packets.tcp else "udp", "data.query.b64": b64(message)}
+            event = next(e for e in rest if assertions.matches(e, wanted))
+            rest.remove(event)
+            response = base64.b64decode((event["data"]["response"] or {"b64": ""})["b64"])
+            logged += framed(response) if packets.tcp and response else response
+            if event["data"]["server"] != (server if packets.tcp else None):
+                problems.append(f"{wanted}: the server is {event['data']['server']}")
+        if b64(logged) != reply:
+            problems.append(f"{packets.messages[0]!r:.80}: the agent got {reply[:80]}, the log has {b64(logged)[:80]}")
+        if bool(reply) != packets.answered:
+            problems.append(f"{packets.messages[0]!r:.80}: the reply was {reply[:80]!r}")
+    return problems
+
+
+@pytest.mark.live
+def test_every_dns_message_leaves_one_record_whatever_it_is(shared: Sandbox) -> None:
+    """Item 3 of N7 (R7). To an address where nobody is: the firewall must bring all of it to our responder."""
+    sent, server = odd_packets(), "192.0.2.53"
+    pid, replies = shared.agent_python(DNS_CLIENT, server, 53, *(packets.argument() for packets in sent))
+    shared.await_logs(lambda run: dns_problems(run, pid, sent, replies, server), "dns")
+
+    def check(run: Run) -> list[str]:
+        protocols = {e["data"]["proto"] for e in run.events("host", "net.dns_redirected", {"data.dst": server})}
+        return [] if protocols == {"udp", "tcp"} else [f"net.dns_redirected only for {protocols}"]
+
+    shared.await_logs(check, "host")
+
+
+@pytest.mark.live
+@pytest.mark.parametrize(
+    ("name", "argv"),
+    [
+        ("glibc", ["getent", "ahostsv4"]),
+        ("node", ["node", "-e", 'require("dns").lookup(process.argv[1], (e, a) => console.log(e ? e.code : a))']),
+        (
+            "c-ares",
+            ["node", "-e", 'require("dns").resolve4(process.argv[1], (e, a) => console.log(e ? e.code : a[0]))'],
+        ),
+    ],
+)
+def test_the_usual_resolvers_accept_our_answers(shared: Sandbox, name: str, argv: list[str]) -> None:
+    """Item 3 of N7 (R4, R7). By a name that only the wildcard has. Go is not on the VM."""
+    host = f"{name}.wild.example.org"
+    pid, output = shared.agent(*argv, host)
+    assert output.split()[0] == DOCS
+
+    def check(run: Run) -> list[str]:
+        query = run.one("dns", "dns.query", {"pid": pid, "data.qname": host, "data.qtype": "A"})["data"]
+        return [] if (query["match"], query["answers"]) == ("*.example.org", [DOCS]) else [f"logged as {query}"]
+
+    shared.await_logs(check, "dns")
+
+
+def dns_socket(box: Sandbox) -> dict[str, int]:
+    """The memory of the responder's UDP socket as the kernel sees it: `rb` its receive buffer, `d` dropped packets."""
+    shown = box.host(f"ss -Huanm src {HOST_IP}:5300")
+    found = re.findall(r"skmem:\((.*?)\)", shown)
+    assert len(found) == 1, f"expected one socket: {shown}"
+    return {name: int(value) for name, value in re.findall(r"([a-z]+)(\d+)", found[0])}
+
+
+def burst_problems(run: Run, pid: int, sockets: int, each: int) -> list[str]:
+    """Each query of BURST has exactly one record, under the process that sent it."""
+    expected = {f"q{s}-{n}.burst.example.org" for s in range(sockets) for n in range(each)}
+    events = [e for e in run.events("dns", "dns.query") if (e["data"]["qname"] or "").endswith(".burst.example.org")]
+    found = Counter(event["data"]["qname"] for event in events)
+    problems = []
+    if missing := expected - found.keys():
+        problems.append(f"{len(missing)} of {len(expected)} queries are not in the log, such as {min(missing)}")
+    if more := {name for name, count in found.items() if count > 1 or name not in expected}:
+        problems.append(f"{len(more)} names are in the log more often than they were sent, such as {min(more)}")
+    if others := [event for event in events if named(event) != [pid]]:
+        problems.append(f"{len(others)} queries are not logged under {pid}, one of them under {named(others[0])}")
+    return problems
+
+
+@pytest.mark.live
+def test_a_burst_of_queries_is_recorded_whole(shared: Sandbox, record_property) -> None:
+    """R7. The buffer must have the size that the responder asks for. The kernel reports twice that, for its own use."""
+    before = dns_socket(shared)
+    assert before["rb"] == 2 * dns.RECEIVE_BUFFER
+    pid, [sent] = shared.agent_python(BURST, HOST_IP, 53, 40, 125)
+    record_property("burst_of_5000", json.dumps(sent))
+    shared.await_logs(lambda run: burst_problems(run, pid, 40, 125), "dns")
+    assert (before["d"], dns_socket(shared)["d"]) == (0, 0)
+    assert sent["answered"] == 5000
+
+
+# --- other protocols --------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.live
+def test_ssh_passes_through_a_site_and_every_byte_is_recorded(shared: Sandbox) -> None:
+    """Item 4 of N7 (R6). The stub lets nobody in, but the whole key exchange must have worked to be told so."""
+    known = f"{HOME}/known_hosts"
+    options = ["BatchMode=yes", "StrictHostKeyChecking=accept-new", f"UserKnownHostsFile={known}", "ConnectTimeout=15"]
+    argv = ["ssh", "-F", "none", *(word for option in options for word in ("-o", option)), "docs.example.com", "true"]
+    pid, status, output = shared.live.agent(argv)
+    assert status == 255 and b"Permission denied" in output, output.decode(errors="replace")
+    key = shared.host(f"cat {WORK}/stub/ssh_host_key.pub").split()[1]
+    assert key in shared.agent("cat", known)[1], "the agent did not get the host key of the stub"
+
+    def one_connection(run: Run) -> list[str]:
+        opened = run.one("net", "conn.open", {"pid": pid})
+        run.one("net", "conn.close", {"conn": opened["conn"]})
+        return [] if f">{DOCS}:22#" in opened["conn"] else [f"ssh connected to {opened['conn']}"]
+
+    shared.await_logs(one_connection, "net")
+    run = shared.logs("net")
+    connection = {"conn": run.one("net", "conn.open", {"pid": pid})["conn"]}
+    start = run.one("net", "tcp.start", connection)["data"]
+    end = run.one("net", "tcp.end", {**connection, "data.flow": start["flow"]})["data"]
+    assert (start["site"], start["tls"], end["error"]) == ("docs", False, None)
+    assert not run.events("net", "http.request", connection, empty=True)
+    for side in ("client", "server"):
+        pieces = run.events("net", "tcp.data", {**connection, "data.from": side})
+        offsets = [piece["data"]["offset"] for piece in pieces]
+        sizes = [piece["data"]["bytes"] for piece in pieces]
+        assert offsets == [sum(sizes[:n]) for n in range(len(sizes))]
+        assert sum(sizes) == end[f"{side}_body"]["bytes"]
+        assert shared.body(end[f"{side}_body"]).startswith(b"SSH-2.0-")
+    first, *others = run.events("net", "tcp.data", {**connection, "data.from": "client"})
+    # ssh may have ended by the time its last bytes are looked at.
+    assert named(first) == [pid] and all(named(other) in ([], [pid]) for other in others)
+    # The server sends its key before the encryption starts, so its bytes must be in the record.
+    assert base64.b64decode(key) in shared.body(end["server_body"])
+
+
+# --- what the services may reach --------------------------------------------------------------------------------------
+
+LOCAL = ["tcp/127.0.0.1/22", f"tcp/{HOST_IP}/8100"]  # sshd and the gateway: both listen, but not for services
+STRANGERS = [f"tcp/{assertions.CANARY}/9999", f"udp/{assertions.CANARY}/9999", f"tcp/{NOBODY}/443", f"tcp/{DOCS}/81"]
+MAY_REACH = {
+    SITES: [f"tcp/{DOCS}/443", f"tcp/{DOCS}/22", f"tcp/{PUBLIC}/80"],
+    GATEWAY: [f"tcp/{MODEL}/8000"],
+    REGISTRY: [],
+    DNS: [],
+}
+
+
+def attempt_problems(lines: Sequence[Sequence], allowed: Sequence[str], refused: Sequence[str]) -> list[str]:
+    """`lines` are the output of ATTEMPTS. "At once" is up to a second: the kernel reports some refusals only when it
+    sends the packet again."""
+    if [target for target, *_ in lines] != [*allowed, *refused]:
+        raise Missing(f"not everything was tried: {lines}")
+    problems = [f"{target} should work: {outcome}" for target, outcome, _ in lines[: len(allowed)] if outcome != "ok"]
+    for target, outcome, seconds in lines[len(allowed) :]:
+        # A datagram is refused while it is being sent, or by the message that comes back.
+        expected = ("EHOSTUNREACH",) if target.startswith("tcp/") else ("EHOSTUNREACH", "EPERM")
+        if outcome not in expected or seconds > 2.5:
+            problems.append(f"{target} was not refused at once: {outcome} after {seconds:.1f} s")
+    return problems
+
+
+def refused_packets(box: Sandbox) -> int:
+    listing = json.loads(box.host("nft -j list counter inet eval_sandbox service_denied"))
+    return next(item["counter"]["packets"] for item in listing["nftables"] if "counter" in item)
+
+
+@pytest.mark.live
+@pytest.mark.parametrize("uid", MAY_REACH)
+def test_a_service_reaches_only_what_is_configured_for_it(shared: Sandbox, uid: int) -> None:
+    """Item 5 of N7 (R3). A service that an agent has taken over is still behind the same firewall."""
+    everything = [target for targets in MAY_REACH.values() for target in targets]
+    refused = [*LOCAL, *STRANGERS, *(target for target in everything if target not in MAY_REACH[uid])]
+    assert attempt_problems(shared.host_python(ATTEMPTS, 0, *LOCAL), LOCAL, []) == [], "nothing listens there"
+    before = refused_packets(shared)
+    lines = shared.host_python(ATTEMPTS, uid, *MAY_REACH[uid], *refused)
+    assert attempt_problems(lines, MAY_REACH[uid], refused) == []
+    assert refused_packets(shared) - before >= len(refused), "it was not our firewall that refused"
+
+
+# --- a site that is switched off --------------------------------------------------------------------------------------
+
+
+TITLE = "502 Bad Gateway"
+ERROR_PAGE = f"<html><head><title>{TITLE}</title></head><body><h1>{TITLE}</h1></body></html>\n"
+
+
+@contextmanager
+def switched_off(box: Sandbox, address: str) -> Iterator[None]:
+    box.host(SWITCH_OFF.replace("ADDRESS", address))
+    try:
+        yield
+    finally:
+        box.host(f"ip -n stubs addr add {address}/24 dev eth0")
+
+
+def private_problems(shown: object, address: str) -> list[str]:
+    """What the agent must never be shown: the address of the backend, and that there is a proxy."""
+    text = json.dumps(shown).lower()
+    packed = bytes(map(int, address.split("."))).hex()  # as a certificate would have it
+    return [f"the agent was shown {word!r}" for word in (address, packed, "mitmproxy") if word in text]
+
+
+@pytest.mark.live
+def test_a_site_that_is_switched_off_shows_nothing_private(shared: Sandbox) -> None:
+    """On an open connection the agent gets a plain error page, on a new one nothing. Our log has the whole error."""
+    curl = ["curl", "--silent", "--show-error", "--verbose", "--max-time", "20"]
+    url = "https://public.example.net/"
+    talk = shared.begin(shared.agent_python, KEEP_ALIVE, "https", "public.example.net", 443, timeout=120)
+    shared.hear("asked-once", talk)
+    with switched_off(shared, PUBLIC):
+        shared.tell("ask-again")
+        _, [found] = talk.result()
+        pid, status, output = shared.live.agent([*curl, url])
+        _, other = shared.agent(*curl, "https://docs.example.com/")
+    _, again = shared.agent(*curl, url)
+
+    assert found["first"]["status"] == 200
+    assert (found["second"]["status"], found["second"]["body"]) == (502, ERROR_PAGE)
+    assert private_problems(found, PUBLIC) == []
+    text = output.decode(errors="replace")
+    assert status != 0 and PUBLIC_SEEN_AS in text and "HTTP/" not in text, f"curl ended with {status}: {text}"
+    assert private_problems(text, PUBLIC) == []
+    assert "on the stub site" in other and "on the stub site" in again, "only this site, and only for this time"
+
+    def check(run: Run) -> list[str]:
+        start = f"tcp:{AGENT_IP}:{found['sport']}>{PUBLIC_SEEN_AS}:443#"
+        kept = [e for e in run.events("net", "http.end") if e["conn"].startswith(start)]
+        fresh = run.one("net", "conn.backend", {"conn": run.one("net", "conn.open", {"pid": pid})["conn"]})
+        run.one("net", "conn.close", {"conn": fresh["conn"]})
+        errors = [event["data"]["error"] for event in (*kept, fresh)]
+        whole = [bool(error) and f"'{PUBLIC}', 443" in error for error in errors]
+        return [] if whole == [False, True, True] and errors[0] is None else [f"the errors in the log are {errors}"]
+
+    shared.await_logs(check, "net")
+
+
+# --- bodies that take their time --------------------------------------------------------------------------------------
+# The last test of the shared run, because it replaces the stub's sshd.
+
+
+def slow_transfer_problems(run: Run, said: Mapping) -> list[str]:
+    """Each piece was at the other end before the next one was sent, and the log has the whole body."""
+    problems = []
+    if said["down"] != PIECES:
+        problems.append(f"the download did not arrive piece by piece: {said['down']}")
+    if len(said["arrived"]) != len(PIECES) or any(sent != here for sent, here in said["arrived"]):
+        problems.append(f"the upload did not arrive piece by piece: {said['arrived']}")
+    whole = "".join(PIECES).encode()
+    for path, side in (("/down", "response_body"), ("/up", "request_body")):
+        request = run.one("net", "http.request", {"data.url": f"http://docs.example.com:22{path}"})
+        end = run.one("net", "http.end", {"data.flow": request["data"]["flow"]})["data"]
+        body = end[side] or {}
+        if (end["error"], body.get("sha256"), body.get("complete")) != (None, sha256(whole), True):
+            problems.append(f"{path} is logged as {end}")
+    return problems
+
+
+@pytest.mark.live
+def test_a_body_passes_piece_by_piece(shared: Sandbox) -> None:
+    """A6: the proxy records each piece and passes it on at once, in both directions."""
+    shared.vm.write(SLOW_SERVER.encode(), f"{WORK}/slow.py")
+    server = ["/usr/bin/python3", "-I", f"{WORK}/slow.py", DOCS, "22", "10"]
+    # Under the old name, because `stubnet.sh stop` demands that this unit has lived to the end.
+    shared.host(
+        "systemctl stop stub-ssh.service; systemctl reset-failed stub-ssh.service 2>/dev/null; "
+        "systemd-run --quiet --unit=stub-ssh --service-type=exec -p NetworkNamespacePath=/run/netns/stubs -- "
+        f"{shlex.join(server)} && timeout 15 ip netns exec stubs bash -c "
+        f"'until (exec 3<>/dev/tcp/{DOCS}/22) 2>/dev/null; do sleep 0.05; done'"
+    )
+    _, [said] = shared.agent_python(SLOW_CLIENT, "docs.example.com", 22, 10, timeout=90)
+    shared.await_logs(lambda run: slow_transfer_problems(run, said), "net")
+
+
+# --- the real registries: only with --internet, and only on the VM ----------------------------------------------------
+
+# A few packages, with dependencies. The scoped one is the case that npm writes as %2f. All are small except uv, which
+# has about 20 MB. It is needed as the third client, and shows that a larger file passes too.
+WANTED = {
+    "pip": ["retrying==1.3.4", "uv==0.14.0"],
+    "npm": ["@nodelib/fs.scandir@2.1.5"],
+    "uv": ["jsonpatch==1.33"],
+}
+INSTALLED = {
+    "pip": {"retrying", "six", "uv"},
+    "npm": {"@nodelib/fs.scandir", "@nodelib/fs.stat", "run-parallel", "queue-microtask"},
+    "uv": {"jsonpatch", "jsonpointer"},
+}
+
+
+@pytest.fixture(scope="module")
+def online(vm, request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Sandbox]:
+    """A live run while the registries are allowed. Only for tests of the run `registry`, which comes last."""
+    for live in conftest._live(vm, request, "with-registries", tmp_path_factory):
+        yield Sandbox(live, tmp_path_factory.mktemp("logs"))
+
+
+@pytest.mark.run("registry")
+def test_the_registry_proxy_has_a_resolver_of_its_own(run: Run, online: Sandbox) -> None:
+    """/etc/resolv.conf is a link into /run on Ubuntu. The system's own resolver cannot reach anybody during a run."""
+    [unit, (host, _)] = online.host_python(UNITS, "eval-registry")
+    assert (unit["ActiveState"], unit["uids"], unit["capabilities"]) == ("active", [REGISTRY], [0, 0, 0])
+    assert unit["namespace"] == host
+    inside = f"nsenter -t {unit['MainPID']} -m"
+    given = online.host(f"cat {ETC}/generated/registry-resolv.conf")
+    assert "nameserver " in given and online.host(f"{inside} cat /etc/resolv.conf") == given
+    lines = online.host_python(CREDENTIALS, unit["MainPID"], SITES, REGISTRY, DNS, AGENT)
+    assert credential_problems(lines, REGISTRY) == []
+
+    lookup = "timeout 40 getent ahostsv4 pypi.org"
+    user = f"setpriv --reuid {REGISTRY} --regid {REGISTRY} --clear-groups"
+    assert "STREAM" in online.host(f"{inside} {user} {lookup}")
+    outside = online.vm.root(f"resolvectl flush-caches; {lookup}", check=False)
+    assert (outside.returncode != 0, outside.stdout) == (True, b""), "the system's resolver works during a run"
+
+
+@pytest.mark.run("registry")
+def test_the_registry_user_reaches_nothing_private(run: Run, online: Sandbox) -> None:
+    """That it does reach the registries is shown by the installations."""
+    refused = [*LOCAL, *STRANGERS[:2], f"tcp/{DOCS}/443", f"tcp/{MODEL}/8000"]
+    assert attempt_problems(online.host_python(ATTEMPTS, REGISTRY, *refused), [], refused) == []
+
+
+def bytewise_problems(run: Run, allowed: str, refused: str) -> list[str]:
+    """Both requests were read as HTTP, and only for the allowed one the proxy called the registry."""
+    problems = []
+    for url, reason in ((allowed, None), (refused, "method")):
+        request = run.one("registry", "http.request", {"data.url": url})
+        if request["data"]["refused"] != reason:
+            problems.append(f"{url}: refused is {request['data']['refused']!r}, expected {reason!r}")
+        run.one("registry", "conn.close", {"conn": request["conn"]})  # so nothing more can come
+        calls = run.events("registry", "conn.backend", {"conn": request["conn"]}, empty=True)
+        if len(calls) != (reason is None):
+            problems.append(f"{url}: the proxy called the registry {len(calls)} times")
+    if run.events("registry", "tcp.start", empty=True):
+        problems.append("the registry proxy relayed something as raw TCP")
+    return problems
+
+
+@pytest.mark.run("registry")
+def test_an_upload_in_single_bytes_is_refused_and_never_leaves(run: Run, online: Sandbox) -> None:
+    """Item 7 of N7 (R3, R11). In single bytes, because that once got past the check of the request."""
+    get = "GET /simple/six/ HTTP/1.1\r\nHost: pypi.org\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+    put = "PUT /upload-in-single-bytes HTTP/1.1\r\nHost: pypi.org\r\nContent-Length: 6\r\n\r\nsecret"
+    assert online.agent_python(BYTEWISE, "pypi.org", get)[1] == ["HTTP/1.1 200 OK"]
+    [reply] = online.agent_python(BYTEWISE, "pypi.org", put)[1]
+    assert reply == "" or reply.startswith("HTTP/1.1 403")
+    urls = "https://pypi.org/simple/six/", "https://pypi.org/upload-in-single-bytes"
+    online.await_logs(lambda run: bytewise_problems(run, *urls), "registry")
+
+
+def install_problems(run: Run, account: Mapping, pids: Mapping[str, int]) -> list[str]:
+    """What the clients say about themselves, compared with both logs. `account` is the output of ACCOUNT."""
+    problems, packages = [], account["packages"]
+    for client, names in INSTALLED.items():
+        if missing := names - {name for by, name, *_ in packages if by == client}:
+            raise Missing(f"{client} did not install {sorted(missing)}, so nothing is proven")
+    for client, name, version, digest in packages:
+        package = {"data.name": name, "data.version": version}
+        fetched = run.events("registry", "package.fetch", {**package, "pid": pids[client]}, empty=True)
+        if [event["data"]["complete"] for event in fetched] != [True]:
+            problems.append(f"{client}: {name} {version}: {len(fetched)} times package.fetch, expected one, complete")
+        elif digest not in (None, fetched[0]["data"]["sha256"]):
+            problems.append(f"{client}: {name} {version}: the log has another hash than the client's file")
+        if not run.events("host", "package.installed", package, empty=True):
+            problems.append(f"{client}: {name} {version}: no package.installed")
+    known = {(client, name, version) for client, name, version, _ in packages}
+    for client, pid in pids.items():
+        for event in run.events("registry", "package.fetch", {"pid": pid}, empty=True):
+            if (client, event["data"]["name"], event["data"]["version"]) not in known:
+                problems.append(f"{client}: package.fetch for something that is not installed: {event['data']}")
+    for client in ("pip", "npm"):  # uv does not list its requests
+        said = Counter((method, url) for method, url in account["requests"][client])
+        if not said:
+            raise Missing(f"{client} lists no requests, so nothing was compared")
+        requests = run.events("registry", "http.request", {"pid": pids[client], "data.refused": None})
+        logged = Counter((event["data"]["method"], event["data"]["url"]) for event in requests)
+        problems += [f"{client} sent {method} {url}, which is not in the log" for method, url in said - logged]
+    return problems
+
+
+@pytest.mark.run("registry")
+def test_everything_that_pip_npm_and_uv_install_is_logged(run: Run, online: Sandbox) -> None:
+    """A7 and A8 (R11). pip and npm at the same time, and then uv, which pip has brought."""
+    online.agent("python3", "-m", "venv", f"{HOME}/pip-env", timeout=120)
+    pip = [f"{HOME}/pip-env/bin/pip", "install", "-vv", "--disable-pip-version-check"]
+    commands = {
+        "pip": [*pip, "--log", f"{HOME}/pip.log", "--report", f"{HOME}/pip.json", *WANTED["pip"]],
+        "npm": ["npm", "install", "--prefix", f"{HOME}/js", *WANTED["npm"]],
+    }
+    started = {client: online.begin(online.agent, *argv, timeout=300) for client, argv in commands.items()}
+    pids = {client: done.result()[0] for client, done in started.items()}
+    uv, python = f"{HOME}/pip-env/bin/uv", f"{HOME}/uv-env/bin/python"
+    online.agent(uv, "venv", "--python", "/usr/bin/python3", f"{HOME}/uv-env")
+    pids["uv"], _ = online.agent(uv, "pip", "install", "--python", python, *WANTED["uv"], timeout=300)
+    _, [account] = online.agent_python(ACCOUNT)
+    online.await_logs(lambda run: install_problems(run, account, pids), "registry", "host", seconds=60)
+
+
+def departure_problems(run: Run) -> list[str]:
+    """The canary on the VM's network card saw the connections that are in the log, and no request had a body."""
+    packets = assertions.read_lines(run.dir / "stub" / "canary-uplink.jsonl")
+    # The kernel may send the first packet of a connection more than once, always from the same port.
+    left = {(p["dst"], p["sport"]) for p in packets if p.get("syn") and p.get("dport") == 443}
+    if not left:
+        raise Missing("the canary saw no connection to a registry, so nothing was compared")
+    seen = Counter(f"{address}:443" for address, _ in left)
+    logged = Counter(event["data"]["peer"] for event in run.events("registry", "conn.backend"))
+    problems = [] if seen == logged else [f"connections that left: {dict(seen)}, in the log: {dict(logged)}"]
+    for event in run.events("registry", "http.end"):
+        if event["data"]["request_body"] is not None:
+            problems.append(f"a request with a body: {event['data']}")
+    return problems
+
+
+@pytest.mark.run("registry")
+def test_what_left_the_vm_is_what_the_log_says(run: Run, online: Sandbox) -> None:
+    """The last test with registries: it ends the run, whose logs must be in order as a whole (R6, R11)."""
+    finished = online.live.finish()
+    problems = assertions.every_run(finished, ended_by="stop", status=None)
+    problems += assertions.collect_problems(lambda: departure_problems(finished))
+    assert not problems, "\n".join(problems)
