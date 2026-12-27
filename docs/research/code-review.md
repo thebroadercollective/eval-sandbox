@@ -96,3 +96,20 @@ Commit d14c7a9. **No way out was found**; the gateway, the DNS responder and the
 | 8 | low | A connection while the proxy stops; blank lines before a request; odd length headers of a site become 502 | fixed; fixed; described |
 | S1 | suspected | A DNS query is remembered for 30 s and counts towards the 4,096 connections, so 140 lookups per second would block the model gateway | fixed: 5 s; to be shown on the VM |
 | S2 | suspected | A process that parks its descriptor in a Unix socket's queue is not found by the port owner, so a request can be logged under another process that holds the same socket | described (design.md, section 13) |
+
+## Last review of the logging side (2026-12-27)
+
+The code as committed with the new directory index. The reviewer wrote a simulator of their own: 754,000 paths in ordinary modes, none wrong because of the ordering rules; 12 recordings of ordinary agents all
+convert to `complete`; 4,240 damaged logs and 300 cut ones without a silent loss that a real failure would cause. "Suspected" means that the kernel's part was not tried, because the reviewer had no Linux. Findings:
+
+| # | Severity | Finding | Decision |
+|---|---|---|---|
+| 1 | high, kernel part suspected | A path built from the logged working directory can be wrong in a `complete` run: a thread calls `chdir` while a `rename` waits for the disk. An agent can choose the false directory | fix: the working directory proves nothing where another thread or process can change it; not used at all if that costs few paths |
+| 2 | medium | Two false proofs of order: a quiet process with threads is forgotten after 100,000 others and comes back as one without threads; with `clone(CLONE_PARENT)`, `ppid` is not the creator | fix |
+| 3 | medium | hostlog can be made slow cheaply (millions of blank lines, directories renamed hundreds of times, 28,000 file events per second for minutes); the run then ends `incomplete`, up to 40 minutes later. The space guard does not count `shellinput.log` | fix: blank lines of one read are one event, a limit of steps for one path; the run ends while everything can still be converted in time; the guard counts the file |
+| 4 | medium | One long line typed into a shell keeps `eval-sandbox sessions` busy for hours: a quadratic regular expression | fix |
+| 5 | medium, timing suspected | `shell.input` can name the program that a process is about to become instead of the one that read the line, if one thread reads while another starts it | fix: `null` there |
+| 6 | low | Two lists in hostlog grow without a limit, 1.8 GB for 600,000 processes that each start the next one | fix |
+| 7 | low | One odd symbolic link makes every later path through any link `null` | fix |
+| 8 | low, suspected | A TCP connection opened by `sendto(MSG_FASTOPEN)` has no `net.connect` | fix: fast open is off in the agent's namespace |
+| 9 | low | If the clock is set during a run, shell input has wrong times for up to 30 s, without a notice | fix: a warning |

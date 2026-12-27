@@ -63,6 +63,7 @@ ExecStart=/usr/sbin/ip netns add eval-agent
 ExecStart=/usr/sbin/ip link add agt0 type veth peer name eth0 netns eval-agent
 ExecStart=/usr/sbin/sysctl -qe -w net.ipv6.conf.agt0.disable_ipv6=1
 ExecStart=/usr/sbin/ip netns exec eval-agent /usr/sbin/sysctl -qe -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
+ExecStart=/usr/sbin/ip netns exec eval-agent /usr/sbin/sysctl -q -w net.ipv4.tcp_fastopen=0
 ExecStart=/usr/sbin/ip addr add 10.200.0.1/30 dev agt0
 ExecStart=/usr/sbin/ip link set agt0 up
 ExecStart=/usr/sbin/ip -n eval-agent link set lo up

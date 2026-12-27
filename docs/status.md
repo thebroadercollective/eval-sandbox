@@ -9,8 +9,8 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 
 ## Where we are
 
-All 38 implementation tasks are done and the product works from installation to rebuilt conversations. The faults that tests and the network review found are fixed. What is left are a last review of the logging side and
-one complete pass of all tests with the final code.
+All 38 implementation tasks are done and the product works from installation to rebuilt conversations. The faults that tests and the network review found are fixed. What is left are the findings of the last review of
+the logging side and one complete pass of all tests with the final code.
 
 | Stage | State |
 |---|---|
@@ -19,7 +19,7 @@ one complete pass of all tests with the final code.
 | Implementation | done |
 | Three adversarial code reviews, review for unnecessary complexity (`research/code-review.md`) | done, findings fixed or decided |
 | Last adversarial review, network side | done: no way out of the sandbox, findings fixed or described |
-| Last adversarial review, logging side | in progress |
+| Last adversarial review, logging side | done: the core holds, nine findings are being fixed |
 
 Results on the VM, all from 2026-12-27 (`plan/spike-results.md` has the details). They come from different commits of that day, so everything is repeated once with the final code:
 
@@ -35,7 +35,10 @@ Results on the VM, all from 2026-12-27 (`plan/spike-results.md` has the details)
 
 ### Open faults
 
-No serious one is known. To be shown on the VM:
+- **A false path in a `complete` run (R9).** Found by the last review: an agent that changes its working directory at the right moment, while a `rename` waits for the disk, can make the log name a directory of its
+  choice. Being fixed, with eight smaller findings (`research/code-review.md`, "Last review of the logging side"). (`hostlog/converter.py`)
+
+To be shown on the VM:
 
 - **Proxies (R6, R10).** The last review found that one connection could fill the log with requests that never happened, hold up all others, or use up the memory. Fixed, and the reviewer's attacks fail now, but only
   on the development machine so far. A site that resets a connection right after accepting it behaves differently on Linux. (`proxy/engine.py`, `proxy/addon.py`, `budget.py`)
@@ -43,7 +46,7 @@ No serious one is known. To be shown on the VM:
 ### Still to do
 
 1. **Proxies on the VM** (in progress): the network tests with the new code, new tests for what only Linux can show, 200 DNS lookups per second for a minute next to model requests, and the site tests.
-2. **Last adversarial review of the logging side** (in progress): `hostlog/`, `supervisor.py`, `toolmatch.py`, `sessions.py`. Fix what it finds.
+2. **Findings of the last review of the logging side** (in progress): fix them, repeat the reviewer's proofs, and run its `*_vm` scripts on the VM, because it could not try the kernel's part.
 3. **One complete pass on the VM with the final commit:** `tests/vm/installer.py --fresh --downloads`, `tests/e2e/run.py --fresh --tools --internet --real-llm URL`, and the site tests with real containers. In addition:
    an agent that ends with status 7 and `harness_sha256` are right in `summary.json`.
 4. **Repeat the acceptance briefly** with Claude Code and the final code.

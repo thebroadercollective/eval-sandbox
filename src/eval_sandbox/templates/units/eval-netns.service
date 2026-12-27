@@ -23,6 +23,8 @@ ExecStart=/usr/sbin/ip netns add eval-agent
 ExecStart=/usr/sbin/ip link add @@{host_if} type veth peer name @@{agent_if} netns eval-agent
 ExecStart=/usr/sbin/sysctl -qe -w net.ipv6.conf.@@{host_if}.disable_ipv6=1
 ExecStart=/usr/sbin/ip netns exec eval-agent /usr/sbin/sysctl -qe -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
+# With TCP Fast Open, `sendto` opens a connection, and the audit rules only know `connect`.
+ExecStart=/usr/sbin/ip netns exec eval-agent /usr/sbin/sysctl -q -w net.ipv4.tcp_fastopen=0
 ExecStart=/usr/sbin/ip addr add @@{host_ip}/30 dev @@{host_if}
 ExecStart=/usr/sbin/ip link set @@{host_if} up
 ExecStart=/usr/sbin/ip -n eval-agent link set lo up
