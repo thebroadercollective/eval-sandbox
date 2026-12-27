@@ -4,6 +4,7 @@ Every method that mitmproxy calls is guarded: an exception ends the process, and
 not raise on anything a client or server can send. They read the raw bytes of a message, never its parsed URL or text.
 """
 
+import asyncio
 import itertools
 import logging
 import time
@@ -20,15 +21,16 @@ from mitmproxy.proxy import layer, layers
 from mitmproxy.proxy.layers.http import HTTPMode
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 from mitmproxy.tcp import TCPFlow
-from mitmproxy.tls import TlsData
+from mitmproxy.tls import ClientHelloData, TlsData
 
 from eval_sandbox import system
+from eval_sandbox.constants import AGENT_CONNECTION_CAP
 from eval_sandbox.events import EventWriter
-from eval_sandbox.portowner import Owner, alookup
+from eval_sandbox.portowner import NOBODY, Address, Owner, alookup
 from eval_sandbox.proxy.bodies import BodySink
 from eval_sandbox.proxy.config import ProxyConfig, Target
 from eval_sandbox.proxy.detect import classify
-from eval_sandbox.proxy.engine import ClientTls, Refuse, ServerTls
+from eval_sandbox.proxy.engine import ClientTls, Refuse, ServerTls, client_reads, disconnect
 from eval_sandbox.proxy.guard import guard_class, guarded
 from eval_sandbox.proxy.registries import Decision, decide, upstream_headers
 
@@ -43,6 +45,8 @@ _ENGINE_LOG_SKIPPED = (  # what our own events say already
     "error establishing server connection",
 )
 _MAX_LOG_MESSAGE = 8192
+HANDSHAKE_SECONDS = 30
+MAX_SEARCHES = 64  # at once. The port owner answers all that wait with one search
 
 
 @dataclass
@@ -53,6 +57,7 @@ class Exchange:
     flow: http.HTTPFlow
     request: BodySink
     response: BodySink
+    owner: Owner  # every process found to have the connection while the request arrived
     started: float
     request_done: bool = False
     response_done: bool = False
@@ -72,10 +77,14 @@ class Stream:
 @dataclass
 class Conn:
     key: str
+    ends: tuple[Address, Address]  # the agent's, and the original destination
     target: Target | None
-    owner: Owner
     started: float
-    open: bool
+    open: bool = False
+    owner: Owner = NOBODY  # every process found so far
+    search: asyncio.Task[Owner] | None = None  # the last one
+    searched_at: int = 0  # the value of `client_reads` when it began
+    handshake: asyncio.TimerHandle | None = None  # ends a TLS handshake that takes too long
     exchanges: dict[str, Exchange] = field(default_factory=dict)  # these three by the id of mitmproxy's flow
     streams: dict[str, Stream] = field(default_factory=dict)
     websockets: dict[str, int] = field(default_factory=dict)  # the "flow" number of the request that opened it
@@ -98,6 +107,9 @@ class SandboxAddon:
         self._conns: WeakKeyDictionary[Client, Conn] = WeakKeyDictionary()
         self._conn_numbers = itertools.count(1)
         self._flow_numbers = itertools.count(1)
+        self._held = 0  # connections of clients
+        self._searches = asyncio.Semaphore(MAX_SEARCHES)
+        self._stopping = False
 
     # Start and stop
 
@@ -110,7 +122,11 @@ class SandboxAddon:
             raise RuntimeError(f"listening at {addresses} instead of {self._config.listen}")
         system.notify_ready()
 
-    def done(self) -> None:
+    async def done(self) -> None:
+        self._stopping = True
+        # Whatever has arrived is recorded: the hooks that wait for these continue first.
+        while searches := [c.search for c in self._conns.values() if c.search and not c.search.done()]:
+            await asyncio.wait(searches)
         for conn in list(self._conns.values()):
             if conn.open:
                 self._close(conn, "proxy stopped")
@@ -121,21 +137,49 @@ class SandboxAddon:
         # In transparent mode `sockname` is the original destination, which the kernel reports. It alone decides where
         # the connection goes; nothing the client sends does.
         source, destination = client.peername[:2], client.sockname[:2]
-        target = self._targets.get(destination)
-        owner = await alookup("tcp", source, destination)
         key = f"tcp:{_address(source)}>{_address(destination)}#{next(self._conn_numbers)}"
-        conn = self._conns[client] = Conn(key, target, owner, time.monotonic(), open=target is not None)
+        target = self._targets.get(destination)
+        conn = self._conns[client] = Conn(key, (source, destination), target, time.monotonic())
+        self._held += 1
+        await self._look_up(client)
+        reason = None
         if target is None:
-            client.error = "unknown destination"  # mitmproxy then closes the connection before it reads from it
-            self._emit(conn, "conn.refused", {"reason": "unknown_destination"})
-        else:
-            data = {"site": target.name, "backend": _address(target.connect)}
-            self._emit(conn, "conn.open", data, ts=client.timestamp_start)
+            reason = "unknown_destination"
+        elif self._held > AGENT_CONNECTION_CAP:
+            # The firewall has the same limit, but the kernel forgets connections that were reset.
+            reason = "too_many_connections"
+        if reason:
+            client.error = reason  # mitmproxy then closes the connection before it reads from it
+            self._emit(conn, "conn.refused", {"reason": reason})
+            return
+        conn.open = True
+        data = {"site": target.name, "backend": _address(target.connect)}
+        self._emit(conn, "conn.open", data, ts=client.timestamp_start)
 
-    def client_disconnected(self, client: Client) -> None:
+    async def client_disconnected(self, client: Client) -> None:
         conn = self._conns[client]
+        self._held -= 1
+        if not conn.search.done():
+            await asyncio.wait([conn.search])  # the hooks that wait for it record first what has arrived
         if conn.open:
             self._close(conn, "client disconnected")
+
+    async def _look_up(self, client: Client) -> Owner:
+        """Who holds the agent's end now. A connection can pass from one process to another at any time, so this is
+        asked for everything the agent sends, but only once for what came with one read."""
+        conn, reads = self._conns[client], client_reads.get(client, 0)
+        if conn.search is None or conn.searched_at != reads:
+            if self._stopping:
+                return NOBODY
+            conn.searched_at = reads
+            conn.search = asyncio.create_task(self._search(conn))
+        return await conn.search
+
+    async def _search(self, conn: Conn) -> Owner:
+        async with self._searches:
+            owner = await alookup("tcp", *conn.ends)
+        conn.owner = _all_of(conn.owner, owner)
+        return owner
 
     def server_connect(self, data: ServerConnectionHookData) -> None:
         # Also called for later connections to the same backend, with the address we set the first time.
@@ -158,7 +202,14 @@ class SandboxAddon:
     def server_connect_error(self, data: ServerConnectionHookData) -> None:
         self._backend(data, None, data.server.error)
 
+    def tls_clienthello(self, data: ClientHelloData) -> None:
+        # Before the handshake with a site begins, which passes both of these on.
+        client = data.context.client
+        event = {"sni": client.sni, "alpn_offers": list(client.alpn_offers)}
+        self._emit(self._conns[client], "tls.hello", event)
+
     def tls_established_client(self, data: TlsData) -> None:
+        self._conns[data.context.client].handshake.cancel()
         self._tls_client(data)
 
     def tls_failed_client(self, data: TlsData) -> None:
@@ -187,6 +238,8 @@ class SandboxAddon:
             if self._registry:
                 context.server.address = conn.target.connect
                 context.server.sni = conn.target.connect[0]
+            loop = asyncio.get_running_loop()
+            conn.handshake = loop.call_later(HANDSHAKE_SECONDS, self._end_handshake, context.client)
             next_layer.layer = ServerTls(context)
             next_layer.layer.child_layer = ClientTls(context)
         elif self._registry:
@@ -197,24 +250,31 @@ class SandboxAddon:
         else:
             next_layer.layer = layers.TCPLayer(context)
 
+    @guarded
+    def _end_handshake(self, client: Client) -> None:
+        if self._conns[client].open:
+            self._log("warning", f"no TLS session after {HANDSHAKE_SECONDS} s, closing the connection", client.peername)
+            disconnect(client)
+
     # HTTP. mitmproxy sends the headers on after `requestheaders`, and no later hook can hold a request back. So all
     # policy is in `requestheaders`.
 
-    def requestheaders(self, flow: http.HTTPFlow) -> None:
+    async def requestheaders(self, flow: http.HTTPFlow) -> None:
+        owner = await self._look_up(flow.client_conn)
         conn, request = self._conns[flow.client_conn], flow.request.data
         n = next(self._flow_numbers)
-        exchange = Exchange(n, flow, self._sink(n, "request"), self._sink(n, "response"), time.monotonic())
+        exchange = Exchange(n, flow, self._sink(n, "request"), self._sink(n, "response"), owner, time.monotonic())
         conn.exchanges[flow.id] = exchange
         headers = request.headers.fields
         if self._registry and not flow.error:
             exchange.decision = decide(
                 conn.target.policy,
                 conn.target.connect[0],
-                scheme=_text(request.scheme),
-                method=_text(request.method),
-                http_version=_text(request.http_version),
-                authority=_text(request.authority),
-                target=_text(request.path),
+                scheme=request.scheme.decode("latin-1"),  # which never fails, and what is not ASCII is refused
+                method=request.method.decode("latin-1"),
+                http_version=request.http_version.decode("latin-1"),
+                authority=request.authority.decode("latin-1"),
+                target=request.path.decode("latin-1"),
                 sni=flow.client_conn.sni,
                 headers=list(headers),
             )
@@ -224,16 +284,16 @@ class SandboxAddon:
         data = {
             "flow": n,
             "site": conn.target.name,
-            "method": _text(request.method),
-            "url": _text(scheme + b"://" + host + request.path),
-            "http_version": _text(request.http_version),
+            "method": request.method,
+            "url": scheme + b"://" + host + request.path,
+            "http_version": request.http_version,
             "headers": headers,
             "refused": refused,
         }
-        self._emit(conn, "http.request", data, ts=request.timestamp_start)
+        self._emit(conn, "http.request", data, ts=request.timestamp_start, owner=owner)
         if flow.error:
             return  # mitmproxy found the request invalid and calls `error` next
-        if not conn.open:
+        if not conn.open:  # closed while we looked up the process
             flow.kill()
             self._finish(conn, exchange, "client disconnected")
         elif refused and _has_body(flow.request):
@@ -244,13 +304,18 @@ class SandboxAddon:
             if exchange.decision:
                 sent = upstream_headers(conn.target.connect[0], exchange.decision.kind, list(headers))
                 flow.request.headers = http.Headers(sent)
+            else:
+                # With compression, a small WebSocket frame can become a message of any size in our memory.
+                flow.request.headers.pop("Sec-WebSocket-Extensions", None)
             flow.request.stream = _recorder(exchange, exchange.request)
 
-    def request(self, flow: http.HTTPFlow) -> None:
+    async def request(self, flow: http.HTTPFlow) -> None:
+        owner = await self._look_up(flow.client_conn)  # again only if the body took more than one read
         conn, exchange = self._exchange(flow)
         if exchange is None:
             flow.request.trailers = None  # mitmproxy sends them after this hook, and they would not be on record
             return
+        exchange.owner = _all_of(exchange.owner, owner)
         exchange.request_done = True
         if exchange.response_done:  # the server answered before the body was complete
             self._finish(conn, exchange, None)
@@ -265,10 +330,13 @@ class SandboxAddon:
         data = {
             "flow": exchange.n,
             "status": response.status_code,
-            "http_version": _text(response.http_version),
+            "reason": response.reason,
+            "http_version": response.http_version,
             "headers": response.headers.fields,
         }
-        self._emit(conn, "http.response", data, ts=response.timestamp_start)
+        self._emit(conn, "http.response", data, ts=response.timestamp_start, owner=exchange.owner)
+        if response.status_code == 101:
+            flow.response.headers.pop("Sec-WebSocket-Extensions", None)  # see `requestheaders`
         if self._registry and response.status_code == 101:
             flow.kill()
         elif not (exchange.decision and exchange.decision.refused):
@@ -295,10 +363,11 @@ class SandboxAddon:
     def websocket_start(self, flow: http.HTTPFlow) -> None:
         self._sites_only("a WebSocket")
 
-    def websocket_message(self, flow: http.HTTPFlow) -> None:
-        conn = self._conns[flow.client_conn]
+    async def websocket_message(self, flow: http.HTTPFlow) -> None:
         message = flow.websocket.messages[-1]
         flow.websocket.messages.clear()  # mitmproxy would keep them all
+        owner = await self._look_up(flow.client_conn) if message.from_client else None
+        conn = self._conns[flow.client_conn]
         n = conn.websockets.get(flow.id)
         if n is None:
             message.drop()
@@ -311,7 +380,7 @@ class SandboxAddon:
             "type": "text" if message.is_text else "binary",
             "body": sink.finish(True),
         }
-        self._emit(conn, "ws.message", data, ts=message.timestamp)
+        self._emit(conn, "ws.message", data, ts=message.timestamp, owner=owner)
 
     def websocket_end(self, flow: http.HTTPFlow) -> None:
         conn, end = self._conns[flow.client_conn], flow.websocket
@@ -331,11 +400,12 @@ class SandboxAddon:
         if not conn.open:
             self._finish_stream(conn, flow.id, "client disconnected", complete=False)
 
-    def tcp_message(self, flow: TCPFlow) -> None:
+    async def tcp_message(self, flow: TCPFlow) -> None:
         self._sites_only("raw TCP")
-        conn = self._conns[flow.client_conn]
         message = flow.messages[-1]
         flow.messages.clear()  # mitmproxy would keep them all
+        owner = await self._look_up(flow.client_conn) if message.from_client else None
+        conn = self._conns[flow.client_conn]
         stream = conn.streams.get(flow.id)
         if stream is None:
             message.content = b""  # the record has ended, so nothing may pass
@@ -344,7 +414,7 @@ class SandboxAddon:
         stream.sinks[side].feed(message.content)
         data = {"flow": stream.n, "from": side, "offset": stream.offsets[side], "bytes": len(message.content)}
         stream.offsets[side] += len(message.content)
-        self._emit(conn, "tcp.data", data, ts=message.timestamp)
+        self._emit(conn, "tcp.data", data, ts=message.timestamp, owner=owner)
 
     def tcp_end(self, flow: TCPFlow) -> None:
         self._finish_stream(self._conns[flow.client_conn], flow.id, None, complete=True)
@@ -354,13 +424,16 @@ class SandboxAddon:
 
     # Everything else is recorded through these
 
-    def _emit(self, conn: Conn, event: str, data: dict, *, ts: float | None = None) -> None:
-        self._writer.emit(event, data, ts=ts, pid=conn.owner.pid, pids=conn.owner.pids, conn=conn.key)
+    def _emit(self, conn: Conn, event: str, data: dict, *, ts: float | None = None, owner: Owner | None = None) -> None:
+        """Without an owner the event has every process found on the connection so far: nobody was asked for it."""
+        owner = owner or conn.owner
+        self._writer.emit(event, data, ts=ts, pid=owner.pid, pids=owner.pids, conn=conn.key)
 
     def _log(self, level: str, message: str, client: tuple | None) -> None:
         """What only mitmproxy's own log reports. The connection is named only if there is no doubt which one it is."""
         address = _address(client) if client else None
-        data = {"level": level, "message": message[:_MAX_LOG_MESSAGE], "client": address}
+        cut = len(message) > _MAX_LOG_MESSAGE
+        data = {"level": level, "message": message[:_MAX_LOG_MESSAGE], "truncated": cut, "client": address}
         known = [conn for conn in self._conns.values() if conn.open and conn.key.startswith(f"tcp:{address}>")]
         if len(known) == 1:
             self._emit(known[0], "proxy.log", data)
@@ -424,7 +497,7 @@ class SandboxAddon:
             "duration_ms": _since(exchange.started),
             "error": error,
         }
-        self._emit(conn, "http.end", data)
+        self._emit(conn, "http.end", data, owner=exchange.owner)
         if flow.websocket:
             conn.websockets[flow.id] = exchange.n
         fetched = decision and decision.kind == "artifact" and flow.request.data.method == b"GET"
@@ -440,7 +513,7 @@ class SandboxAddon:
                 "status": status,
                 "complete": status == 200 and exchange.response_done,
             }
-            self._emit(conn, "package.fetch", data)
+            self._emit(conn, "package.fetch", data, owner=exchange.owner)
 
     def _finish_stream(self, conn: Conn, flow_id: str, error: str | None, *, complete: bool) -> None:
         stream = conn.streams.pop(flow_id, None)
@@ -468,9 +541,12 @@ class SandboxAddon:
         for flow_id in list(conn.websockets):
             self._finish_websocket(conn, flow_id, None, None, None)
         if conn.undecided and (data := conn.undecided.data_client()):
-            message = f"{error} before the protocol was recognised, nothing was sent on: {data[:_MAX_LOG_MESSAGE]!r}"
+            message = f"{error} before the protocol was recognised, nothing was sent on: {data!r}"
             self._log("info", message, conn.undecided.context.client.peername)
-        conn.undecided = None  # it refers to the client, the key of `_conns`, and would keep both in memory
+        # These refer to the client, the key of `_conns`, and would keep both in memory.
+        conn.undecided = None
+        if conn.handshake:
+            conn.handshake.cancel()
         conn.open = False
         self._emit(conn, "conn.close", {"duration_ms": _since(conn.started)})
 
@@ -526,5 +602,6 @@ def _since(started: float) -> int:
     return round((time.monotonic() - started) * 1000)
 
 
-def _text(raw: bytes) -> str:
-    return raw.decode(errors="backslashreplace")
+def _all_of(*owners: Owner) -> Owner:
+    pids = tuple(sorted({pid for owner in owners for pid in owner.pids}))
+    return Owner(pids[0] if len(pids) == 1 else None, pids)

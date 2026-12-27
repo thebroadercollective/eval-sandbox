@@ -5,10 +5,12 @@ from the home directory and load many addons.
 """
 
 import asyncio
+import contextlib
 import logging
 import os
 import signal
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 from cryptography import x509
@@ -19,6 +21,7 @@ from mitmproxy.certs import CertStoreEntry
 from mitmproxy.master import Master
 from mitmproxy.options import Options
 from mitmproxy.proxy.context import Context
+from mitmproxy.tls import TlsData
 
 from eval_sandbox.events import EventWriter
 from eval_sandbox.proxy.addon import ProxyLog, SandboxAddon
@@ -26,6 +29,17 @@ from eval_sandbox.proxy.config import ProxyConfig
 from eval_sandbox.proxy.guard import guarded, set_last_words
 
 CA_FILES = ("mitmproxy-ca.pem", "mitmproxy-dhparam.pem")  # mitmproxy would try to create a missing one
+
+
+@contextlib.contextmanager
+def _all_or_nothing(tls_start: TlsData) -> Iterator[None]:
+    """OpenSSL refuses some names, for example of one character, only after the session object exists. With the object
+    mitmproxy would wait for a handshake that never starts; without it, it closes the connection."""
+    try:
+        yield
+    except Exception:
+        tls_start.ssl_conn = None
+        raise
 
 
 class SandboxTlsConfig(TlsConfig):
@@ -36,6 +50,14 @@ class SandboxTlsConfig(TlsConfig):
         client = conn_context.client
         name: x509.GeneralName = _ip_or_dns_name(client.sni or client.sockname[0])
         return self.certstore.get_cert(str(name.value), [name])
+
+    def tls_start_client(self, tls_start: TlsData) -> None:
+        with _all_or_nothing(tls_start):
+            super().tls_start_client(tls_start)
+
+    def tls_start_server(self, tls_start: TlsData) -> None:
+        with _all_or_nothing(tls_start):
+            super().tls_start_server(tls_start)
 
     def request(self, flow: http.HTTPFlow) -> None:
         """The original answers one path itself, with a revocation list."""

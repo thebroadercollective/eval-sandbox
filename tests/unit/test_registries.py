@@ -188,54 +188,52 @@ def test_long_path_is_decided_quickly(policy, start, unit):
     assert time.perf_counter() - began < 0.01
 
 
-ADDED = [(b"Host", b"pypi.org"), (b"User-Agent", b"registry-proxy/1.0")]
-KEPT = [
-    (b"Accept", b"application/vnd.pypi.simple.v1+json, text/html;q=0.1, */*"),
-    (b"Accept-Encoding", b"gzip, deflate;q=0.5"),
-    (b"Range", b"bytes=0-99"),
-    (b"Range", b"bytes=100-"),
-    (b"Range", b"bytes=-500"),
-    (b"If-None-Match", b'W/"abc123"'),
-    (b"If-Modified-Since", b"Sat, 26 Dec 2026 10:00:00 GMT"),
-]
+PIP = b"application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01"
+NPM = b"application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*"
+PYPI_JSON = b"application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html;q=0.2, text/html;q=0.1"
 
 
-@pytest.mark.parametrize("name,value", KEPT)
-def test_header_kept(name, value):
-    assert upstream_headers("pypi.org", "index", [(name.lower(), value)]) == ADDED + [(name, value)]
-
-
-@pytest.mark.parametrize("name,value", KEPT)
-def test_duplicated_header_dropped(name, value):
-    assert upstream_headers("pypi.org", "index", [(name, value), (name.upper(), value)]) == ADDED
+def sent(accept: bytes, encoding: bytes) -> list[tuple[bytes, bytes]]:
+    return [
+        (b"Host", b"pypi.org"),
+        (b"User-Agent", b"registry-proxy/1.0"),
+        (b"Accept", accept),
+        (b"Accept-Encoding", encoding),
+    ]
 
 
 @pytest.mark.parametrize(
-    "name,value",
+    "kind,headers,accept,encoding",
     [
-        (b"Accept", b"text/html\r\nCookie: x"),
-        (b"Accept", b'a="secret"'),
-        (b"Accept", b"a" * 301),
-        (b"Accept-Encoding", b"gzip/x"),
-        (b"Range", b"bytes=0-1,5-9"),
-        (b"Range", b"bytes=0-1\n"),
-        (b"Range", b"bytes=1234567890123-"),
-        (b"If-None-Match", b'"a b"'),
-        (b"If-None-Match", b'"a", "b"'),
-        (b"If-Modified-Since", b"yesterday"),
-        (b"Cookie", b"a=1"),
-        (b"Authorization", b"Bearer x"),
-        (b"User-Agent", b"pip/1 secret"),
-        (b"Host", b"evil.example"),
-        (b"npm-session", b"x"),
-        (b"pacote-version", b"1"),
+        ("index", [], b"*/*", b"identity"),
+        ("index", [(b"accept", PIP), (b"accept-encoding", b"gzip, deflate, br, zstd")], PYPI_JSON, b"gzip"),
+        ("index", [(b"Accept", NPM), (b"Accept-Encoding", b"gzip")], NPM, b"gzip"),
+        ("index", [(b"Accept", b"application/json")], b"*/*", b"identity"),  # npm, for the long form
+        ("index", [(b"Accept", b"text/html")], b"*/*", b"identity"),  # programs that do not know the short form
+        ("metadata", [(b"Accept", PIP), (b"Accept-Encoding", b"gzip")], b"*/*", b"gzip"),
+        ("artifact", [(b"Accept", PIP), (b"Accept-Encoding", b"gzip")], b"*/*", b"identity"),
     ],
 )
-def test_header_dropped(name, value):
-    assert upstream_headers("pypi.org", "index", [(name, value)]) == ADDED
+def test_registry_gets_constants_that_the_client_understands(kind, headers, accept, encoding):
+    assert upstream_headers("pypi.org", kind, headers) == sent(accept, encoding)
 
 
-@pytest.mark.parametrize("sent", [[], [b"gzip"], [b"gzip", b"br"], [b"\x00"]])
-def test_artifact_is_always_fetched_uncompressed(sent):
-    headers = [(b"accept-encoding", v) for v in sent]
-    assert upstream_headers("pypi.org", "artifact", headers) == ADDED + [(b"Accept-Encoding", b"identity")]
+@pytest.mark.parametrize("kind", ["index", "metadata", "artifact"])
+def test_no_text_of_the_agent_reaches_the_registry(kind):
+    names = ["Accept", "Accept-Encoding", "Range", "If-None-Match", "If-Modified-Since", "If-Range", "Cookie"]
+    names += ["Authorization", "User-Agent", "Host", "Referer", "npm-session", "X-secret"]
+    values = [b"secret", PIP + b", secret/x", NPM + b";secret=1", b"gzip;q=0.5, secret", b"bytes=5-"]
+    possible = set()
+    for value in values:
+        headers = [(name.encode(), value) for name in names]
+        possible.add(tuple(upstream_headers("pypi.org", kind, headers)))
+        possible.add(tuple(upstream_headers("pypi.org", kind, headers * 2)))
+    assert not any(b"secret" in value or b"bytes" in value for headers in possible for _, value in headers)
+    assert len(possible) <= {"index": 4, "metadata": 2, "artifact": 1}[kind]
+
+
+def test_many_headers_are_handled_quickly():
+    headers = [(b"Accept", b"x")] * 80_000
+    began = time.perf_counter()
+    upstream_headers("pypi.org", "index", headers)
+    assert time.perf_counter() - began < 0.5  # it was 30 s, during which nobody else was served

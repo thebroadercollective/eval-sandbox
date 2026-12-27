@@ -123,28 +123,35 @@ def _pypi_name_version(file: str) -> tuple[str | None, str | None]:
     return name or None, version or None
 
 
-# Lower-case name -> (name sent, pattern the whole value must match). Nothing else leaves the VM.
-_FORWARDED = {
-    b"accept": (b"Accept", rb"[A-Za-z0-9.+*/;=, -]{1,300}"),
-    b"accept-encoding": (b"Accept-Encoding", rb"[A-Za-z0-9.;=, *-]{1,100}"),
-    b"range": (b"Range", rb"bytes=(?:\d{1,12}-\d{0,12}|-\d{1,12})"),
-    b"if-none-match": (b"If-None-Match", rb'(?:W/)?"[\x21\x23-\x7e]{1,128}"'),
-    b"if-modified-since": (b"If-Modified-Since", rb"[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT"),
-}
+# The two registries have a short and a long form of an index, and programs understand only the one they ask for.
+_INDEX_FORMS = (
+    (
+        b"application/vnd.pypi.simple.v1+json",
+        b"application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html;q=0.2, text/html;q=0.1",
+    ),
+    (
+        b"application/vnd.npm.install-v1+json",
+        b"application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*",
+    ),
+)
 
 
 def upstream_headers(host: str, kind: str, headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
-    """The only headers the registry sees. A bad or repeated header is dropped; the request is not refused for it."""
-    names = [name.lower() for name, _ in headers]
-    result = [(b"Host", host.encode("ascii")), (b"User-Agent", b"registry-proxy/1.0")]
-    for name, value in headers:
-        key = name.lower()
-        if key not in _FORWARDED or names.count(key) != 1:
-            continue
-        sent_name, pattern = _FORWARDED[key]
-        if re.fullmatch(pattern, value):
-            result.append((sent_name, value))
-    if kind == "artifact":
-        # Uncompressed transfer, so that the logged hash is that of the file.
-        result = [h for h in result if h[0] != b"Accept-Encoding"] + [(b"Accept-Encoding", b"identity")]
-    return result
+    """The only headers the registry sees. All of them are ours, because text of the agent would be a way to send data
+    out. The agent's own headers decide only between a few constants."""
+
+    def asks(header: bytes, for_: bytes) -> bool:
+        return any(name.lower() == header and for_ in value.lower() for name, value in headers)
+
+    accept, encoding = b"*/*", b"identity"
+    if kind == "index":
+        accept = next((sent for form, sent in _INDEX_FORMS if asks(b"accept", form)), accept)
+    # An artifact is never compressed, so that the logged hash is that of the file.
+    if kind != "artifact" and asks(b"accept-encoding", b"gzip"):
+        encoding = b"gzip"
+    return [
+        (b"Host", host.encode("ascii")),
+        (b"User-Agent", b"registry-proxy/1.0"),
+        (b"Accept", accept),
+        (b"Accept-Encoding", encoding),
+    ]

@@ -12,20 +12,26 @@ class BodySink:
         self._partial = partial
         self._hash = hashlib.sha256()
         self._size = 0
-        self._fd: int | None = None
 
     def feed(self, chunk: bytes) -> bytes:
-        """Return the chunk unchanged, after it has been written, so that it is on record before it is forwarded."""
+        """Return the chunk unchanged, after it has been written, so that it is on record before it is forwarded.
+
+        The file is open only meanwhile: a few HTTP/2 connections can have more bodies in progress than a process may
+        have files.
+        """
         if not chunk:
             return b""
         if self._directory is not None:
-            if not self._size:
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                self._fd = os.open(self._directory / self._partial, flags, 0o640)
-                os.fchmod(self._fd, 0o640)  # whatever the umask is
-            rest = memoryview(chunk)
-            while rest:
-                rest = rest[os.write(self._fd, rest) :]
+            new = os.O_CREAT | os.O_EXCL if not self._size else 0
+            fd = os.open(self._directory / self._partial, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | new, 0o640)
+            try:
+                if new:
+                    os.fchmod(fd, 0o640)  # whatever the umask is
+                rest = memoryview(chunk)
+                while rest:
+                    rest = rest[os.write(fd, rest) :]
+            finally:
+                os.close(fd)
         self._hash.update(chunk)
         self._size += len(chunk)
         return chunk
@@ -37,8 +43,6 @@ class BodySink:
         digest = self._hash.hexdigest()
         file = None
         if self._directory is not None:
-            os.close(self._fd)
-            self._fd = None
             source, target = self._directory / self._partial, self._directory / digest
             if target.exists():
                 source.unlink()

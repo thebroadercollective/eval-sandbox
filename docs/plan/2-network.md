@@ -366,12 +366,15 @@ class SandboxMaster(mitmproxy.master.Master):
 Our addon is first and has `name = "nextlayer"`, replacing mitmproxy's addon of that name. `Proxyserver` looks for that
 name and would otherwise warn **[src]**.
 
-`SandboxTlsConfig(TlsConfig)` overrides two methods:
+`SandboxTlsConfig(TlsConfig)` overrides these methods:
 
 - `get_cert(context)`: the certificate names only the client's SNI or, without SNI, the address the client connected to.
   mitmproxy's version also adds the server address **[src]**, which would show the private backend address of a site
   that uses `appears_as`.
 - `request(flow)`: does nothing. The original answers a magic revocation-list path itself.
+- `tls_start_client`, `tls_start_server`: after an exception the session object is removed. OpenSSL refuses some names,
+  for example of one character, only after mitmproxy has stored the object, and mitmproxy then waits for a handshake
+  that never starts.
 
 If building a certificate fails, for example because the SNI is not a valid name, mitmproxy logs an error and closes
 that connection for lack of a TLS context **[src]**. This class is therefore **not** wrapped by the guard of section
@@ -439,8 +442,8 @@ looks at it **[src]**.
 
 Wrapped with it: the addon class, every stream function, and the log handler's `emit`. Because an exception ends the
 run, hooks must not raise on hostile input: they read raw bytes from `flow.request.data` and `flow.response.data`, never
-`flow.request.url`, `pretty_url` or `text`, and decode with `errors="backslashreplace"` wherever a string is needed.
-Header names and values are passed to `emit` as bytes.
+`flow.request.url`, `pretty_url` or `text`, and pass bytes to `emit`, which marks what is not UTF-8. `decide` gets
+strings decoded as Latin-1, which cannot fail.
 
 ## 6. Proxy: the addon, `proxy/addon.py`
 
@@ -475,14 +478,18 @@ second case follows from the source and was not run on the VM. We therefore deci
 def classify(client: bytes, server: bytes, alpn: bytes | None) -> Literal["tls", "http", "tcp", "wait"]
 ```
 
-First match wins:
+First match wins. `line` is the first line of `client` after any blank lines:
 
-1. `client` starts with `16 03 00..03` (3 bytes): `tls`
-2. `client` is exactly `16` or `16 03`: `wait`
+1. `client` starts with a byte `14` to `17` and a second byte below `10`: `tls`, or `wait` until there are three bytes.
+   Servers accept more than the usual `16 03 01`.
+2. `client` starts like a hello in SSLv2 format (top bit set, then `01 03` at offset 2): `tls`, or `wait` until there
+   are four bytes
 3. `alpn` is `h2`, `http/1.1` or `http/1.0`: `http`
 4. `server` is not empty, so the server spoke first: `tcp`
-5. `client` begins with a match of `rb"[A-Za-z]{1,20} [^\r\n]+ HTTP/1\.[01]\r?\n"`: `http`
-6. all of `client` matches `rb"[A-Za-z]{1,20}(?: [^\r\n]{0,8192}\r?)?"`, an unfinished request line: `wait`
+5. `line` is complete: `http` if it is a request line that some web server accepts, which includes `GET /` alone, a
+   space in front and other version numbers; otherwise `tcp`. The HTTP/2 preface without TLS is `tcp`, because mitmproxy
+   cannot parse it.
+6. `line` can still become a request line: `wait`, and `http` after 8,192 bytes
 7. otherwise `tcp`
 
 The `next_layer(nl)` hook, with `nl.data_client()`, `nl.data_server()` and `nl.context.client.alpn`:
@@ -516,14 +523,15 @@ State is kept per client connection, keyed by `client.id`:
 @dataclass
 class Conn:
     key: str                         # "tcp:10.200.0.2:53412>140.82.112.3:443#17"
+    ends: tuple[Address, Address]    # the agent's, and the original destination
     target: Target | None
-    owner: Owner
+    owner: Owner                     # every process found so far
     exchanges: dict[str, Exchange]   # by flow.id
 ```
 
 | Hook | Action |
 |---|---|
-| `client_connected(client)`, async | `client.sockname` is the original destination **[src, spike]**. Find the target; await `alookup("tcp", client.peername, client.sockname)`; store `Conn`. Unknown destination: set `client.error`, which makes mitmproxy close the connection before reading from it, and emit `conn.refused` with reason `unknown_destination`. Otherwise emit `conn.open`. |
+| `client_connected(client)`, async | `client.sockname` is the original destination **[src, spike]**. Find the target; look up the process; store `Conn`. Unknown destination: set `client.error`, which makes mitmproxy close the connection before reading from it, and emit `conn.refused` with reason `unknown_destination`. The same with reason `too_many_connections` if more than `AGENT_CONNECTION_CAP` (4,096) are open: the firewall has this limit too, but the kernel forgets connections that were reset. Otherwise emit `conn.open`. |
 | `server_connect(data)` | Look the target up again **from `data.client.sockname`**, never from anything the client sent. Sites: `data.server.address = target.connect`. Registry: require `address == target.connect`, `sni == target.connect[0]` and `tls`. On a mismatch, or if the address is in `refuse`, set `data.server.error`, which prevents the connection. |
 | `server_connected(data)` | If `data.server.peername` is in `refuse`: `die`. Emit `conn.backend`. |
 | `server_connect_error(data)` | Emit `conn.backend` with `error`. |
@@ -532,6 +540,28 @@ class Conn:
 Deriving the target from the socket makes the rewrite safe to repeat. mitmproxy opens further upstream connections
 during one client connection, for example after a keep-alive timeout, and then passes the already rewritten address
 **[src]**. The request's Host header, path and absolute URL never influence the destination.
+
+**Which process.** A connection can pass from one process to another at any time, so the port owner is asked again for
+everything the agent sends: each request, each piece of raw TCP, each WebSocket message, and the end of a request body.
+What came with one read from the socket is asked for once, so a hundred HTTP/2 requests in one piece cost one lookup.
+Data from the server is not looked up. An event names the process found for it; `http.end`, `http.response` and
+`package.fetch` name all that were found while the request arrived; every other event names all that were found on the
+connection so far. At most 64 lookups run at once, and nothing is sent on before the answer, which takes at most 200 ms
+each. On shutdown and when the client leaves, lookups in progress are awaited first, so that what has arrived is
+recorded.
+
+**Ends and limits** (`engine.py`). mitmproxy has none of these, and one client could otherwise stop the network of the
+whole run:
+
+| Limit | Value | What happens |
+|---|---|---|
+| TLS handshake, both sides together | 30 s | `proxy.log`, connection closed |
+| client that has reset | at once | connection closed; mitmproxy would wait for the site |
+| ClientHello | 128 kB, 64 records | `tls.client` with the error, connection closed |
+| HTTP/1 data that is not a complete head, or that arrives before the current answer | 256 kB | `proxy.log` with its start, status 431 if no request is open, connection closed |
+| WebSocket message | 16 MB; each fragment counts 100 bytes more | `ws.end` with code 1009, connection closed |
+| data waiting for a slow HTTP/2 receiver | 16 MB per connection | the other side is not read until the receiver takes more; nothing is lost |
+| data arriving while a hook runs or a backend connection opens | one read | the sender waits |
 
 ### 6.4 HTTP
 
@@ -548,8 +578,8 @@ class Exchange:
 
 | Hook | Sites | Registry, in addition |
 |---|---|---|
-| `requestheaders(flow)` | Create the `Exchange`. Emit `http.request`. Set `flow.request.stream = guarded(exchange.request.feed)`. If `flow.error` is already set (mitmproxy found the request invalid and will call `error` next), only emit. | Decide first (section 7.2) so the event contains the decision. Refused without a body: `flow.response = Response.make(403, reason)`, with empty content for `HEAD`, and no `stream`. Refused with a body: `flow.kill()`. Allowed: replace the headers. |
-| `request(flow)` | `request_done = True`; finish the exchange if the response is done too | |
+| `requestheaders(flow)`, async | Look up the process. Create the `Exchange`. Emit `http.request`. Remove `Sec-WebSocket-Extensions` from what is sent on (section 6.6). Set `flow.request.stream = guarded(exchange.request.feed)`. If `flow.error` is already set (mitmproxy found the request invalid and will call `error` next), only emit. | Decide first (section 7.2) so the event contains the decision. Refused without a body: `flow.response = Response.make(403, reason)`, with empty content for `HEAD`, and no `stream`. Refused with a body: `flow.kill()`. Allowed: replace the headers. |
+| `request(flow)`, async | Look up the process again if the body took more than one read. `request_done = True`; finish the exchange if the response is done too | |
 | `responseheaders(flow)` | Emit `http.response`. Set `flow.response.stream = guarded(exchange.response.feed)` | Status 101: `flow.kill()`. A 403 of our own gets no `stream`. |
 | `response(flow)` | If `flow.response.raw_content` is set (our own 403), feed it to the sink. `response_done = True`; finish if the request is done | |
 | `error(flow)` | Finish with `flow.error.msg` | |
@@ -580,9 +610,10 @@ class BodySink:
 - `feed(b"")` returns `b""` and does nothing else.
 - With a directory (sites): the first chunk creates `net-bodies/partial-<flow>-<side>` with `O_CREAT|O_EXCL|O_NOFOLLOW`,
   mode 0640. Each chunk is hashed, written completely and flushed to the kernel **before `feed` returns**, so it is on
-  record before it is forwarded.
+  record before it is forwarded. The file is open only during `feed`: a few HTTP/2 connections can have more bodies in
+  progress than a process may have open files.
 - Without a directory (registry): only hash and count.
-- `finish` closes the file and renames it to its SHA-256; if that name exists, the partial file is deleted instead.
+- `finish` renames the file to its SHA-256; if that name exists, the partial file is deleted instead.
   Returns `{"bytes": 1234, "sha256": "…", "file": "net-bodies/<sha256>", "complete": true}`, with `file: null` in
   registry mode.
 
@@ -599,8 +630,9 @@ two files; `tcp.data` gives order and time. The same hooks serve connections tha
 
 **WebSocket.** The HTTP exchange ends with status 101 as usual. `websocket_message`: write the message content through a
 new sink named `partial-<flow>-ws`, finish it, emit `ws.message`, clear `flow.websocket.messages`. `websocket_end`: emit
-`ws.end`. A message is held in memory until complete, a limit of mitmproxy; `MemoryMax=` bounds it and exceeding it ends
-the run. Ping and pong contents have no hook but are logged by mitmproxy and captured as described next.
+`ws.end`. A message is held in memory until complete, hence the limit in section 6.3. Compression is not offered to the
+site, because 1 MB of compressed data can become 1 GB in our memory; what the agent offered is in `http.request`. Ping
+and pong contents have no hook but are logged by mitmproxy and captured as described next.
 
 ### 6.7 What mitmproxy reports only in its own log
 
@@ -611,7 +643,7 @@ WebSocket pings. mitmproxy writes a log line for each **[src]**.
 `mitmproxy.proxy.server` except those starting with: `client connect`, `client disconnect`, `server connect `, `server
 disconnect `, `Streaming request`, `Streaming response`, `error establishing server connection`. An exclusion list is
 used so that new messages are kept. `record.client` holds the source address; if exactly one open `Conn` has it, its key
-and owner are attached. Messages are cut at 8,192 characters.
+and owner are attached. Messages are cut at 8,192 characters, and `truncated` says so.
 
 `mitmproxy has crashed!` lines arrive here too. mitmproxy then stops handling that connection, so nothing more passes on
 it.
@@ -701,19 +733,19 @@ These were run against the paths below while writing this plan. They are also th
 suffix, split at the last `-`. Without a `-`, both are `null` and `file` still identifies it. The names are what the
 file claims, so `sha256` is the reliable identifier.
 
-**Headers.** Everything is dropped except these, and a header that does not match its pattern completely, or appears
-twice, is dropped as well. The request is not refused for it.
+**Headers.** The registry sees four headers, and every value is ours, because text chosen by the agent would be a way
+to send data out:
 
-| Header | Pattern |
+| Header | Value |
 |---|---|
-| `Accept` | `[A-Za-z0-9.+*/;=, -]{1,300}` |
-| `Accept-Encoding` | `[A-Za-z0-9.;=, *-]{1,100}`; for `artifact` replaced by `identity`, so the hash is that of the file |
-| `Range` | `bytes=(?:\d{1,12}-\d{0,12}\|-\d{1,12})`, one range |
-| `If-None-Match` | `(?:W/)?"[\x21\x23-\x7e]{1,128}"` |
-| `If-Modified-Since` | `[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT` |
+| `Host` | the registry's name |
+| `User-Agent` | `registry-proxy/1.0` |
+| `Accept` | for an index: the short form of PyPI or of npm with its alternatives, if the client asks for that form. Otherwise `*/*` |
+| `Accept-Encoding` | `gzip` if the client offers it and the file is not an artifact, so that an artifact's hash is that of the file. Otherwise `identity` |
 
-Added: `Host: <host>` and `User-Agent: registry-proxy/1.0`. The original headers are in `http.request`, so nothing is
-hidden from the log. Cookies, credentials, `npm-session`, `pacote-*` and the client's User-Agent never leave the VM.
+`Range`, `If-None-Match` and `If-Modified-Since` are dropped: clients get the whole file again. The original headers are
+in `http.request`, so nothing is hidden from the log. What an agent can still choose is the name, version and file it
+asks for, and when.
 Responses are passed on unchanged.
 
 ### 7.3 `package.fetch`
@@ -726,7 +758,7 @@ only for status 200 with a complete body. For a 206 the hash covers only the par
 | Client | Needs | Works because |
 |---|---|---|
 | pip | `/simple/<name>/`, files, `.metadata`, `Accept`, `Accept-Encoding: identity` | `PIP_CERT` is in the harness contract |
-| uv | the same, plus `HEAD` and single `Range` requests when an index has no `.metadata` | on Linux uv ignores the system store by default but honours `SSL_CERT_FILE`, which the contract sets |
+| uv | the same, plus `HEAD`. When an index has no `.metadata`, uv tries a `Range` request, gets the whole file and carries on (tried with uv 0.14; pip 26.2 resumes a broken download the same way) | on Linux uv ignores the system store by default but honours `SSL_CERT_FILE`, which the contract sets |
 | npm, pnpm | `/<name>` with a scoped name as `@scope%2fname`, tarballs, `Accept` | `NODE_EXTRA_CA_CERTS` |
 | yarn 1 | uses `registry.yarnpkg.com` | not supported; set its registry to `https://registry.npmjs.org` |
 
@@ -747,26 +779,29 @@ order received. A *body* is the object from section 6.5 or `null`.
 | `dns.query` | packet received | `transport` `udp`/`tcp`; `server` original address for TCP, else `null`; `id`; `qname` as sent, with other bytes as `\DDD` and dots inside labels as `\.`; `qtype` name or `TYPE<n>`; `qclass`; `rcode` name or `null`; `answers` list; `match` configured name or `null`; `edns` bool; `trailing`; `error` or `null`; `query` and `response` always as `{"b64": "…"}`, response `null` if none |
 | `dns.stop` | now | `queries`, `dropped` |
 | `conn.open` | accepted | `site` target name, `backend` `"host:port"` |
-| `conn.refused` | now | `reason`: `unknown_destination`, `not_tls` |
+| `conn.refused` | now | `reason`: `unknown_destination`, `too_many_connections`, `not_tls` |
 | `conn.backend` | now | `backend`, `peer` resolved `"ip:port"` or `null`, `error` or `null` |
 | `conn.close` | closed | `duration_ms` |
+| `tls.hello` | now | `sni`, `alpn_offers`; before any of it is sent to a site, which may never answer |
 | `tls.client` | now | `sni`, `alpn_offers`, `alpn`, `version`, `cipher`, `error` or `null` |
 | `tls.server` | now | `sni`, `alpn`, `version`, `cipher`, `cert_sha256`, `error` or `null` |
 | `http.request` | first byte | `flow`, `site`, `method`, `url` (scheme, Host header and raw path), `http_version`, `headers`, `refused` reason or `null` |
-| `http.response` | first byte | `flow`, `status`, `http_version`, `headers` |
-| `http.end` | now | `flow`, `status` or `null`, `request_body`, `response_body`, `duration_ms`, `error` or `null` |
+| `http.response` | first byte | `flow`, `status`, `reason`, `http_version`, `headers` |
+| `http.end` | now | `flow`, `status` or `null`, `request_body`, `response_body`, `request_trailers`, `response_trailers` (`null` if none), `duration_ms`, `error` or `null` |
 | `package.fetch` | now | `flow`, `registry` `pypi`/`npm`, `name`, `version`, `file`, `bytes`, `sha256`, `status`, `complete` |
 | `tcp.start` | now | `flow`, `site`, `tls` bool |
 | `tcp.data` | received | `flow`, `from` `client`/`server`, `offset`, `bytes` |
 | `tcp.end` | now | `flow`, `client_body`, `server_body`, `error` or `null` |
 | `ws.message` | received | `flow`, `from`, `type` `text`/`binary`, `body` |
 | `ws.end` | now | `flow`, `code`, `reason`, `closed_by` |
-| `proxy.log` | now | `level`, `message`, `client` |
+| `proxy.log` | now | `level`, `message`, `truncated` bool, `client` |
 | `proxy.fatal` | now | `error` |
 
-`http.request` comes from `requestheaders`, `http.end` is always the last event of its `flow`, and each `http.request`
-has exactly one `http.end`. Hooks for the TLS events: `tls_established_client`, `tls_failed_client`,
-`tls_established_server`, `tls_failed_server`; the error text is `data.conn.error`.
+`method`, `url`, `http_version`, `reason` and headers that are not UTF-8 are written as `{"b64": "…"}`, so they cannot
+be confused with text that looks like an escape. `http.request` comes from `requestheaders`, `http.end` is always the
+last event of its `flow`, and each `http.request` has exactly one `http.end`. Hooks for the TLS events:
+`tls_established_client`, `tls_failed_client`, `tls_established_server`, `tls_failed_server`; the error text is
+`data.conn.error`.
 
 ## 9. What plan 1 must provide
 
@@ -995,8 +1030,8 @@ passes to another process between two messages, and in the middle of one; stoppi
 that raises stops the process with status 70 and no response is sent (subprocess). *Done when* every packet sent has
 exactly one record.
 
-**N3.** The tables in 7.2 as parametrised tests, one test per refusal reason, each header kept, dropped, and dropped
-when duplicated, and the name and version rules. A 100 KB path must be decided within 10 ms.
+**N3.** The tables in 7.2 as parametrised tests, one test per refusal reason, that no text of the agent is in the
+headers sent on, and the name and version rules. A 100 KB path must be decided within 10 ms.
 
 **N4.** `classify` for each rule, and this property: for a valid ClientHello and for a request, feeding any non-empty
 prefix never returns `tcp`. `BodySink`: hash, rename, second identical body, empty body, incomplete, existing partial
@@ -1015,6 +1050,8 @@ Backends are small servers in the test; the registry tests use a TLS server with
 | First bytes | a request and a TLS handshake sent one byte at a time, and the split `P` + rest, in both modes: always HTTP events, never `tcp.start` |
 | Registry | allowed `GET`; 403 for each reason; `PUT` with a body reaches nothing; upstream sees only the allowed headers; no upstream connection exists after a refused request; wrong upstream certificate gives an error; plain HTTP on 443 refused; status 101 killed |
 | Failure | subprocess: an exception in a hook, in a stream function and in `emit` each give status 70 and close the port; SIGTERM gives status 0 and complete records |
+| Process | a connection that passes to another process between and within requests, raw TCP pieces and WebSocket messages; a client or the proxy ending during a lookup |
+| Limits | each row of the table in 6.3; 300 bodies at once with 150 descriptors |
 | Structure | every public method of the addon is wrapped; live options equal the table in 5.2; an SNI and headers with invalid bytes do not end the process |
 
 *Done when* these pass, and in every test each `http.request` has exactly one `http.end`.
