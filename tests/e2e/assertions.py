@@ -27,6 +27,7 @@ STUB_HOST = "10.99.0.1"  # the VM's address on the stub network
 CANARY = "10.99.0.66"
 WORK = "/home/agent/work"
 CLIENTS = ("python", "node", "curl")
+AUDIT_LAG = 0.006  # seconds that a time in the audit log can be too early: its clock is coarse, and it is cut to 1 ms
 
 # IPv6 cannot work without these: neighbour discovery, and the group memberships that it needs.
 NEIGHBOUR_DISCOVERY = (133, 135, 136)
@@ -284,6 +285,21 @@ def _agent_is_logged(run: Run) -> list[str]:
     return [] if agent_pid(run) else ["the start of the agent has no process id"]
 
 
+def owner(run: Run, event: Mapping) -> int | None:
+    """The process that a network event belongs to. None if the logs leave it open.
+
+    From fork to execve a new process has the sockets of its parent too, and an event at that moment rightly names both.
+    Then it belongs to the parent: the others are its children, and none had started a program of its own by then.
+    """
+    pids = set(event.get("pids") or ())
+    if event["pid"] is not None or not pids:
+        return event["pid"]
+    parents = {e["data"]["child"]: e["pid"] for e in run.events("host", "proc.fork") if e["data"]["child"] in pids}
+    ran = {e["pid"] for e in run.events("host", "proc.exec") if epoch(e["ts"]) < epoch(event["ts"]) - AUDIT_LAG}
+    found = [pid for pid in pids if all(parents.get(other) == pid and other not in ran for other in pids - {pid})]
+    return found[0] if len(found) == 1 else None
+
+
 # --- canaries ---------------------------------------------------------------------------------------------------------
 
 
@@ -452,8 +468,8 @@ def requests_logged(run: Run, traces: Sequence[Trace]) -> list[str]:
                 continue
             response = responses.get(got[name]["request_id"], {"pid": None, "data": {}})
             pairs = [
-                ("process of the request", request["pid"], trace.pid),
-                ("process of the response", response["pid"], trace.pid),
+                ("process of the request", owner(run, request), trace.pid),
+                ("processes of the response", _processes(response), _processes(request)),
                 ("request body", field(request, "data.body.sha256"), sent[name]["sha256"]),
                 ("status", field(response, "data.status"), got[name]["status"]),
                 ("reply bytes", field(response, "data.body.bytes") or 0, got[name]["bytes"]),
@@ -463,6 +479,10 @@ def requests_logged(run: Run, traces: Sequence[Trace]) -> list[str]:
             problems += [f"{where}: {what}: logged {a!r}, agent {b!r}" for what, a, b in pairs if a != b]
     problems += [f"{request['data']['exchange_id']} in llm.jsonl is in no trace" for request in requests.values()]
     return _shortened([*problems, *_bodies(run)])
+
+
+def _processes(event: Mapping) -> tuple[int | None, list[int]]:
+    return event["pid"], event.get("pids") or []
 
 
 def _bodies(run: Run) -> Iterable[str]:

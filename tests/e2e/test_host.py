@@ -198,7 +198,7 @@ def test_every_connection_and_query_names_a_process_of_the_agent(run: Run) -> No
     processes, agent = Processes(run), assertions.agent_pid(run)
     for source, event in (("dns", "dns.query"), ("net", "conn.open"), ("net", "http.request"), ("llm", "llm.request")):
         for found in run.events(source, event):
-            assert processes.within(found["pid"], agent), f"{source}: {found}"
+            assert processes.within(assertions.owner(run, found), agent), f"{source}: {found}"
     without = run.summary["without_pid"]
     assert {name: without[name] for name in ("dns.query", "conn.open", "llm.request")} == {
         "dns.query": 0,
@@ -224,7 +224,9 @@ def rebuild_problems(run: Run, folder: Path) -> list[str]:
     problems += [f"only after converting it again: {event}" for event in (after - before).elements()]
     if stored is not None:
         known = {name: value for name, value in stats.items() if value is not None}
-        problems += [f"{name} was {stored[name]}, now {v}" for name, v in known.items() if stored[name] != v]
+        # A name that is not there: the run was made by another version of the sandbox than the one that is here.
+        before = {name: stored.get(name, "not there") for name in known}
+        problems += [f"{name} was {before[name]}, now {v}" for name, v in known.items() if before[name] != v]
     if (copy / "audit.log").read_bytes() != (run.logs / "audit.log").read_bytes():
         problems.append("audit.log is not the same")
     return problems

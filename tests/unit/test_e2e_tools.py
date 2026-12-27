@@ -799,7 +799,12 @@ BASIC, AGENTS = "home/report/llm-basic.jsonl", "home/report/agents.jsonl"
         ("sh", LLM, set_in("llm.response", status=500), f"{FIRST}: status: logged 500, agent 200"),
         ("sh", LLM, set_in("llm.request", claimed={"agent": "x"}), "claims, though the agent sent no ids"),
         ("sh", LLM, lambda ls: [e | {"pid": None} for e in ls], "process of the request: logged None"),
-        ("sh", LLM, lambda ls: [e | {"pid": None} for e in ls], "process of the response: logged None"),
+        (
+            "sh",
+            LLM,
+            lambda ls: [e | {"pid": None} if e["event"] == "llm.response" else e for e in ls],
+            "processes of the response: logged (None, [])",
+        ),
         ("sh", BASIC, remove_one("request"), "requests without a response"),
         ("sh", BASIC, lambda ls: ls[:1], "not every agent finished"),
         ("sh", AGENTS, lambda ls: ls[:2], "expected the scenarios"),

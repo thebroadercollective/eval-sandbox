@@ -108,20 +108,30 @@ def trace_problems(run: Run) -> list[str]:
     logged: dict[int, list[Operation]] = defaultdict(list)
     for event in file_events(run):
         logged[event["pid"]].append(as_operation(event))
-    problems = []
+    wrong, missing, blank, order = [], [], [], []
     for pid, done in traces(run).items():
         found = logged[pid]
         if found == done:
             continue
         more, less = Counter(found) - Counter(done), Counter(done) - Counter(found)
-        blank = [operation for operation in more.elements() if has_no_path(operation)]
-        wrong = [operation for operation in more.elements() if not has_no_path(operation)]
-        problems += few(f"WRONG: worker {pid} did not do this: {operation}" for operation in wrong)
-        problems += few(f"worker {pid}: an event without its path: {operation}" for operation in blank)
-        problems += few(f"worker {pid} did this, and the log does not say so: {operation}" for operation in less)
         if not more and not less:
-            problems.append(f"worker {pid}: the log has its operations in another order")
-    return problems
+            order.append(f"worker {pid}: the log has its operations in another order")
+        for operation in more.elements():
+            if has_no_path(operation):
+                blank.append(f"worker {pid}: an event without its path: {operation}")
+            else:
+                wrong.append(f"WRONG: worker {pid} did not do this: {operation}")
+        # An operation whose event has no path, or a wrong one, is not missing.
+        there = Counter(operation[:2] for operation in more.elements())
+        for kind, count in Counter(operation[:2] for operation in less.elements()).items():
+            if count > there[kind]:
+                what = few((str(o) for o in less.elements() if o[:2] == kind), 3)
+                missing.append(
+                    f"worker {pid}: {count - there[kind]} times {kind} is missing. "
+                    f"It did this, and the log does not say so: {'; '.join(what)}"
+                )
+    # The worst first, because only the beginning gets into results.json.
+    return [*few(wrong), *missing, *few(blank), *order]
 
 
 def has_no_path(operation: Operation) -> bool:
@@ -255,10 +265,12 @@ def test_the_log_adds_up_to_the_files_that_are_left(run: Run) -> None:
 
 @pytest.mark.run("churn")
 def test_nothing_is_lost_and_nothing_is_unknown(run: Run) -> None:
-    zero = ("missing_serials", "partial_events", "bad_lines", "convert_errors", "unresolved_paths", "index_conflicts")
+    lost = ("missing_serials", "gaps", "partial_events", "bad_lines", "convert_errors", "kmsg_lost")
     found = statistics(run)
-    assert {name: found[name] for name in (*zero, "kmsg_lost")} == dict.fromkeys((*zero, "kmsg_lost"), 0)
-    assert found["gaps"] == [] and run.summary["audit"]["lost"] == 0
+    problems = [f"{name} is {found[name]}" for name in (*lost, "unresolved_paths", "index_conflicts") if found[name]]
+    if run.summary["audit"]["lost"] != 0:
+        problems.append(f"the kernel lost {run.summary['audit']['lost']} records")
+    none_of(problems)
 
 
 @pytest.mark.tools

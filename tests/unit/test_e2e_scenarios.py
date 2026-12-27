@@ -616,6 +616,29 @@ def test_an_event_of_another_program_and_a_forbidden_one_are_noticed(host_run: R
         host.unmet(host_run, processes, parent, wanted | {"cuont": 1})
 
 
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        # As in the first run on the VM: the request came just before the fork and the execve of a child were logged.
+        ([("proc.fork", 0.001, 7, {"child": 8}), ("proc.exec", 0.002, 8, {})], 7),
+        ([("proc.fork", -0.002, 7, {"child": 8}), ("proc.exec", -0.004, 8, {})], 7),  # the clock of audit is coarse
+        ([("proc.fork", -0.002, 7, {"child": 8}), ("proc.exec", 5, 9, {})], 7),  # it never ran a program
+        ([("proc.fork", -0.1, 7, {"child": 8}), ("proc.exec", -0.09, 8, {})], None),  # it is a program of its own
+        ([("proc.fork", 0, 6, {"child": 8}), ("proc.exec", 0.002, 8, {})], None),  # the child of another process
+        ([("proc.fork", 0, 7, {"child": 9}), ("proc.exec", 0.002, 8, {})], None),  # nobody knows where it is from
+    ],
+)
+def test_a_socket_that_a_new_child_still_has_belongs_to_its_parent(tmp_path: Path, events, expected) -> None:
+    logs = Logs(tmp_path)
+    for event, after, pid, data in events:
+        logs.emit("host", event, data, T0 + after, pid=pid)
+    run = loaded(tmp_path)
+    request = {"ts": format_ts(T0), "pid": None, "pids": [7, 8]}
+    assert assertions.owner(run, request) == expected
+    assert assertions.owner(run, request | {"pid": 7, "pids": None}) == 7
+    assert assertions.owner(run, {"ts": format_ts(T0), "pid": None}) is None
+
+
 def test_a_field_that_is_missing_is_not_null() -> None:
     assert host.fits({"a": None}, {"a": None}) and not host.fits({}, {"a": None})
     assert not host.fits({"a": True}, {"a": 1})
@@ -711,7 +734,7 @@ def in_other_order(lines: list) -> list:
 @pytest.mark.parametrize(
     ("edit", "expected"),
     [
-        (drop(-900), "the log does not say so: ("),
+        (drop(-900), "is missing. It did this, and the log does not say so: ("),
         (lambda lines: set_path(lines, "/home/agent/work/elsewhere"), "WRONG: worker"),
         (lambda lines: set_path(lines, None), "an event without its path"),
         (in_other_order, "in another order"),
