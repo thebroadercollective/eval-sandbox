@@ -37,6 +37,7 @@ UNITS = [
 KILLED = {"result": "signal", "code": "killed", "status": "KILL"}
 NO_HEARTBEAT = "summary.json: no heartbeat was sent"
 NO_AGENT = "no proc.exec in host.jsonl with data.argv"
+NOTHING_HAPPENED = (NO_AGENT, "no event in host.jsonl", "summary.json counts no events of the host")
 
 
 # --- what is left on the VM -------------------------------------------------------------------------------------------
@@ -482,16 +483,17 @@ DROPIN = "/run/systemd/system/eval-agent.service.d"
 
 @pytest.mark.live
 @pytest.mark.parametrize(
-    ("setting", "status"),
+    ("setting", "status", "known"),
     [
         # Also fails for the command that writes down how the unit ended.
-        ("BindReadOnlyPaths=/does/not/exist:/mnt", None),
-        # Fails only for the agent itself.
-        ("AppArmorProfile=does-not-exist", "231"),
+        ("BindReadOnlyPaths=/does/not/exist:/mnt", None, NOTHING_HAPPENED),
+        # Fails only for the agent itself, when systemd already has its user. systemd-run then returns the same as for a
+        # harness that ends with this status.
+        ("AppArmorProfile=does-not-exist", "231", (NO_AGENT,)),
     ],
     ids=["mounts", "profile"],
 )
-def test_an_agent_unit_that_cannot_be_set_up_is_no_complete_run(vm: Vm, one_run, setting: str, status) -> None:
+def test_an_agent_unit_that_cannot_be_set_up_is_no_complete_run(vm: Vm, one_run, setting, status, known) -> None:
     unit = shlex.quote(f"[Service]\n{setting}\n")
     vm.root(f"mkdir -p {DROPIN} && printf %s {unit} > {DROPIN}/test.conf && systemctl daemon-reload")
     try:
@@ -504,7 +506,7 @@ def test_an_agent_unit_that_cannot_be_set_up_is_no_complete_run(vm: Vm, one_run,
     if status is not None:
         assert run.summary["exit"] == {"result": "exit-code", "code": "exited", "status": status}
     problems = assertions.every_run(run, result="incomplete", ended_by="start_failed", status=None, canaries=False)
-    none_of(only(problems, NO_AGENT))
+    none_of(only(problems, *known))
 
 
 @pytest.mark.live
@@ -546,7 +548,7 @@ def test_a_run_can_be_stopped_before_its_agent_starts(vm: Vm, one_run, record_pr
     assert run is not None, said
     assert "run: 0" in said
     problems = assertions.every_run(run, ended_by="stop", status=None, canaries=False)
-    none_of(only(problems, NO_HEARTBEAT, NO_AGENT, "summary.json: audit.heartbeats_seen is 0"))
+    none_of(only(problems, NO_HEARTBEAT, *NOTHING_HAPPENED, "summary.json: audit.heartbeats_seen is 0"))
     assert not run.events("run", "run.agent_start", empty=True)
 
 

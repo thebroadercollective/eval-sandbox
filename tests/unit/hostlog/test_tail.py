@@ -212,6 +212,17 @@ def test_reading_begins_a_little_before_the_marker(auditd):
     assert drain(Tailer(auditd.directory, position)) == everything
 
 
+@pytest.mark.parametrize("torn", [b"", b"type=CWD msg=audit(17983"])
+@pytest.mark.parametrize("many", [1, 2000])
+def test_reading_never_begins_before_the_last_boot(auditd, many, torn):
+    """As on the VM after a reset: serials began again at 1, and what the agent did before it had higher ones."""
+    boot = b"type=DAEMON_START msg=audit(1798326100.001:3847): op=start ver=3.1.2 format=raw"
+    auditd.write(boot, *(line(3_892_000 + n) for n in range(many)))
+    auditd.write(torn + boot, line(5), line(6), marker_line(7, marker("start", RUN)), line(8))
+    lines = drain(Tailer(auditd.directory, find_marker(auditd.directory, "start", RUN)))
+    assert lines == [boot, line(5), line(6), marker_line(7, marker("start", RUN)), line(8)]
+
+
 def test_an_unfinished_line_waits_for_the_rest(auditd):
     tailer = Tailer(auditd.directory, start_at(auditd), back=0)
     drain(tailer)

@@ -110,7 +110,8 @@ class Tailer:
     """Reads the live log from a marker on, every line once, across rotations.
 
     Reading begins up to `back` bytes before the marker, because serials are not quite in file order. The caller drops
-    what has a lower serial than the marker.
+    what has a lower serial than the marker. It never begins before the last start of auditd: after a reboot the kernel
+    counts from the beginning, so older records can have higher serials than the marker.
     """
 
     def __init__(self, directory: Path, start: Position, back: int = 65536) -> None:
@@ -121,11 +122,12 @@ class Tailer:
         if fd is None:
             raise LogLost(f"audit log file with inode {start.inode} cannot be opened")
         self._fd = fd
-        if start.offset > back:
-            # The byte before the marker is a newline, so there is one in this range.
-            first = start.offset - back - 1
-            before = os.pread(fd, start.offset - first, first)
-            os.lseek(fd, first + before.index(b"\n") + 1, os.SEEK_SET)
+        first = max(0, start.offset - back - 1)
+        before = os.pread(fd, start.offset - first, first)
+        # The byte before the marker is a newline, so there is one in this range.
+        begin = before.index(b"\n") + 1 if first else 0
+        # After a crash it can stand in the middle of a line, whose end was lost.
+        os.lseek(fd, first + max(begin, before.rfind(b"type=DAEMON_START ")), os.SEEK_SET)
 
     def read(self, limit: int = 262144) -> list[bytes]:
         """The next lines, without their newlines; [] when there is nothing new. Raises LogLost.

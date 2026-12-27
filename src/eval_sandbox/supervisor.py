@@ -719,6 +719,18 @@ class _Run:
             self.because("dns_dropped")
         if self.counted["proxy_fatal"]:
             self.because("proxy_fatal")
+        if self.ended_by == "exit" and self._nothing_ran():
+            self.ended_by = "start_failed"
+            self.because("agent_start_failed")
+
+    def _nothing_ran(self) -> bool:
+        """Whether a whole host log has no program of the agent. Then systemd could not set the unit up.
+
+        Only the kernel's log tells: systemd reports a setup that failed with a status from 200 up, which a harness may
+        use as well, and `systemd-run` passes on both.
+        """
+        whole = self.stats is not None and self.stats["end_seen"]
+        return whole and "proc.exec" not in self.counted["events"].get("host", {})
 
     def result(self) -> str:
         return "incomplete" if self.reasons else "complete"
@@ -1121,7 +1133,7 @@ class Supervisor(_Run):
             if self.ended_by == "exit":
                 if dead:
                     self.ended_by = "service_failed"
-                elif found is None or self._setup_failed(found):
+                elif found is None:
                     self.ended_by = "start_failed"
                     self.because("agent_start_failed")
                 elif found["result"] == "timeout":
@@ -1129,17 +1141,6 @@ class Supervisor(_Run):
         if self.agent is not None:
             nothing = {"result": None, "code": None, "status": None}
             self.emit("run.agent_exit", {**(found or nothing), "ended_by": self.ended_by})
-
-    def _setup_failed(self, found: Mapping[str, str]) -> bool:
-        """Whether systemd could not set the unit up, so that the harness never ran.
-
-        systemd then uses statuses from 200 up, as a harness may too. But only the status of a harness that did run is
-        passed on by `systemd-run`.
-        """
-        assert self.agent is not None
-        status = found["status"]
-        failed = found["result"] == "exit-code" and found["code"] == "exited" and status.isdecimal()
-        return failed and int(status) >= 200 and int(status) != self.agent.returncode
 
     def _describe_leftovers(self) -> None:
         for pid in system.processes_of(constants.UIDS["agent"]):

@@ -71,6 +71,7 @@ class Machine:
 
         self.agent: Agent | None = None
         self.agent_seconds = 3.0
+        self.runs_programs = True
         self.agent_exit: tuple[str | None, int] = ("success exited 0", 0)  # what systemd writes, and systemd-run's code
         self.saves_for: float | None = None  # seconds it goes on after SIGTERM; None: it ends at once
         self.asked_at: float | None = None  # when it got SIGTERM
@@ -208,6 +209,9 @@ class Machine:
             self.write("llm", ("llm.endpoint", {"name": "coder", "version": "0.36.0"}))
         return 0
 
+    def programs(self) -> list[tuple[str, dict]]:
+        return [("proc.exec", {})] if self.runs_programs else []
+
     def stop(self, unit: str) -> int:
         state = self.states.get(unit, "inactive")
         if unit == "eval-agent":
@@ -225,7 +229,7 @@ class Machine:
         if unit == "eval-dns" and status == 0:
             self.write("dns", ("dns.query", {}), ("dns.stop", {"queries": 1, "dropped": self.dropped}))
         if unit == "eval-hostlog" and status == 0:
-            self.write("host", ("proc.exec", {}), ("net.denied", {}))
+            self.write("host", *self.programs(), ("net.denied", {}))
             stats = dataclasses.asdict(dataclasses.replace(self.stats, end_seen=self.marked("end")))
             (self.directory / "hostlog-stats.json").write_text(json.dumps(stats))
         self.states[unit], self.results[unit] = "inactive" if result == "success" else "failed", (result, status)
@@ -448,7 +452,7 @@ def new_machine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Mac
             if " start " not in machine.raw_log() or run_dir != machine.directory:
                 return dataclasses.asdict(service.Stats())
             (run_dir / "host.jsonl").unlink(missing_ok=True)
-            machine.write("host", ("proc.exec", {}))
+            machine.write("host", *machine.programs())
             return dataclasses.asdict(dataclasses.replace(machine.stats, end_seen=machine.marked("end")))
 
     monkeypatch.setattr(os, "statvfs", statvfs)
@@ -795,7 +799,6 @@ def test_the_log_of_the_run_itself_cannot_be_written(machine: Machine) -> None:
         ("timeout killed TERM", 1, "max_runtime", []),
         ("timeout exited 143", 1, "max_runtime", []),
         ("exit-code exited 226", 226, "exit", []),  # the harness itself chose this status
-        ("exit-code exited 226", 1, "start_failed", ["agent_start_failed"]),  # systemd could not mount something
         (None, 1, "start_failed", ["agent_start_failed"]),  # the unit was never started
         ("", 1, "start_failed", ["agent_start_failed"]),
     ],
@@ -807,6 +810,40 @@ def test_the_end_of_the_agent(
     summary = finish(machine)
     assert (summary["ended_by"], summary["reasons"]) == (ended_by, reasons)
     assert data_of("run.agent_exit")[0]["ended_by"] == ended_by
+
+
+def hostlog_fails_at_its_end(machine: Machine) -> None:
+    machine.hostlog_hangs = True
+    stop = machine.stop
+
+    def fail(unit: str) -> int:
+        if unit != "eval-hostlog":
+            return stop(unit)
+        machine.end(unit, "exit-code", 1)
+        return 0
+
+    machine.stop = fail
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_a_harness_that_never_ran_is_no_complete_run(machine: Machine, rebuilt: bool) -> None:
+    """On the VM, systemd-run returned 231 for a profile that does not exist, just as for a harness that exits so."""
+    machine.runs_programs = False
+    machine.agent_exit = ("exit-code exited 231", 231)
+    if rebuilt:
+        hostlog_fails_at_its_end(machine)
+    summary = finish(machine)
+    assert summary["ended_by"] == "start_failed" and "agent_start_failed" in summary["reasons"]
+    assert ("host_log_rebuilt" in summary["reasons"]) == rebuilt
+    assert data_of("run.end")[0]["ended_by"] == "start_failed"
+
+
+def test_without_a_whole_host_log_nobody_says_that_nothing_ran(machine: Machine) -> None:
+    machine.runs_programs = False
+    hostlog_fails_at_its_end(machine)
+    machine.interfere = lambda label: fail_if(label == "rebuild", label)
+    summary = finish(machine)
+    assert summary["ended_by"] == "exit" and "agent_start_failed" not in summary["reasons"]
 
 
 @pytest.mark.parametrize("unit", UNITS)
