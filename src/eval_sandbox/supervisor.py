@@ -29,9 +29,10 @@ from pathlib import Path
 
 from eval_sandbox import config, constants, events, firewall, rundir, system
 from eval_sandbox.config import Config, Harness
+from eval_sandbox.harness import installed
 from eval_sandbox.hostlog import rules, tail
 from eval_sandbox.hostlog.records import parse_line
-from eval_sandbox.system import SandboxError
+from eval_sandbox.system import SandboxError, UsageError
 
 SUPERVISOR = "eval-supervisor"
 AGENT = "eval-agent"
@@ -114,15 +115,15 @@ def run_command(harness: str, args: Sequence[str], workdir: str | None, max_runt
     cfg = config.load(constants.CONFIG_PATH)
     if harness not in cfg.harness:
         known = ", ".join(cfg.harness) or "none"
-        raise SandboxError(f'no harness "{harness}" in {constants.CONFIG_PATH} (configured: {known})')
+        raise UsageError(f'no harness "{harness}" in {constants.CONFIG_PATH} (configured: {known})')
     seconds = cfg.agent.max_runtime
     if max_runtime is not None:
         try:
             seconds = config.parse_duration(max_runtime)
         except ValueError:
-            raise SandboxError('--max-runtime must be a duration such as "90m" or "4h"') from None
+            raise UsageError('--max-runtime must be a duration such as "90m" or "4h"') from None
         if seconds > cfg.agent.max_runtime:
-            raise SandboxError(f"--max-runtime cannot be longer than agent.max_runtime ({cfg.agent.max_runtime} s)")
+            raise UsageError(f"--max-runtime cannot be longer than agent.max_runtime ({cfg.agent.max_runtime} s)")
     run = start(cfg, cfg.harness[harness], args, None if workdir is None else os.path.abspath(workdir), seconds)
     return STATUS[follow(run)]
 
@@ -231,8 +232,18 @@ def _print_result(directory: Path) -> str:
     for name in ("reasons", "warnings"):
         if summary[name]:
             print(printable(f"{name}: {', '.join(summary[name])}"))
+    if summary["exit"] is not None and summary["ended_by"] != "start_failed":  # then it is the status of the setup
+        print(f"the agent ended with {_describe_end(**summary['exit'])}")
+    if summary["output"]["truncated"]:
+        print(f"the output of the agent was cut after {OUTPUT_LIMIT >> 20} MiB")
     print(f"logs: {directory}")
     return summary["result"]
+
+
+def _describe_end(result: str, code: str, status: str) -> str:
+    """In systemd's words. `status` is a number, or the name of a signal."""
+    what = f"{'exit status' if code == 'exited' else 'signal'} {status}"
+    return what if result in ("success", "exit-code", "signal") else f"{what} ({result})"
 
 
 def _request_path() -> Path:
@@ -747,6 +758,8 @@ class _Run:
             "v": 1,
             "run": self.run_id,
             "harness": started.get("harness"),
+            "harness_sha256": started.get("harness_sha256"),
+            "harness_installed": started.get("harness_installed"),
             "command": started.get("command"),
             "tty": started.get("tty"),
             "result": self.result(),
@@ -933,10 +946,13 @@ class Supervisor(_Run):
     def _open(self) -> None:
         rundir.create(self.directory, registry=REGISTRY in self.limits.services)
         self.log = events.EventWriter(self.directory / "run.jsonl", "run", self.run_id)
+        stamp = installed(self.req.harness) or {}  # `verify` runs a program that nobody installs
         self.emit(
             "run.start",
             {
                 "harness": self.req.harness,
+                "harness_sha256": stamp.get("sha256"),
+                "harness_installed": stamp.get("installed"),
                 "command": list(self.req.command),
                 "tty": self.req.tty,
                 "model": self.req.model,

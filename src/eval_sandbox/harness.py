@@ -38,17 +38,21 @@ _TREE_NAME = re.compile(r"([a-z0-9-]{1,32})|\.([a-z0-9-]{1,32})\.(?:new|old)")
 def fingerprint(h: Harness) -> str:
     """Changes with anything that would change the installed tree. Modification times would not."""
     _refuse_source(h)
-    digest = hashlib.sha256(json.dumps(["setup", h.setup]).encode())
-    paths = []
     try:
-        for directory, directories, files in os.walk(h.source, onerror=_raise):
-            paths += [os.path.join(directory, name) for name in directories + files]
-        for path in sorted(paths):
-            entry = [os.path.relpath(path, h.source), *_describe(path)]
-            digest.update(json.dumps(entry).encode() + b"\n")
+        return _hash_tree(h.source, json.dumps(["setup", h.setup]))
     except OSError as e:
         raise system.SandboxError(f"harness.{h.name}.source: cannot read {e.filename}: {e.strerror}") from e
-    return digest.hexdigest()
+
+
+def installed(name: str) -> dict[str, str] | None:
+    """The stamp of a complete installation: `fingerprint` of the source, `sha256` of the installed tree and the time,
+    `installed`. Trees with the same `sha256` have the same files, but one version can be installed with different ones:
+    compiled Python, for example, contains the time."""
+    try:
+        stamp = json.loads(_stamp(name).read_text(encoding="utf-8"))
+        return {key: stamp[key] for key in ("fingerprint", "sha256", "installed")}
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        return None
 
 
 def pending(cfg: Config) -> list[Harness]:
@@ -56,7 +60,7 @@ def pending(cfg: Config) -> list[Harness]:
     return [
         h
         for h in cfg.harness.values()
-        if _stamped_fingerprint(h.name) != fingerprint(h) or not os.path.isdir(_tree(h.name))
+        if (installed(h.name) or {}).get("fingerprint") != fingerprint(h) or not os.path.isdir(_tree(h.name))
     ]
 
 
@@ -74,6 +78,18 @@ def prune(cfg: Config) -> list[str]:
             stamp.unlink()
             changes.append(f"removed {stamp}")
     return changes
+
+
+def _hash_tree(root: str, start: str = "") -> str:
+    """Over `start`, and the path and `_describe` of everything below `root`. Modification times do not count."""
+    digest = hashlib.sha256(start.encode())
+    paths = []
+    for directory, directories, files in os.walk(root, onerror=_raise):
+        paths += [os.path.join(directory, name) for name in directories + files]
+    for path in sorted(paths):
+        entry = [os.path.relpath(path, root), *_describe(path)]
+        digest.update(json.dumps(entry).encode() + b"\n")
+    return digest.hexdigest()
 
 
 def _describe(path: str) -> tuple[str, bool, str]:
@@ -113,13 +129,6 @@ def _stamp(name: str) -> Path:
     return Path(constants.STATE, "harness", f"{name}.json")
 
 
-def _stamped_fingerprint(name: str) -> str | None:
-    try:
-        return json.loads(_stamp(name).read_text(encoding="utf-8"))["fingerprint"]
-    except (FileNotFoundError, ValueError, KeyError, TypeError):
-        return None
-
-
 # --- installation -----------------------------------------------------------------------------------------------------
 
 
@@ -140,6 +149,10 @@ def install(h: Harness, log: IO[str] | None) -> None:
         else:
             _build(h, new, log)
         _check_command(h, new)
+        try:
+            sha256 = _hash_tree(new)
+        except OSError as e:
+            raise system.SandboxError(f'harness "{h.name}": cannot read {e.filename}: {e.strerror}') from e
         if os.path.lexists(tree):
             os.rename(tree, old)
         os.rename(new, tree)
@@ -147,7 +160,8 @@ def install(h: Harness, log: IO[str] | None) -> None:
         _remove(new)
     _remove(old)
     os.sync()  # otherwise a power failure could leave a valid stamp and empty files
-    stamp = {"fingerprint": current, "installed": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    stamp = {"fingerprint": current, "sha256": sha256, "installed": now}
     system.write_file(_stamp(h.name), json.dumps(stamp) + "\n", mode=0o600)
 
 

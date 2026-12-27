@@ -37,6 +37,7 @@ REQUEST = Request(
     workdir=None,
     max_runtime_s=14400,
 )
+STAMP = {"fingerprint": "f" * 64, "sha256": "a" * 64, "installed": "2026-12-20T10:00:00Z"}
 GIB = 1 << 30
 MIB = 1 << 20
 REAL_RUN, REAL_REBUILD = system.run, supervisor._rebuild
@@ -109,6 +110,8 @@ class Machine:
         Path(constants.CONFIG_PATH).write_text("version = 1\n")
         Path(constants.STATE, "last-update").write_text("2026-12-20T10:00:00Z\n")
         Path(constants.STATE, "verified.json").write_text('{"coder": "0.36.0"}')
+        Path(constants.STATE, "harness").mkdir()
+        Path(constants.STATE, "harness/bot.json").write_text(json.dumps(STAMP))
         self.set_boot("boot-1")
 
     # time, as the module `time`
@@ -594,12 +597,15 @@ def test_the_summary_of_a_good_run(machine: Machine) -> None:
     machine.events_at.append((machine.now + 2, lambda: machine.counters.update(agent_denied=112)))
     summary = finish(machine)
     assert list(summary) == [
-        *("v", "run", "harness", "command", "tty", "result", "reasons", "warnings", "ended_by", "exit"),
+        *("v", "run", "harness", "harness_sha256", "harness_installed", "command", "tty"),
+        *("result", "reasons", "warnings", "ended_by", "exit"),
         *("started", "agent_started", "agent_ended", "finished", "audit", "paths", "shell_input", "events"),
         *("without_pid", "packets", "denied_logged", "dns", "proxy_fatal", "output", "leftovers", "endpoints"),
         "system",
     ]
     assert summary["run"] == RUN and summary["command"] == list(REQUEST.command)
+    which = {"harness_sha256": STAMP["sha256"], "harness_installed": STAMP["installed"]}
+    assert which.items() <= summary.items() and which.items() <= data_of("run.start")[0].items()
     assert summary["started"] <= summary["agent_started"] < summary["agent_ended"] <= summary["finished"]
     assert summary["audit"] == {
         "lost": 0,
@@ -624,6 +630,11 @@ def test_the_summary_of_a_good_run(machine: Machine) -> None:
     assert summary["endpoints"] == [{"name": "coder", "version": "0.36.0", "verified": "0.36.0"}]
     assert summary["system"]["boot_id"] == "boot-1"
     assert summary["system"]["config_sha256"] == hashlib.sha256(b"version = 1\n").hexdigest()
+
+
+def test_a_program_that_was_never_installed_has_no_hash(machine: Machine) -> None:
+    summary = finish(machine, dataclasses.replace(REQUEST, harness="_verify"))
+    assert (summary["result"], summary["harness_sha256"], summary["harness_installed"]) == ("complete", None, None)
 
 
 def test_the_run_directory_and_the_agents_home(machine: Machine, owners: dict[Path, tuple[int, int]]) -> None:
@@ -2136,7 +2147,7 @@ def test_run_command(machine: Machine, cfg: config.Config, monkeypatch: pytest.M
         ("bot", "5h", "cannot be longer"),
         ("bot", "soon", "must be a duration"),
     ):
-        with pytest.raises(SandboxError, match=message):
+        with pytest.raises(system.UsageError, match=message):
             supervisor.run_command(name, [], None, runtime)
     assert len(started) == 2
 
@@ -2190,7 +2201,10 @@ def follow(machine: Machine, capsys: pytest.CaptureFixture[str]) -> Callable[...
     return follow
 
 
-COMPLETE = {"result": "complete", "ended_by": "exit", "reasons": [], "warnings": []}
+COMPLETE = {
+    **{"result": "complete", "ended_by": "exit", "reasons": [], "warnings": []},
+    **{"exit": {"result": "success", "code": "exited", "status": "0"}, "output": {"bytes": 1, "truncated": False}},
+}
 
 
 def test_the_output_reaches_the_terminal_harmless(follow: Callable[..., tuple[str, str]]) -> None:
@@ -2209,9 +2223,34 @@ def test_the_output_reaches_the_terminal_harmless(follow: Callable[..., tuple[st
 
 def test_the_result_names_every_reason(follow: Callable[..., tuple[str, str]]) -> None:
     summary = {"result": "incomplete", "ended_by": "service_failed", "reasons": ["a", "b\x1b"], "warnings": ["c"]}
-    result, shown = follow(b"x", summary=summary)
+    result, shown = follow(b"x", summary=COMPLETE | {"exit": None} | summary)
     assert result == "incomplete"
-    assert "incomplete, ended by: service_failed\nreasons: a, b\\x1b\nwarnings: c\n" in shown
+    assert "incomplete, ended by: service_failed\nreasons: a, b\\x1b\nwarnings: c\nlogs: " in shown
+
+
+@pytest.mark.parametrize(
+    ("ended_by", "words", "expected"),
+    [
+        ("exit", "success exited 0", "the agent ended with exit status 0\n"),
+        ("exit", "exit-code exited 7", "the agent ended with exit status 7\n"),
+        ("exit", "signal killed USR1", "the agent ended with signal USR1\n"),
+        ("exit", "core-dump dumped SEGV", "the agent ended with signal SEGV (core-dump)\n"),
+        ("exit", "oom-kill killed KILL", "the agent ended with signal KILL (oom-kill)\n"),
+        ("stop", "success killed TERM", "the agent ended with signal TERM\n"),
+        ("start_failed", "exit-code exited 226", ""),  # the status is systemd's: the agent never ran
+    ],
+)
+def test_the_result_says_how_the_agent_ended(
+    follow: Callable[..., tuple[str, str]], ended_by: str, words: str, expected: str
+) -> None:
+    end = dict(zip(("result", "code", "status"), words.split(), strict=True))
+    _, shown = follow(b"x", summary=COMPLETE | {"ended_by": ended_by, "exit": end})
+    assert f"\ncomplete, ended by: {ended_by}\n{expected}logs: " in shown
+
+
+def test_the_result_says_that_output_was_cut(follow: Callable[..., tuple[str, str]]) -> None:
+    _, shown = follow(b"x", summary=COMPLETE | {"output": {"bytes": supervisor.OUTPUT_LIMIT, "truncated": True}})
+    assert "exit status 0\nthe output of the agent was cut after 256 MiB\nlogs: " in shown
 
 
 def test_a_supervisor_that_disappeared(follow: Callable[..., tuple[str, str]], machine: Machine) -> None:

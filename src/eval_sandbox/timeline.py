@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from eval_sandbox import constants, rundir, system
+from eval_sandbox import rundir, system
 from eval_sandbox.events import HEAD
 
 # Which file, where in it, and how long. Big-endian, so that lines with equal times stay in file order.
@@ -208,18 +208,6 @@ def _line(raw: bytes, as_json: bool) -> str:
 # --- the command ------------------------------------------------------------------------------------------------------
 
 
-def _find_run(run: str | None) -> Path:
-    root = Path(constants.LOG_ROOT)
-    if run is not None:
-        if not rundir.is_run_id(run) or not (root / run).is_dir():
-            raise system.SandboxError(f"there is no run {_safe(run)}")
-        return root / run
-    found = [p for p in root.glob("*") if rundir.is_run_id(p.name) and p.is_dir()]
-    if not found:
-        raise system.SandboxError(f"there is no run in {root}")
-    return max(found, key=lambda p: p.name)
-
-
 def _time_prefix(value: str, run: str) -> str:
     """The start of a `ts` to compare with, as precise as what was typed.
 
@@ -254,7 +242,7 @@ def command(
     until: str | None,
     as_json: bool,
 ) -> int:
-    run_dir = _find_run(run)
+    run_dir = rundir.find(run)
     first = None if since is None else _time_prefix(since, run_dir.name)
     last = None if until is None else _time_prefix(until, run_dir.name)
 

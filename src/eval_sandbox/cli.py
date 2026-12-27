@@ -29,7 +29,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except system.SandboxError as e:
         print(f"eval-sandbox: {e}", file=sys.stderr)
-        return 1
+        return 2 if isinstance(e, system.UsageError) else 1
     except KeyboardInterrupt:
         print("eval-sandbox: interrupted", file=sys.stderr)
         return 130
@@ -74,15 +74,8 @@ def _execute(options: argparse.Namespace, agent_args: list[str]) -> int:
             from eval_sandbox import sessions
 
             system.require_target()
-            return sessions.command(run_dir(options.run), options.out)
+            return sessions.command(rundir.find(options.run), options.out)
     raise AssertionError(options.command)
-
-
-def run_dir(name: str) -> Path:
-    path = Path(constants.LOG_ROOT, name)
-    if not rundir.is_run_id(name) or not path.is_dir():
-        raise system.SandboxError(f"no such run: {name} (see: ls {constants.LOG_ROOT})")
-    return path
 
 
 def _end_on_signals() -> None:
@@ -149,6 +142,6 @@ def _parser() -> argparse.ArgumentParser:
     p = commands.add_parser(
         "sessions", help="rebuild the conversations with the model, and match tool calls to processes"
     )
-    p.add_argument("run", metavar="RUN")
+    p.add_argument("run", metavar="RUN", nargs="?", help="by default the newest")
     p.add_argument("--out", metavar="DIR", type=Path, help="write the conversations there instead of a summary")
     return parser

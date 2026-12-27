@@ -820,7 +820,8 @@ def apt(args: Sequence[str], log) -> None
 
 # harness.py
 def fingerprint(h: Harness) -> str                  # sha256 over sorted (relative path, type, execute bit, content or link target) and `setup`
-def pending(cfg) -> list[Harness]                   # stamp missing or different, or tree missing
+def installed(name) -> dict | None                  # the stamp: `fingerprint`, `sha256` of the installed tree, `installed` (time)
+def pending(cfg) -> list[Harness]                   # stamp missing, incomplete or different, or tree missing
 def install(h: Harness, log) -> None                # section 4.6
 def prune(cfg) -> list[str]                         # remove trees and stamps of harnesses no longer configured
 ```
@@ -839,13 +840,14 @@ def cli.main(argv=None) -> int                      # entry point eval_sandbox.c
 |---|---|
 | `apply [--check]` | `apply.command(check)` |
 | `update` | `update.command()` |
-| `sessions RUN [--out DIR]` | `sessions.command(run_dir, out)` (plan 3) |
+| `sessions [RUN] [--out DIR]` | `sessions.command(run_dir, out)` (plan 3) |
 | `run`, `stop`, `verify`, `log` | options and functions from plan 4 |
 
-`RUN` is a run id. `cli.run_dir(name)` checks it against `[a-z0-9-]{1,40}`, joins it to `LOG_ROOT`, and fails with `no such run: <id>`.
+`RUN` is a run id. `rundir.find(name)` returns its directory, or that of the newest run without a name, and fails with `no such run: <id>`.
 
 `cli.main` turns SIGHUP and SIGTERM into `SystemExit`, so that `finally` blocks run. It prints `SandboxError` and `ConfigError` as
-`eval-sandbox: <message>` without a traceback. Exit codes: 0 done, 1 failed, 2 invalid config or usage.
+`eval-sandbox: <message>` without a traceback. Exit codes: 0 done, 1 failed, 2 invalid config or usage
+(`ConfigError`, `UsageError`, and what `argparse` refuses).
 
 **`live_problems`.** Plan 4 calls it in step 1 of a run and adds its own audit rule check.
 
@@ -1078,9 +1080,11 @@ setuid bits and open files would have to be cleaned up in place. Instead the bui
 4. Failure: `setup of harness "<n>" failed (exit N), see <log>`. The old tree stays, without a stamp, so `run` refuses. Success: `system.kill_uid(6105)`, then
    `copy_tree(STATE/build/<name>, /opt/harness/.<name>.new)`; print what was skipped; delete the build directory.
 5. If `command[0]` is inside the harness directory, it must be an executable file in the new tree. Otherwise fail as in step 4:
-   `harness "<n>": <path> does not exist or is not executable`.
+   `harness "<n>": <path> does not exist or is not executable`. Then hash the new tree: sorted relative paths, types, execute bits, contents and link
+   targets. Equal hashes mean equal files. The same version can have another hash each time: two virtual environments made in the same way differ in every
+   `.pyc` file, which contains a time, and in nothing else; with `SOURCE_DATE_EPOCH=0` they are equal. Nothing is filtered out. 40,000 files take about a second.
 6. Rename `<name>` to `.<name>.old`, `.<name>.new` to `<name>`, delete `.old`.
-7. Write the stamp `{"fingerprint": ..., "installed": ...}`.
+7. Write the stamp `{"fingerprint": ..., "sha256": ..., "installed": ...}`: the hash of the source, the one of step 5, and the time.
 
 Interrupted anywhere before 7: no stamp, so the whole installation is repeated.
 

@@ -41,6 +41,19 @@ _FILES = (
 _BODIES = (("es-sites", "net-bodies"), ("es-llm", "llm-bodies"))
 
 
+def find(name: str | None) -> Path:
+    """The directory of this run, or of the newest."""
+    root = Path(constants.LOG_ROOT)
+    if name is None:
+        runs = [path for path in root.glob("*") if is_run_id(path.name) and path.is_dir()]
+        if not runs:
+            raise system.SandboxError(f"there is no run in {root}")
+        return max(runs)
+    if not is_run_id(name) or not (root / name).is_dir():
+        raise system.SandboxError(f"no such run: {name} (see: ls {root})")
+    return root / name
+
+
 def is_run_id(name: str) -> bool:
     """The log volume also holds `audit`, `system` and `lost+found`."""
     return _RUN_ID.fullmatch(name) is not None

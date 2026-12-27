@@ -43,6 +43,10 @@ class SandboxError(Exception):
     """A message for the user. The command ends with exit code 1."""
 
 
+class UsageError(SandboxError):
+    """The command line is wrong."""
+
+
 class CommandError(SandboxError):
     """A command failed, did not finish in time, or could not be started (`returncode` 127)."""
 

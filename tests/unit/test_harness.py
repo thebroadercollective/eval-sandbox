@@ -3,6 +3,7 @@ import inspect
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -170,8 +171,56 @@ def test_pending(builder, source):
     stamp().write_text("{broken")
     assert harness.pending(cfg) == [h]
     harness.install(h, None)
+    stamp().write_text(json.dumps({"fingerprint": harness.fingerprint(h), "installed": "2026-12-26T10:00:00Z"}))
+    assert harness.pending(cfg) == [h]  # from a version that kept no hash of the tree
+    harness.install(h, None)
     tree().rename(tree("moved"))
     assert harness.pending(cfg) == [h]
+
+
+# --- which agent is installed -----------------------------------------------------------------------------------------
+
+
+def installed_hash(source: Path, setup: str | None = None) -> str:
+    harness.install(make(source, setup=setup), None)
+    found = harness.installed("x")
+    assert found is not None and re.fullmatch(r"20\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ", found["installed"])
+    return found["sha256"]
+
+
+def test_equal_trees_have_equal_hashes_whatever_made_them(builder, source):
+    before = installed_hash(source)
+    os.utime(source / "agent", (1, 1))
+    assert re.fullmatch("[0-9a-f]{64}", before) and installed_hash(source) == before
+    builder.script = lambda build: None
+    assert installed_hash(source, setup="agent") == before != harness.fingerprint(make(source, setup="agent"))
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        lambda build: write(build / "lib/data.txt", "Data"),
+        lambda build: (build / "lib/data.txt").chmod(0o755),
+        lambda build: (build / "lib/data.txt").rename(build / "lib/other.txt"),
+        lambda build: (build / "empty").mkdir(),
+        lambda build: ((build / "link").unlink(), (build / "link").symlink_to("agent")),
+        lambda build: ((build / "link").unlink(), write(build / "link", "lib/data.txt")),
+        lambda build: write(build / os.fsdecode(b"\xff" if sys.platform == "linux" else "é"), ""),
+    ],
+    ids=["content", "execute bit", "name", "directory", "link target", "file for link", "unusual name"],
+)
+def test_the_hash_changes_with_everything_that_the_setup_script_makes(builder, source, script):
+    before = installed_hash(source, setup="agent")
+    builder.script = script
+    assert installed_hash(source, setup="agent") != before
+
+
+def test_a_harness_without_a_valid_stamp_is_not_installed(builder, source):
+    assert harness.installed("x") is None
+    harness.install(make(source), None)
+    for text in ("{broken", "[]", "7", '{"sha256": "x"}'):
+        stamp().write_text(text)
+        assert harness.installed("x") is None
 
 
 # --- installation without a setup script ------------------------------------------------------------------------------

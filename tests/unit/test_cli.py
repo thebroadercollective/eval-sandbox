@@ -9,7 +9,7 @@ import pytest
 
 from eval_sandbox import apply, cli, constants, sessions, supervisor, system, timeline, update, verify
 from eval_sandbox.config import ConfigError
-from eval_sandbox.system import CommandError, SandboxError
+from eval_sandbox.system import CommandError, SandboxError, UsageError
 
 RUN = "20261226t230210z-7f3a"
 LOG = {"src": [], "event": None, "pid": None, "since": None, "until": None, "as_json": False}
@@ -58,6 +58,7 @@ def environment(root: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
             },
         ),
         (f"sessions {RUN}", sessions, "command", ("<run>", None), {}),
+        ("sessions", sessions, "command", ("<run>", None), {}),
         (f"sessions {RUN} --out d", sessions, "command", ("<run>", Path("d")), {}),
     ],
 )
@@ -91,7 +92,10 @@ def test_only_a_run_is_accepted_as_a_run(name, capsys):
     Path(constants.LOG_ROOT, "audit").mkdir()
     Path(constants.LOG_ROOT, "system").mkdir()
     assert cli.main(["sessions", name]) == 1
-    assert capsys.readouterr().err.startswith(f"eval-sandbox: no such run: {name} (see: ls ")
+    message = capsys.readouterr().err
+    assert message.startswith(f"eval-sandbox: no such run: {name} (see: ls ")
+    assert cli.main(["log", name]) == 1
+    assert capsys.readouterr().err == message
 
 
 # --- errors -----------------------------------------------------------------------------------------------------------
@@ -101,6 +105,7 @@ def test_only_a_run_is_accepted_as_a_run(name, capsys):
     ("error", "code", "expected"),
     [
         (SandboxError("a run is active"), 1, "eval-sandbox: a run is active\n"),
+        (UsageError('no harness "x"'), 2, 'eval-sandbox: no harness "x"\n'),
         (CommandError(["nft"], 1, "bad\n"), 1, "eval-sandbox: nft failed (exit 1): bad\n"),
         (
             ConfigError(["version: required", "llm: required"]),
@@ -120,7 +125,7 @@ def test_expected_errors_are_messages(error, code, expected, monkeypatch, capsys
 
 
 @pytest.mark.parametrize(
-    "line", ["", "x", "apply x", "run", "run bot x", "log --pid x", "sessions", "apply -- x", "log -- x"]
+    "line", ["", "x", "apply x", "run", "run bot x", "log --pid x", "sessions x y", "apply -- x", "log -- x"]
 )
 def test_wrong_usage(line, capsys):
     with pytest.raises(SystemExit) as e:
