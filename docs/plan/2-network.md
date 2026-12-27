@@ -94,22 +94,29 @@ ANY = "0.0.0.0"
 @dataclass(frozen=True)
 class Owner:
     pid: int | None
-    pids: tuple[int, ...]
+    pids: tuple[int, ...]             # every process that can be the one
 
 def lookup(proto: str, src: tuple[str, int], dst: tuple[str, int], timeout: float = 0.05) -> Owner
 async def alookup(proto: str, src: tuple[str, int], dst: tuple[str, int], timeout: float = 0.05) -> Owner
+async def alookup_many(lookups: Sequence[Lookup], timeout: float = 0.05) -> list[Owner]      # Lookup = (proto, src, dst)
 ```
 
-One connection per lookup, one JSON line each way:
+One connection per request, one JSON line each way. A request holds 1 to 256 lookups, which share one search:
 
 ```
-{"proto":"tcp","src":["10.200.0.2",53412],"dst":["140.82.112.3",443]}
-{"pids":[2211]}        complete search; [] means nobody
-{"pids":null}          search not completed
+[["tcp","10.200.0.2",53412,"140.82.112.3",443],["udp","10.200.0.2",41000,"0.0.0.0",53]]
+[[2211],[]]            complete search; [] means nobody
+null                   search not completed
 ```
 
 `timeout` covers the whole exchange. Every failure (`OSError`, `TimeoutError`, bad JSON, `null`) returns `Owner(None,
-())`. Only `asyncio.CancelledError` passes through `alookup`. `pid` is set only when the list has exactly one entry.
+())`, for every lookup of the request. Only `asyncio.CancelledError` passes through `alookup` and `alookup_many`. `pid`
+is set only when the list has exactly one entry.
+
+**The answer says who has the socket open at the time of the lookup**, not who wrote the bytes. A socket can pass to
+another process, so callers ask again for every request or message, as soon as it has arrived, and never keep an answer
+for the connection. What remains: a process that sends, closes its copy, and leaves another copy with a bystander before
+the lookup. `/proc` cannot show that.
 
 **`dst` with address `0.0.0.0` means "the original address is unknown".** The DNS responder needs this for UDP: the
 kernel offers `SO_ORIGINAL_DST` for TCP and SCTP only and returns `ENOPROTOOPT` otherwise **[kernel]**.
@@ -151,6 +158,33 @@ def match(rows: Iterable[tuple[str, str, int]], proto: str, src, dst) -> set[int
   Every matching socket is kept, connected or not. Two sockets sharing a port through `SO_REUSEPORT` therefore give two
   inodes and possibly two processes, which is reported as ambiguous and never guessed.
 
+**Replaced source ports (TCP).** Linux lets two connections share a source port if their destinations differ. Once both
+are redirected to the same proxy port they would look the same, so the kernel gives the second one another source port
+(`nf_nat_l4proto_unique_tuple`) **[kernel]**. Closed connections count for minutes, so this happens to an ordinary agent
+with a few hundred connections. The service then asks for a port that the agent never had. It does know the original
+destination, so if the table has no connection with exactly this pair, not even a closed one, the candidates are all
+connections of the agent to that destination:
+
+- Only states `ESTABLISHED` and `FIN_WAIT1` count. The agent's side cannot be in another one while ours is open, which
+  is checked next. `FIN_WAIT1` can: the program has closed the connection, but the proxy has not taken all its data yet.
+- After the search, the service's side of the connection must still be `ESTABLISHED` in `/proc/1/net/tcp`, the table of
+  the host's namespace: local address `10.200.0.1` with the service's port, remote address the source that was asked
+  for. Otherwise the agent may have closed or reset it, its socket need not be in the table, and the other connections
+  prove nothing. The answer is then "nobody".
+- If nobody seems to have one of the candidates open, the answer is also "nobody", because that one can be meant.
+- Otherwise the answer is every process that has one of them open. If that is a single process, it is certain. Several
+  are candidates, exactly as for a shared socket, so callers need not know which rule was used.
+
+The rule applies only to services that connections are redirected to. The port owner knows them by the uid of the
+client: `es-sites` 8081, `es-registry` 8082, `es-dns` 5300. The gateway is addressed directly, so its source ports are
+never replaced.
+
+**What remains.** (1) DNS over UDP has the same problem if a program asks two servers from one port, and there neither
+the old port nor the destination can be found out. The answer is normally "nobody". (2) The new port is random. If
+another UDP socket of the agent has that very port, or for TCP the agent opens a connection from it to the same site
+before the lookup, that one is named. For an ordinary agent the chance is below one in a thousand for each replaced
+port.
+
 ### 3.4 From socket to process
 
 ```python
@@ -158,22 +192,30 @@ def find_holders(proc: Path, uid: int, inodes: set[int], deadline: float) -> dic
 ```
 
 For each numeric directory in `/proc` whose owner is uid 6100 (the directory's owner is always the process's effective
-uid **[kernel]**), list `fd/` with `os.scandir` and `os.readlink` each entry. A link reading `socket:[N]` with `N` in
-`inodes` adds the process id.
+uid **[kernel]**), list `fd/` and `os.readlink` each entry, both relative to the opened directory. A link reading
+`socket:[N]` with `N` in `inodes` adds the process id.
 
 - The scan always covers **every** agent process. Stopping at the first match would hide a socket shared with a forked
   child.
-- A process that disappears (`FileNotFoundError`, `ProcessLookupError`) is skipped. `PermissionError` means the unit
-  lacks a capability: print one line on stderr and return `None`.
-- The deadline is checked before each process and after every 256 descriptors. When it passes, return `None`. **A
-  partial result is never returned**, because "one process" could then be wrong.
+- **Threads.** `/proc/<pid>/fd` is the table of the main thread only. A thread can leave it with `unshare(CLONE_FILES)`,
+  which needs no privilege, or outlive the main thread. Its sockets would be invisible, and a bystander with an unused
+  copy would be named as the only owner. So every entry of `/proc/<pid>/task` is compared with the main thread by
+  `kcmp(tid, pid, KCMP_FILES)`, and `task/<tid>/fd` is read if the tables differ or cannot be compared. The call needs
+  `CAP_SYS_PTRACE`, which the unit has **[kernel]**. A thread is also compared with the last one that was read, so that
+  many threads sharing a second table are read once.
+- What disappears (`FileNotFoundError`, `ProcessLookupError`) is skipped. The kernel also reports `PermissionError` for
+  a task that ends between two steps **[kernel]**, so that is skipped too if the task is gone. Otherwise the unit lacks
+  a capability: print one line on stderr and return `None`. The same goes for any other error, except `ENAMETOOLONG`:
+  the agent can open a file whose path is too long for the kernel to print, and that is not a socket.
+- The deadline is checked before each process, before each thread and after every 256 descriptors. When it passes,
+  return `None`. **A partial result is never returned**, because "one process" could then be wrong.
 
 Both capabilities are needed: `CAP_DAC_READ_SEARCH` to list another user's `fd/` directory and `CAP_SYS_PTRACE` to read
 the links **[kernel]**.
 
 ### 3.5 Service
 
-`asyncio.start_unix_server`, socket mode 0666, backlog 512. After accepting, check `SO_PEERCRED`: only uids 0 and 6101
+`asyncio.start_unix_server`, socket mode 0666, backlog 4096. After accepting, check `SO_PEERCRED`: only uids 0 and 6101
 to 6104 are served, others are closed. The agent cannot see the socket anyway because its `/run` is empty.
 
 Requests are answered in batches. One worker takes everything that is waiting, does **one** read of the needed tables
@@ -181,19 +223,27 @@ and **one** `/proc` scan with the union of all inodes, and answers them all. A r
 for the next one, because its socket may be newer than the scan. N simultaneous requests therefore cost at most two
 scans.
 
-- Scan deadline: 40 ms. A request line is limited to 512 bytes and must arrive within 1 s; anything else closes that
+- Scan deadline: 150 ms; the services wait 200 ms, `hostlog` 50 ms, because it handles one line at a time. A request line is limited to 32 KB and must arrive within 1 s; anything else closes that
   connection.
 - An unexpected exception in the worker prints a traceback and exits 70.
 - SIGTERM: stop accepting, remove the socket, print `lookups=N null=N timeouts=N` on stderr, exit 0. It writes no
   events.
 
-**Cost.** Reading one descriptor link takes a few microseconds, so an ordinary workload (100 processes with 50
-descriptors) should take a few milliseconds and the limit is reached at roughly 10,000 descriptors **[VM]**. An agent
-can exceed that on purpose. The result is then `pid: null`, which the design accepts: the record stays, and the audited
-`connect` still names the process.
+**Cost.** Measured on the development Mac with a modelled `/proc`, on Linux still to be done **[VM]**. A search takes
+0.1 ms for an agent of one process (Node, 60 descriptors, 11 threads) and 10 ms for 100 processes with 50 descriptors.
+Comparing threads adds about 1 µs for each, so 5 ms for 4,096. Rates, without a lost answer:
 
-**Known gap.** A thread that has unshared its descriptor table is not visible in `/proc/<pid>/fd`. The answer is then
-"nobody", not a wrong process.
+| Agent | Single lookups, 1 at a time | 128 at once | 256 in one request |
+|---|---|---|---|
+| 5 processes with 126 descriptors | 570/s | 13,000/s | |
+| 100 processes with 50 descriptors | 60 to 100/s | 4,000 to 5,500/s | 14,000/s |
+
+The firewall lets the agent open at most 2,000 new flows per second, DNS over UDP included. The limit of 150 ms is
+reached at roughly 75,000 descriptors. An agent can exceed that on purpose. The result is then `pid: null`, which the
+design accepts: the record stays, and the audited `connect` still names the process.
+
+**Known gap.** The kernel hands out `/proc/net/udp` a page at a time, about 32 rows, and finds its place again by
+counting **[kernel]**. If the agent has more UDP sockets than that and closes one during the read, a row can be missed.
 
 ## 4. DNS responder: `dns.py`
 
@@ -262,23 +312,36 @@ largest response is 298 bytes, so truncation never occurs.
 
 ### 4.4 Transport
 
-**UDP.** A non-blocking socket with `loop.add_reader`, reading 65,535 bytes so that no packet is cut. Each packet is
-handled in its own task: look up the owner, build the answer, **write the event, then send**. At 256 tasks in progress
-the reader is removed until one finishes. A failed `sendto` is ignored, since the client retries.
+**UDP.** A non-blocking socket with `loop.add_reader`, reading 65,535 bytes so that no packet is cut. Reading never
+waits for lookups: packets go into a queue limited to 16 MB, each counted as its size plus 512 bytes, so about 30,000
+ordinary queries fit. One task answers them in order: look up the owners of all clients in the queue, at most 256, with
+**one** request to the port owner, then for each packet build the answer, **write the event, then send**. A lookup is
+valid for every packet that arrived before it started. After every 8 answers the socket is read again, because the
+kernel holds only a few hundred packets. When the queue is full, reading pauses until it is half empty. A failed
+`sendto` is ignored, since the client retries.
 
-**TCP.** `asyncio.start_server`. Two length bytes, then the message, repeated. 10 seconds are allowed for each message,
-including the wait for it. A length of 0, or a connection that ends or times out inside a message, gives one record with
-the bytes received, `error: "tcp_framing"` and no response, and the connection is closed. The original server address
-comes from `SO_ORIGINAL_DST` through `original_dst(sock) -> tuple[str, int] | None`. The owner is looked up once per
-connection.
+The service asks for a receive buffer of 4 MB. Without a capability the kernel grants at most twice
+`net.core.rmem_max`, by default 416 KB in total **[kernel]**, about 550 small packets.
 
-**Lost packets.** If packets arrive faster than they are read, the kernel drops them unseen. When stopping, the service
-reads the `drops` column (last field) of its own row in `/proc/net/udp` and reports it in `dns.stop`. A dropped query
-got no answer, so nothing was exchanged.
+**TCP.** Our own accept loop with at most 256 connections at once; more wait in the kernel. `asyncio.start_server` would
+buffer up to 256 KB for each of any number of connections. Two length bytes, then the message, repeated. 10 seconds are
+allowed for each message, including the wait for it, and for sending each answer. A length of 0, or a connection that
+ends or times out inside a message, gives one record with the bytes received, `error: "tcp_framing"` and no response,
+and the connection is closed. The original server address comes from `SO_ORIGINAL_DST` through `original_dst(sock) ->
+tuple[str, int] | None`.
+
+The owner is looked up **for every message**, when it is complete or has ended early. If a message does not arrive at
+once, the owner is also looked up when its first bytes are there. Different answers are all named, so a message begun by
+one process and finished by another is ambiguous.
+
+**Lost packets.** If packets arrive faster than they are read, or the queue is full, the kernel drops them unseen. When
+stopping, the service reads the `drops` column (last field) of its own row in `/proc/net/udp` and reports it in
+`dns.stop`, or `null` if the row cannot be found. A dropped query got no answer, so nothing was exchanged.
 
 **Fails closed.** `emit` before `send`: if the write fails the process exits 70 and nothing was answered. The same
-applies to any other exception in a task. SIGTERM: stop reading, finish tasks in progress for up to 1 s, emit
-`dns.stop`, exit 0.
+applies to any other exception in a task. SIGTERM: take what the kernel still holds, accept no more connections, finish
+for up to 1 s. **Whatever has been read is recorded**: what is left after that second is answered and logged without
+asking the port owner. Then emit `dns.stop`, exit 0.
 
 ## 5. Proxy: process setup, `proxy/__main__.py`
 
@@ -865,7 +928,7 @@ deletes anything.
 | # | Assumption | If it fails |
 |---|---|---|
 | A1 | `NetworkNamespacePath=` with the two capabilities can read the tables and the descriptors of uid 6100 | read `/proc/<agent pid>/net/*` from the host namespace |
-| A2 | Lookup under 10 ms with 100 processes of 50 descriptors; answers `null` within 50 ms at 200,000 descriptors and recovers afterwards | raise the client timeout to 100 ms |
+| A2 | Lookup under 10 ms with 100 processes of 50 descriptors; answers `null` within 200 ms at 200,000 descriptors and recovers afterwards; few or no `null` while the agent keeps every core busy | raise the priority of the service |
 | A3 | Our entry point behaves like the engine tested in the spike | `mitmdump -s` with the addon, keeping our `next_layer`, which runs before the built-in one |
 | A4 | An exception in a hook, in a stream function and in `emit` stops the agent unit within a second | none: must work |
 | A5 | mitmproxy accepts the read-only credentials directory as `confdir` | a group for the two proxy users |
@@ -915,16 +978,21 @@ task writes against the contract with a local fake in its test.
 **N1.** `encode4` and `encode6` with the values in 3.3. `match` with fixture text of all four tables: exact TCP; same
 source port with two destinations; IPv4-mapped rows; inode 0; UDP connected, unconnected, unknown destination, two
 sockets on one port. `find_holders` on a temporary directory with dangling links `socket:[123]`: shared socket gives two
-processes, wrong uid is ignored, a passed deadline gives `None`. Client and server together over a socket in a temporary
-directory: one answer, 50 parallel requests cause at most three scans, a silent server gives the empty owner within the
-timeout, a missing socket too. *Done when* these pass and `lookup` cannot be made to raise.
+processes, wrong uid is ignored, a passed deadline gives `None` at whatever point it passes, a socket that only one
+thread has is found and makes a bystander's copy ambiguous, threads that share a table are read once. Replaced source
+ports: one process with several connections to the site, two processes, none, an ordinary connection among others, one
+that was closed or reset, each state, no time left. Client and server together over a socket in a temporary directory:
+one answer, 50 parallel requests cause at most three scans, a silent server gives the empty owner within the timeout, a
+missing socket too. *Done when* these pass and `lookup` cannot be made to raise.
 
 **N2.** One test for each row of 4.3 and for each kind of answer, comparing whole response bytes. Wildcard rules: exact
 before wildcard, long before short, not the bare suffix, letter case kept in the response. 100,000 random packets and
 all truncations and single-byte changes of a valid EDNS query: `answer` never raises, and a response is `None` or
 repeats the id. Live on localhost with free ports: UDP, TCP with two queries in one connection, a length split into
-single bytes, a broken frame. A writer that raises stops the process with status 70 and no response is sent
-(subprocess). *Done when* every packet sent has exactly one record.
+single bytes, a broken frame. A burst of 5,000 queries while the lookup hangs is read completely; a TCP connection that
+passes to another process between two messages, and in the middle of one; stopping while the port owner hangs. A writer
+that raises stops the process with status 70 and no response is sent (subprocess). *Done when* every packet sent has
+exactly one record.
 
 **N3.** The tables in 7.2 as parametrised tests, one test per refusal reason, each header kept, dropped, and dropped
 when duplicated, and the name and version rules. A 100 KB path must be decided within 10 ms.

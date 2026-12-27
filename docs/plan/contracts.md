@@ -58,7 +58,7 @@ from the agent can never make `emit` raise and end the run.
 @dataclass(frozen=True)
 class Owner:
     pid: int | None          # set only when exactly one process matches
-    pids: tuple[int, ...]    # every match
+    pids: tuple[int, ...]    # every process that can be the one
 def lookup(proto: str, src: tuple[str, int], dst: tuple[str, int], timeout: float = 0.05) -> Owner
 async def alookup(...)       # same arguments
 ```
@@ -169,6 +169,8 @@ with these decisions:
 - **When the logs are in danger** (`log_space`, a dead service, `audit_stalled`, `output_failed`, `supervisor_error`, a failed start) the agent is killed with SIGKILL at once; `stop`, the time
   limit and a VM shutdown give it ten seconds. Each run holds a 256 MiB file `reserve` that makes room for the end of the logs. A run needs twice `stop_run_free` plus 256 MiB and
   40,000 inodes free. Below 64 MiB auditd stops writing until `auditctl --signal resume`; such a run gets the reason `log_volume_full`.
+- **Port owner, as built:** looked up for every request and DNS message, not once per connection; `alookup_many(lookups, timeout)` answers up to 256 with one search. The services wait 200 ms.
+  If the kernel replaced the source port, the candidates are the agent's connections to the same destination (site and registry proxies, DNS over TCP).
 - **For I8:** call `supervisor.recover()` while holding `system.lock()`, and only after refusing if a run is active.
 - **`verify`** also opens every configured site (R4 to R6). A site that does not answer fails the check with a message of its own.
   The README must say what a pass means: the site's name, address, routing and connections are logged. HTTP requests, bodies and TLS are not covered by `verify`, because it sends

@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -18,7 +18,7 @@ import pytest
 from eval_sandbox import dns
 from eval_sandbox.dns import Server, Table, answer
 from eval_sandbox.events import EventWriter
-from eval_sandbox.portowner import ANY, Owner
+from eval_sandbox.portowner import ANY, NOBODY, Lookup, Owner
 
 RECORDS = {
     "docs.example.com": "10.66.0.10",
@@ -315,15 +315,15 @@ class Fixture:
     def __init__(self, directory: Path) -> None:
         self.path = directory / "dns.jsonl"
         self.log = EventWriter(self.path, "dns", "r1")
-        self.asked: list[tuple] = []
+        self.asked: list[Sequence[Lookup]] = []
         self.owner = Owner(2211, (2211,))
         self.release = asyncio.Event()
         self.release.set()
 
-    async def lookup(self, proto: str, src: tuple[str, int], dst: tuple[str, int]) -> Owner:
-        self.asked.append((proto, src, dst))
+    async def lookup(self, lookups: Sequence[Lookup]) -> list[Owner]:
+        self.asked.append(lookups)
         await self.release.wait()
-        return self.owner
+        return [self.owner] * len(lookups)
 
     def events(self) -> list[dict]:
         return [json.loads(line) for line in self.path.read_text().splitlines()]
@@ -335,13 +335,23 @@ class Fixture:
         return [base64.b64decode(e["data"]["query"]["b64"]) for e in events if e["event"] == "dns.query"]
 
 
+def start(server: Server) -> None:
+    """On a port that is free for TCP and UDP, which is not certain for the one that the kernel picks for TCP."""
+    for _ in range(20):
+        try:
+            return server.start("127.0.0.1", 0)
+        except OSError:
+            continue
+    pytest.fail("no port is free for both TCP and UDP")
+
+
 def live(directory: Path, client: Callable[[Server, Fixture], Awaitable[None]], message_seconds: float = 5) -> Fixture:
     """Runs `client`, stops the server, and returns what was logged."""
 
     async def run() -> Fixture:
         fixture = Fixture(directory)
         server = Server(TABLE, TTL, fixture.log, lookup=fixture.lookup, message_seconds=message_seconds)
-        server.start("127.0.0.1", 0)
+        start(server)
         async with asyncio.timeout(5):
             await client(server, fixture)
             await server.stop()
@@ -380,7 +390,7 @@ def test_udp(tmp_path: Path) -> None:
         [message(), b"\x12\x34\x01\x00\x00", b"\x12", b"", message(flags=0x8000)]
     )
     event = next(e for e in fixture.events() if e["data"].get("qname"))
-    (_, (address, port), destination) = fixture.asked[0]
+    [(_, (address, port), destination)] = fixture.asked[0]
     assert destination == (ANY, 53)
     assert event["conn"].startswith(f"udp:{address}:{port}>*:53#")
     assert (event["src"], event["run"], event["pid"]) == ("dns", "r1", 2211)
@@ -404,20 +414,124 @@ def test_a_shared_socket_is_logged_with_all_its_processes(tmp_path: Path) -> Non
     assert (event["pid"], event["pids"]) == (None, [2211, 2212])
 
 
-def test_more_packets_than_are_handled_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(dns, "MAX_PACKETS", 4)
+async def send_burst(server: Server, count: int, sockets: int = 1) -> None:
+    """Sends numbered queries, as fast as the server's side of this event loop can take them."""
+    server._udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 212992)  # Linux's default
+    clients = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(sockets)]
+    for number in range(count):
+        clients[number % sockets].sendto(message(rest=struct.pack("!H", number)), server.address)
+        if number % 50 == 49:
+            await asyncio.sleep(0)
+    for client in clients:
+        client.close()
+
+
+def numbers(fixture: Fixture) -> list[int]:
+    return [int.from_bytes(query[-2:]) for query in fixture.queries()]
+
+
+def test_a_burst_is_read_while_lookups_run(tmp_path: Path) -> None:
+    async def client(server: Server, fixture: Fixture) -> None:
+        fixture.release.clear()
+        await send_burst(server, 5000)
+        while len(server._queue) < 5000:
+            await asyncio.sleep(0.001)
+        fixture.release.set()
+        turns = 0
+        while server._queue:
+            await asyncio.sleep(0)
+            turns += 1
+        # Between a few answers the socket is read again, as the kernel holds only some hundred packets.
+        assert turns > 5000 // 20
+
+    fixture = live(tmp_path, client)
+    assert numbers(fixture) == list(range(5000))
+    assert fixture.events()[-1]["data"]["queries"] == 5000
+    # A lookup is valid for all packets that arrived before it.
+    assert len(fixture.asked) <= 3 and all(len(lookups) == 1 for lookups in fixture.asked)
+
+
+def test_the_port_owner_is_asked_for_many_clients_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dns, "MAX_LOOKUPS", 40)
 
     async def client(server: Server, fixture: Fixture) -> None:
         fixture.release.clear()
-        asking = asyncio.create_task(ask_udp(server, *[message(rest=bytes(n)) for n in range(20)], answers=20))
-        while len(fixture.asked) < 4:
-            await asyncio.sleep(0)
-        await asyncio.sleep(0.02)
-        assert len(fixture.asked) == 4
+        await send_burst(server, 300, sockets=100)
+        while len(server._queue) < 300:
+            await asyncio.sleep(0.001)
         fixture.release.set()
-        await asking
+        while server._queue:
+            await asyncio.sleep(0.001)
 
-    assert sorted(live(tmp_path, client).queries()) == [message(rest=bytes(n)) for n in range(20)]
+    fixture = live(tmp_path, client)
+    assert numbers(fixture) == list(range(300))
+    assert max(map(len, fixture.asked)) == 40
+    assert len(fixture.asked) <= 9
+    assert all(len(set(lookups)) == len(lookups) for lookups in fixture.asked)
+
+
+def test_each_client_gets_its_own_owner(tmp_path: Path) -> None:
+    owners: dict[tuple[str, int], Owner] = {}
+
+    async def client(server: Server, fixture: Fixture) -> None:
+        async def lookup(lookups: Sequence[Lookup]) -> list[Owner]:
+            await fixture.release.wait()
+            for _, src, _ in lookups:
+                owners.setdefault(src, Owner(3000 + len(owners), (3000 + len(owners),)))
+            return [owners[src] for _, src, _ in lookups]
+
+        server.lookup = lookup
+        fixture.release.clear()
+        await send_burst(server, 60, sockets=20)
+        while len(server._queue) < 60:
+            await asyncio.sleep(0.001)
+        fixture.release.set()
+
+    fixture = live(tmp_path, client)
+    logged = {(event["conn"].split(">")[0], event["pid"]) for event in fixture.events()[:-1]}
+    assert logged == {(f"udp:{ip}:{port}", owner.pid) for (ip, port), owner in owners.items()}
+    assert len(logged) == 20
+
+
+def test_reading_pauses_when_the_queue_is_full(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dns, "MAX_QUEUE_BYTES", 10 * (dns.PACKET_COST + len(message()) + 2))
+
+    async def client(server: Server, fixture: Fixture) -> None:
+        fixture.release.clear()
+        await send_burst(server, 50)
+        await asyncio.sleep(0.02)
+        assert len(server._queue) == 10  # the kernel holds the others
+        fixture.release.set()
+        while server.queries < 50:
+            await asyncio.sleep(0.001)
+
+    assert numbers(live(tmp_path, client)) == list(range(50))
+
+
+def test_everything_read_is_logged_even_if_the_port_owner_hangs_at_the_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dns, "STOP_SECONDS", 0.05)
+    monkeypatch.setattr(dns, "MAX_QUEUE_BYTES", 10 * (dns.PACKET_COST + len(message()) + 2))
+
+    async def client(server: Server, fixture: Fixture) -> None:
+        fixture.release.clear()
+        _, whole = await asyncio.open_connection(*server.address)
+        whole.write(framed(message()))
+        _, cut = await asyncio.open_connection(*server.address)
+        cut.write(b"\0\x20part")
+        await send_burst(server, 50)  # more than the queue takes
+        while len(fixture.asked) < 3:
+            await asyncio.sleep(0.001)
+        whole.close()
+        cut.close()
+
+    fixture = live(tmp_path, client)
+    queries = fixture.queries()
+    assert sorted(queries[:2]) == sorted([message(), b"\0\x20part"])
+    assert queries[2:] == [message(rest=struct.pack("!H", number)) for number in range(50)]
+    assert {event["pid"] for event in fixture.events()} == {None}
+    assert [event["event"] for event in fixture.events()][-1] == "dns.stop"
 
 
 def test_tcp_with_two_queries_and_single_bytes(tmp_path: Path) -> None:
@@ -438,8 +552,47 @@ def test_tcp_with_two_queries_and_single_bytes(tmp_path: Path) -> None:
 
     fixture = live(tmp_path, client)
     assert fixture.queries() == [message(), second, message()]
-    assert len(fixture.asked) == 1 and fixture.asked[0][0] == "tcp"  # one lookup per connection
     assert len({event["conn"] for event in fixture.events()[:3]}) == 1
+
+
+def test_a_connection_that_passes_to_another_process(tmp_path: Path) -> None:
+    """The process is looked up for every message, not once for the connection."""
+    first, second = Owner(1111, (1111,)), Owner(2222, (2222,))
+    half = len(message()) // 2
+
+    async def client(server: Server, fixture: Fixture) -> None:
+        reader, writer = await asyncio.open_connection(*server.address)
+        for fixture.owner in (first, second):
+            writer.write(framed(message()))
+            await read_answer(reader)
+        # Begun by one, finished by the other: that cannot be put down to either of them.
+        fixture.owner = first
+        asked = len(fixture.asked)
+        writer.write(framed(message())[:half])
+        while len(fixture.asked) == asked:
+            await asyncio.sleep(0.001)
+        fixture.owner = second
+        writer.write(framed(message())[half:])
+        await read_answer(reader)
+        # Begun by one and never finished: nobody has the connection any more when that is noticed.
+        fixture.owner = first
+        asked = len(fixture.asked)
+        writer.write(framed(message())[:half])
+        while len(fixture.asked) == asked:
+            await asyncio.sleep(0.001)
+        fixture.owner = NOBODY
+        writer.close()
+        while server._connections:
+            await asyncio.sleep(0)
+
+    events = live(tmp_path, client).events()
+    assert [(event["pid"], event.get("pids")) for event in events[:-1]] == [
+        (1111, None),
+        (2222, None),
+        (None, [1111, 2222]),
+        (1111, None),
+    ]
+    assert events[3]["data"]["error"] == "tcp_framing"
 
 
 def test_the_original_server_is_logged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -452,7 +605,7 @@ def test_the_original_server_is_logged(tmp_path: Path, monkeypatch: pytest.Monke
         writer.close()
 
     fixture = live(tmp_path, client)
-    proto, (address, port), destination = fixture.asked[0]
+    [(proto, (address, port), destination)] = fixture.asked[0]
     assert (proto, destination) == ("tcp", ("8.8.8.8", 53))
     event = fixture.events()[0]
     assert event["data"]["server"] == "8.8.8.8"
@@ -547,7 +700,7 @@ def test_stopping_finishes_what_is_in_progress(tmp_path: Path) -> None:
         await asyncio.sleep(0.02)
         fixture.release.clear()
         asking = asyncio.create_task(ask_udp(server, message(), answers=1))
-        while len(fixture.asked) < 3:
+        while len(fixture.asked) < 2:  # the first one was for the partial message
             await asyncio.sleep(0)
         stopping = asyncio.create_task(server.stop())
         await asyncio.sleep(0)
@@ -562,7 +715,7 @@ def test_stopping_finishes_what_is_in_progress(tmp_path: Path) -> None:
     async def run() -> Fixture:
         fixture = Fixture(tmp_path)
         server = Server(TABLE, TTL, fixture.log, lookup=fixture.lookup)
-        server.start("127.0.0.1", 0)
+        start(server)
         async with asyncio.timeout(5):
             await client(server, fixture)
         return fixture

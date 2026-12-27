@@ -15,17 +15,22 @@ import socket
 import struct
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections import deque
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from eval_sandbox.events import EventWriter
-from eval_sandbox.portowner import ANY, Address, Owner, alookup, encode4
+from eval_sandbox.portowner import ANY, MAX_LOOKUPS, NOBODY, Address, Lookup, Owner, alookup_many, encode4
 from eval_sandbox.proxy.guard import guarded
 from eval_sandbox.system import notify_ready
 
 PORT = 53  # what the agent sees; the firewall redirects it to the port we listen on
-MAX_PACKETS = 256  # UDP packets being answered at once
+RECEIVE_BUFFER = 4 << 20  # the kernel gives us at most twice net.core.rmem_max
+MAX_QUEUE_BYTES = 16 << 20  # of UDP packets waiting for their answer
+PACKET_COST = 512  # what a queued packet takes besides its content
+MAX_READS = 1024  # packets read before others get their turn
+MAX_ANSWERS = 8  # packets answered before the socket is read again
 MAX_CONNECTIONS = 256
 MESSAGE_SECONDS = 10.0
 STOP_SECONDS = 1.0
@@ -166,6 +171,9 @@ def _no_fields(error: str | None = None) -> dict:
     }
 
 
+CUT_SHORT = Answer(None, _no_fields("tcp_framing"))
+
+
 def _parse(packet: bytes, data: dict) -> Query:
     """Reads the whole message. Fills in `data` on the way, so that a malformed one shows how far it made sense."""
     if len(packet) < 2:
@@ -289,6 +297,13 @@ def udp_drops(table: Path, address: Address) -> int | None:
     return next((int(fields[-1]) for fields in rows if fields[1] == local), None)
 
 
+@dataclass(frozen=True, slots=True)
+class Packet:
+    content: bytes
+    client: Address
+    received: float
+
+
 class Server:
     """Answers over UDP and TCP on one address. Any unplanned exception ends the process."""
 
@@ -298,7 +313,7 @@ class Server:
         ttl: int,
         log: EventWriter,
         *,
-        lookup: Callable[[str, Address, Address], Awaitable[Owner]] = alookup,
+        lookup: Callable[[Sequence[Lookup]], Awaitable[list[Owner]]] = alookup_many,
         message_seconds: float = MESSAGE_SECONDS,
     ) -> None:
         self.table = table
@@ -309,7 +324,9 @@ class Server:
         self.queries = 0
         self.address: Address = (ANY, 0)
         self._numbers = itertools.count(1)
-        self._packets: set[asyncio.Task[None]] = set()
+        self._queue: deque[Packet] = deque()
+        self._queued_bytes = 0
+        self._arrived = asyncio.Event()
         self._connections: set[asyncio.Task[None]] = set()
         self._reading: set[asyncio.Timeout] = set()  # of the connections waiting for (the rest of) a message
         self._paused = self._stopping = False
@@ -322,23 +339,31 @@ class Server:
         self.address = self._tcp.getsockname()
         self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._udp.setblocking(False)
+        self._udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, RECEIVE_BUFFER)
         self._udp.bind(self.address)
         self._loop.add_reader(self._udp, self._read_packets)
+        self._answering = asyncio.create_task(self._answer_packets())
         self._accepting = asyncio.create_task(self._accept())
 
     async def stop(self) -> None:
-        """Reads nothing more, finishes what is in progress, and writes the last event."""
+        """Takes no more connections, answers what has arrived, and writes the last event."""
         self._stopping = True
         self._loop.remove_reader(self._udp)
+        # What the kernel still holds counts neither as dropped nor as received unless we take it.
+        for _ in range(RECEIVE_BUFFER // PACKET_COST):
+            if not self._receive():
+                break
+        self._arrived.set()
         self._accepting.cancel()
         for limit in self._reading:
             if not limit.expired():
                 limit.reschedule(self._loop.time())
-        if tasks := self._packets | self._connections:
-            _, late = await asyncio.wait(tasks, timeout=STOP_SECONDS)
-            for task in late:
-                task.cancel()
-            await asyncio.gather(*late, return_exceptions=True)
+        _, late = await asyncio.wait({self._answering, *self._connections}, timeout=STOP_SECONDS)
+        for task in late:
+            task.cancel()
+        await asyncio.gather(*late, return_exceptions=True)
+        while self._queue:  # no time left to ask whose they are
+            self._answer_next({})
         dropped = udp_drops(Path("/proc/net/udp"), self.address)
         self._udp.close()
         self._tcp.close()
@@ -348,32 +373,61 @@ class Server:
 
     @guarded
     def _read_packets(self) -> None:
-        while len(self._packets) < MAX_PACKETS:
-            try:
-                packet, client = self._udp.recvfrom(65535)
-            except BlockingIOError:
+        for _ in range(MAX_READS):
+            if self._queued_bytes >= MAX_QUEUE_BYTES:
+                self._paused = True
+                self._loop.remove_reader(self._udp)
                 return
-            task = asyncio.create_task(self._answer_packet(packet, client, time.time()))
-            self._packets.add(task)
-            task.add_done_callback(self._packet_done)
-        self._paused = True
-        self._loop.remove_reader(self._udp)
+            if not self._receive():
+                return
 
-    def _packet_done(self, task: asyncio.Task[None]) -> None:
-        self._packets.discard(task)
-        if self._paused and not self._stopping:
-            self._paused = False
-            self._loop.add_reader(self._udp, self._read_packets)
+    def _receive(self) -> bool:
+        """Moves one packet from the kernel to the queue. False if there is none."""
+        try:
+            content, client = self._udp.recvfrom(65535)
+        except BlockingIOError:
+            return False
+        self._queue.append(Packet(content, client, time.time()))
+        self._queued_bytes += PACKET_COST + len(content)
+        self._arrived.set()
+        return True
 
     @guarded
-    async def _answer_packet(self, packet: bytes, client: Address, received: float) -> None:
-        # The kernel does not tell which server a redirected UDP packet was meant for.
-        owner = await self.lookup("udp", client, (ANY, PORT))
-        reply = answer(packet, self.table, self.ttl)
-        self._record("udp", self._conn("udp", client, None), None, owner, received, packet, reply)
+    async def _answer_packets(self) -> None:
+        while self._queue or not self._stopping:
+            if not self._queue:
+                self._arrived.clear()
+                await self._arrived.wait()
+                continue
+            # One search for all that wait, or a burst of queries would keep the port owner from everybody else.
+            owners: dict[Address, Owner] = {}
+            waiting = 0
+            for packet in self._queue:
+                if packet.client not in owners and len(owners) == MAX_LOOKUPS:
+                    break
+                owners[packet.client] = NOBODY
+                waiting += 1
+            # The kernel does not tell which server a redirected UDP packet was meant for.
+            found = await self.lookup([("udp", client, (ANY, PORT)) for client in owners])
+            owners = dict(zip(owners, found, strict=True))
+            for count in range(1, waiting + 1):
+                self._answer_next(owners)
+                if count % MAX_ANSWERS == 0:
+                    await asyncio.sleep(0)  # the kernel holds only a few hundred packets, so read often
+
+    def _answer_next(self, owners: Mapping[Address, Owner]) -> None:
+        packet = self._queue.popleft()
+        self._queued_bytes -= PACKET_COST + len(packet.content)
+        if self._paused and not self._stopping and self._queued_bytes < MAX_QUEUE_BYTES // 2:
+            self._paused = False
+            self._loop.add_reader(self._udp, self._read_packets)
+        reply = answer(packet.content, self.table, self.ttl)
+        conn = self._conn("udp", packet.client, None)
+        owner = owners.get(packet.client, NOBODY)
+        self._record("udp", conn, None, owner, packet.received, packet.content, reply)
         if reply.response is not None:
             try:
-                self._udp.sendto(reply.response, client)
+                self._udp.sendto(reply.response, packet.client)
             except OSError:
                 pass  # the client asks again
 
@@ -401,19 +455,25 @@ class Server:
             server = original_dst(sock)
             conn = self._conn("tcp", client, server)
             server_ip = server[0] if server else None
-            owner = await self.lookup("tcp", client, server or (ANY, PORT))
+            whose: list[Lookup] = [("tcp", client, server or (ANY, PORT))]
             while not self._stopping:
                 frame = bytearray()
-                complete = await self._read_frame(sock, frame)
-                received = time.time()
-                if not complete:
+                owners: list[Owner] = []
+                complete, received = False, None
+                try:
+                    complete = await self._read_frame(sock, frame, whose, owners)
+                    received = time.time()
+                    if not frame:
+                        return
+                    # For every message, because a connection can pass from one process to another.
+                    owners += await self.lookup(whose)
+                finally:  # also if `stop` had to cut this short: whatever was read is recorded
                     if frame:
-                        reply = Answer(None, _no_fields("tcp_framing"))
-                        self._record("tcp", conn, server_ip, owner, received, bytes(frame), reply)
+                        packet = bytes(frame[2:]) if complete else bytes(frame)
+                        reply = answer(packet, self.table, self.ttl) if complete else CUT_SHORT
+                        self._record("tcp", conn, server_ip, _all_of(owners), received, packet, reply)
+                if not complete:
                     return
-                packet = bytes(frame[2:])
-                reply = answer(packet, self.table, self.ttl)
-                self._record("tcp", conn, server_ip, owner, received, packet, reply)
                 if reply.response is not None:
                     try:
                         async with asyncio.timeout(self.message_seconds):
@@ -421,15 +481,25 @@ class Server:
                     except OSError:  # includes TimeoutError
                         return
 
-    async def _read_frame(self, sock: socket.socket, frame: bytearray) -> bool:
-        """Reads one message with its length into `frame`. If False, it was cut short and `frame` has what came."""
+    async def _read_frame(
+        self, sock: socket.socket, frame: bytearray, whose: list[Lookup], owners: list[Owner]
+    ) -> bool:
+        """Reads one message with its length into `frame`. If False, it was cut short and `frame` has what came.
+
+        If a message does not arrive at once, whoever has the connection at its beginning is added to `owners`.
+        """
         size = 2
         try:
             async with asyncio.timeout(self.message_seconds) as limit:
                 self._reading.add(limit)
                 try:
                     while len(frame) < size:
-                        chunk = await self._loop.sock_recv(sock, size - len(frame))
+                        try:
+                            chunk = sock.recv(size - len(frame))
+                        except BlockingIOError:
+                            if frame and not owners:
+                                owners += await self.lookup(whose)
+                            chunk = await self._loop.sock_recv(sock, size - len(frame))
                         if not chunk:
                             return False
                         frame += chunk
@@ -446,7 +516,14 @@ class Server:
         return f"{transport}:{client[0]}:{client[1]}>{target}#{next(self._numbers)}"
 
     def _record(
-        self, transport: str, conn: str, server: str | None, owner: Owner, ts: float, packet: bytes, reply: Answer
+        self,
+        transport: str,
+        conn: str,
+        server: str | None,
+        owner: Owner,
+        ts: float | None,
+        packet: bytes,
+        reply: Answer,
     ) -> None:
         data = {
             "transport": transport,
@@ -457,6 +534,11 @@ class Server:
         }
         self.log.emit("dns.query", data, ts=ts, pid=owner.pid, pids=owner.pids, conn=conn)
         self.queries += 1
+
+
+def _all_of(owners: list[Owner]) -> Owner:
+    pids = tuple(sorted({pid for owner in owners for pid in owner.pids}))
+    return Owner(pids[0] if len(pids) == 1 else None, pids)
 
 
 def _base64(raw: bytes) -> dict[str, str]:
