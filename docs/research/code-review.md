@@ -104,11 +104,11 @@ convert to `complete`; 4,240 damaged logs and 300 cut ones without a silent loss
 
 | # | Severity | Finding | Decision |
 |---|---|---|---|
-| 1 | high, kernel part suspected | A path built from the logged working directory can be wrong in a `complete` run: a thread calls `chdir` while a `rename` waits for the disk. An agent can choose the false directory | fix: the working directory proves nothing where another thread or process can change it; not used at all if that costs few paths |
+| 1 | high, shown on the VM (200 of 200 attempts) | A path built from the logged working directory can be wrong in a `complete` run: a thread calls `chdir` while a `rename` waits for the disk. An agent can choose the false directory | fix: the working directory proves nothing where another thread or process can change it; not used at all if that costs few paths |
 | 2 | medium | Two false proofs of order: a quiet process with threads is forgotten after 100,000 others and comes back as one without threads; with `clone(CLONE_PARENT)`, `ppid` is not the creator | fix |
 | 3 | medium | hostlog can be made slow cheaply (millions of blank lines, directories renamed hundreds of times, 28,000 file events per second for minutes); the run then ends `incomplete`, up to 40 minutes later. The space guard does not count `shellinput.log` | fix: blank lines of one read are one event, a limit of steps for one path; the run ends while everything can still be converted in time; the guard counts the file |
 | 4 | medium | One long line typed into a shell keeps `eval-sandbox sessions` busy for hours: a quadratic regular expression | fix |
-| 5 | medium, timing suspected | `shell.input` can name the program that a process is about to become instead of the one that read the line, if one thread reads while another starts it | fix: `null` there |
+| 5 | medium, shown on the VM (49 of 50) | `shell.input` can name the program that a process is about to become instead of the one that read the line, if one thread reads while another starts it | fix: `null` there |
 | 6 | low | Two lists in hostlog grow without a limit, 1.8 GB for 600,000 processes that each start the next one | fix |
 | 7 | low | One odd symbolic link makes every later path through any link `null` | fix |
 | 8 | low, suspected | A TCP connection opened by `sendto(MSG_FASTOPEN)` has no `net.connect` | fix: fast open is off in the agent's namespace |

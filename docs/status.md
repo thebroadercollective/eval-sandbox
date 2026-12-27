@@ -35,7 +35,7 @@ Results on the VM, all from 2026-12-27 (`plan/spike-results.md` has the details)
 
 ### Open faults
 
-- **A false path in a `complete` run (R9).** Found by the last review: an agent that changes its working directory at the right moment, while a `rename` waits for the disk, can make the log name a directory of its
+- **A false path in a `complete` run (R9).** Found by the last review and shown on the VM (200 of 200 attempts): an agent that changes its working directory at the right moment, while a `rename` waits for the disk, can make the log name a directory of its
   choice. Being fixed, with eight smaller findings (`research/code-review.md`, "Last review of the logging side"). (`hostlog/converter.py`)
 
 To be shown on the VM:
