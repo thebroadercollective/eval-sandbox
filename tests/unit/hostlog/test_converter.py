@@ -1,0 +1,416 @@
+"""The converter against captured logs, each with what the program that made it really did, and against the cases that
+the captures do not have."""
+
+import base64
+import json
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from eval_sandbox.events import _encode_bytes
+from eval_sandbox.hostlog.converter import ERRNO, Converter, Out, convert
+from eval_sandbox.hostlog.dirindex import DirIndex
+from eval_sandbox.hostlog.records import Assembler, fields, parse_line
+
+FIXTURES = Path(__file__).parent / "fixtures"
+CAPTURES = ["files", "renames", "processes", "connect", "parallel", "nofilter"]
+# Directories that were made or moved with a slash at the end of their name: what a look at them would have shown.
+NAMES = {53: b"slash", 25: b"empty"}
+
+T0 = 1798326132_000
+HOME, WORK, TMP = (7, 0, 15), (7, 0, 16), (7, 0, 13)
+TREE = [[*HOME, None, "/home/agent"], [*WORK, 15, "work"], [*TMP, None, "/tmp"]]
+
+
+def plain(out: Out) -> dict:
+    """An event as it is read from `host.jsonl`."""
+    return json.loads(json.dumps({"event": out.event, "pid": out.pid, **out.data}, default=_encode_bytes))
+
+
+# --- captured logs ----------------------------------------------------------------------------------------------------
+
+
+def load(name: str) -> tuple[dict, list[bytes], list]:
+    truth = json.loads((FIXTURES / f"audit-{name}.json").read_text())
+    lines = (FIXTURES / f"audit-{name}.log").read_bytes().splitlines()
+    rows = [[*row[:4], text(row[4])] for row in truth["directories"]]
+    return truth, lines, rows
+
+
+def text(value: str | dict) -> str:
+    return os.fsdecode(base64.b64decode(value["b64"])) if isinstance(value, dict) else value
+
+
+def judge(name: str, find_name=None) -> tuple[dict[int, list[dict]], set[int]]:
+    """Compare everything with the truth. Returns the events by serial, and the serials with a path that is null."""
+    truth, lines, rows = load(name)
+    events: dict[int, list[dict]] = {}
+    for out in convert(lines, DirIndex.load(rows, find_name=find_name), first_serial=truth["first_serial"]):
+        events.setdefault(out.data["serial"], []).append(plain(out))
+    nulls = set()
+    steps = {step["serial"]: step for step in truth["steps"] if "serial" in step}
+    for serial, step in steps.items():
+        found = events.get(serial, [])
+        if any("misleading" in e for e in step["events"]):
+            continue
+        assert len(found) == len(step["events"]), (step["note"], found)
+        for event, expected in zip(found, step["events"], strict=True):
+            assert event["pid"] == step["pid"]
+            may_be_null = expected.pop("may_be_null", False)
+            if expected["event"] == "file.truncate":
+                expected.setdefault("path_basis", "index")
+                del expected["parent_inode"], expected["kind"]  # not in the log, and not in the event
+            for key, value in expected.items():
+                if event[key] is None and value is not None:
+                    assert may_be_null and key in ("path", "name", "from", "to", "from_name", "to_name"), (step, key)
+                    nulls.add(serial)
+                elif may_be_null and key == "path_basis":
+                    pass  # says how the path is known
+                else:
+                    assert event[key] == value, (step["note"], key)
+    ours = {entry["serial"] for entry in truth["not_ours"]}
+    assert events.keys() - steps.keys() == ours
+    return events, nulls
+
+
+@pytest.mark.parametrize("name", CAPTURES)
+def test_everything_the_program_did(name):
+    """Also that nothing else is reported: no `log.error`, and nothing for a call that changed nothing."""
+    _, nulls = judge(name, lambda path, parent, key: NAMES.get(key[2]))
+    # What the log does not have: a file opened by descriptor (360, 1668), one made through a dangling symlink (374),
+    # two names at one address (437), and what is in two directories after an exchange of equal names (457, 458).
+    assert nulls == {"files": {360, 374}, "renames": {437, 457, 458}, "nofilter": {1668}}.get(name, set())
+
+
+def test_without_a_look_at_the_directories():
+    assert judge("files")[1] == {360, 374, 364, 365, 366, 393}
+    assert judge("renames")[1] == {437, 457, 458}  # a later rename shows the name
+
+
+def test_every_call_of_the_agent_is_in_the_truth():
+    """So `judge` cannot overlook an event that the converter dropped."""
+    for name in CAPTURES:
+        truth, lines, _ = load(name)
+        known = {step.get("serial") for step in truth["steps"] + truth["not_ours"]}
+        records = [parse_line(line) for line in lines]
+        assert {r.serial for r in records if fields(r.body).get("uid") == b"6100"} <= known
+
+
+def test_an_exchange_of_equal_names():
+    """The log shows only the second object, and it seems to move the wrong way."""
+    events, _ = judge("renames")
+    [of_files], [of_directories] = events[453], events[456]
+    assert (of_files["from"], of_files["to"]) == ("/home/agent/work/a/same", "/home/agent/work/b/same")
+    # The index knows where the directory was, and that contradicts the log.
+    assert [of_directories[key] for key in ("from", "to", "exchange", "from_name")] == [None, None, None, "x"]
+
+
+def test_records_of_other_origin():
+    """Firewall, services, logins and auditd's own restart are no events, and no errors."""
+    truth, lines, rows = load("other")
+    assert convert(lines, DirIndex.load(rows), first_serial=truth["first_serial"]) == []
+
+
+# --- other cases ------------------------------------------------------------------------------------------------------
+
+
+def syscall(serial: int, name: str, *records: str, ms: int = 0, pid: int = 500, **values: object) -> list[bytes]:
+    """The lines of one event. A record is given as `TYPE body`."""
+    numbers = {"open": 2, "connect": 42, "clone": 56, "execve": 59, "truncate": 76, "rename": 82, "mkdir": 83}
+    numbers |= {"rmdir": 84, "symlink": 88, "exit_group": 231, "openat": 257, "unlink": 87, "renameat2": 316}
+    numbers |= {"unshare": 272, "accept": 43}
+    values = {"success": "yes", "exit": 0, "a0": 0, "a1": 0, "a2": 0, "ppid": 1, "uid": 6100, "key": "es-file"} | values
+    values.setdefault("items", sum(r.startswith("PATH") for r in records))
+    key = values.pop("key")
+    body = " ".join(f"{k}={v}" for k, v in values.items() if v is not None)
+    first = f'SYSCALL arch=c000003e syscall={numbers[name]} {body} pid={pid} comm="x" exe="/usr/bin/x" key="{key}"'
+    return lines(serial, first, *records, "PROCTITLE proctitle=78", ms=ms)
+
+
+def lines(serial: int, *records: str, ms: int = 0) -> list[bytes]:
+    seconds, millis = divmod(T0 + ms, 1000)
+    stamp = f"msg=audit({seconds}.{millis:03}:{serial}):"
+    return [f"type={kind} {stamp} {body}".encode() for kind, _, body in (r.partition(" ") for r in records)]
+
+
+def path(item: int, kind: str, name: str | None, inode: int | None, mode: int = stat.S_IFREG | 0o644) -> str:
+    name = "(null)" if name is None else name.encode().hex().upper() if " " in name else f'"{name}"'
+    known = "" if inode is None else f"inode={inode} dev=07:00 mode=0{mode:o} ouid=6100 ogid=6100 rdev=00:00 "
+    return f"PATH item={item} name={name} {known}nametype={kind} cap_fp=0"
+
+
+def folder(item: int, kind: str, name: str | None, inode: int) -> str:
+    return path(item, kind, name, inode, stat.S_IFDIR | 0o755)
+
+
+CWD = 'CWD cwd="/home/agent/work"'
+IN_WORK = folder(0, "PARENT", "/home/agent/work", 16)
+
+
+def run(*events: list[bytes], tree: list = TREE, **options) -> list[dict]:
+    first = parse_line(events[0][0]).serial
+    everything = [line for event in events for line in event]
+    return [plain(out) for out in convert(everything, DirIndex.load(tree), first_serial=first, **options)]
+
+
+def pick(event: dict, *keys: str) -> list:
+    return [event[key] for key in keys]
+
+
+@pytest.mark.parametrize(
+    ("name", "records"),
+    [
+        ("openat", [CWD, IN_WORK, path(1, "CREATE", "x", None)]),
+        ("unlink", [CWD, IN_WORK, path(1, "DELETE", "x", 40)]),
+        ("execve", ['EXECVE argc=1 a0="x"', CWD]),
+        ("clone", []),
+    ],
+)
+def test_a_failed_call_that_apparmor_brought_along(name, records):
+    denied = 'AVC apparmor="DENIED" operation="x" class="file" name="/x" pid=500 comm="x"'
+    assert run(syscall(1, name, denied, *records, success="no", exit=-13, a2=241, key="(null)")) == []
+
+
+def test_a_call_that_is_not_in_the_rules():
+    assert run(syscall(1, "unshare", "AVC x=1", key="(null)")) == []
+    [event] = run(syscall(1, "accept"))
+    assert pick(event, "event", "serial") == ["log.error", 1]
+
+
+def test_what_is_not_a_regular_file_is_not_truncated():
+    null = path(1, "NORMAL", "/dev/null", 5, stat.S_IFCHR | 0o666)
+    shell = syscall(1, "openat", CWD, folder(0, "PARENT", "/dev/", 1), null, a0="ffffff9c", a2=241)
+    unnamed = syscall(2, "openat", CWD, path(0, "NORMAL", "/tmp", 40), a0="ffffff9c", a2=410201)
+    only_the_path = syscall(3, "openat", CWD, path(0, "NORMAL", "/tmp/f", 41), a0="ffffff9c", a2=200200)
+    assert run(shell, unnamed, only_the_path) == []
+
+
+def test_truncation_through_a_symlink_to_another_directory():
+    """`echo x > work/log`, where `work/log` is a link to /tmp/real: the PARENT is /tmp, but the name is the link's."""
+    records = [CWD, folder(0, "PARENT", "work/", 13), path(1, "NORMAL", "work/log", 40)]
+    [event] = run(syscall(1, "openat", *records, a0="ffffff9c", a2=241))
+    assert pick(event, "path", "path_basis") == ["/home/agent/work/work/log", "text"]
+
+
+@pytest.mark.parametrize(
+    ("link", "record", "name"),
+    [
+        ("dir/", "tool", "tool"),  # ln -s tool dir/tool
+        ("abc/", "xyz/tool", "tool"),  # ln -s xyz/tool abc/tool
+        ("a/", "xxtool", None),  # ln -s xxtool a/tool, or a/xxtool
+        ("/home/agent/work", "tool", "tool"),  # ln -s tool tool
+    ],
+)
+def test_a_symlink_that_shares_the_record_of_its_target(link, record, name):
+    """The kernel does this if the names look alike to it. The target then has no record of its own."""
+    created = path(1, "CREATE", record, 40, stat.S_IFLNK | 0o777)
+    [event] = run(syscall(1, "symlink", CWD, folder(0, "PARENT", link, 16), created))
+    assert pick(event, "target", "name", "path") == [record, name, name and f"/home/agent/work/{name}"]
+
+
+def test_an_exchange_whose_second_create_was_merged():
+    """renameat2(a, p, b, p, RENAME_EXCHANGE) with both names at one address."""
+    records = [
+        CWD,
+        IN_WORK,
+        folder(1, "PARENT", None, 13),
+        path(2, "DELETE", None, 40),
+        path(3, "DELETE", "p", 41),
+        path(4, "CREATE", "p", 41),
+        folder(5, "PARENT", None, 13),
+    ]
+    there, back = run(syscall(1, "renameat2", *records))
+    keys = ("event", "inode", "from_parent_inode", "to_parent_inode", "to", "exchange")
+    assert pick(there, *keys) == ["file.rename", 40, 13, 16, "/home/agent/work/p", True]
+    assert pick(back, *keys, "from") == ["file.rename", 41, 16, 13, None, True, "/home/agent/work/p"]
+
+
+def rename(serial: int, *parents: str) -> list[bytes]:
+    names = [folder(2, "DELETE", "/tmp/a", 40), folder(3, "CREATE", "b", 40)]
+    return syscall(serial, "rename", CWD, *parents, *names)
+
+
+def test_the_parents_of_a_rename_are_checked_by_their_text():
+    new, old = IN_WORK, folder(1, "PARENT", "/tmp/", 13)
+    tree = [*TREE, [7, 0, 40, 13, "a"]]
+    [as_captured] = run(rename(1, new, old), tree=tree)
+    [other_order] = run(rename(1, old.replace("item=1", "item=0"), new.replace("item=0", "item=1")), tree=tree)
+    assert as_captured == other_order
+    assert pick(as_captured, "from", "to") == ["/tmp/a", "/home/agent/work/b"]
+    [neither] = run(rename(1, new, new), tree=tree)
+    assert pick(neither, "event", "from", "to", "from_name") == ["file.rename", None, None, "a"]
+
+
+def test_a_connect_during_which_the_process_was_killed():
+    address = "SOCKADDR saddr=02000050C0A801010000000000000000"
+    [event] = run(syscall(1, "connect", address, success=None, exit=None, key="es-net"))
+    assert pick(event, "addr", "port", "result") == ["192.168.1.1", 80, None]
+
+
+def test_error_names_are_those_of_linux():
+    assert [ERRNO[n - 1] for n in (1, 11, 13, 42, 101, 110, 111, 113, 115)] == (
+        "EPERM EAGAIN EACCES ENOMSG ENETUNREACH ETIMEDOUT ECONNREFUSED EHOSTUNREACH EINPROGRESS".split()
+    )
+
+
+# --- nothing is dropped without a trace -------------------------------------------------------------------------------
+
+
+def test_damaged_events_are_reported():
+    made = syscall(1, "openat", CWD, IN_WORK, path(1, "CREATE", "x", 40), a2=241)
+    without_syscall, without_path, without_parent = made[1:], [*made[:3], made[4]], [*made[:2], *made[3:]]
+    without_uid = [made[0].replace(b" uid=6100", b""), *made[1:]]
+    later = syscall(2, "unlink", CWD, IN_WORK, path(1, "DELETE", "y", 41))
+    without_inode = [*made[:3], made[3].replace(b"inode=40", b""), made[4]]
+    for damaged in (without_syscall, without_path, without_uid, without_inode):
+        *errors, last = run(damaged, later)
+        assert {(e["event"], e["serial"]) for e in errors} >= {("log.error", 1)}
+        assert {e["event"] for e in errors} == {"log.error"}
+        assert pick(last, "event", "path") == ["file.delete", "/home/agent/work/y"]
+    # Without its PARENT the file is still known.
+    error, created, _ = run(without_parent, later)
+    assert pick(error, "event", "serial", "error") == ["log.error", 1, "1 PATH records instead of 2"]
+    assert pick(created, "event", "path", "name", "inode") == ["file.create", None, "x", 40]
+
+
+def feed(converter: Converter, *events: list[bytes]) -> None:
+    assembler = Assembler(parse_line(events[0][0]).serial)
+    for line in (line for event in events for line in event):
+        for ev in assembler.feed(parse_line(line)):
+            converter.feed(ev)
+
+
+def test_an_error_in_the_index_costs_a_path_but_no_event(monkeypatch):
+    index = DirIndex.load(TREE)
+    give = index._give
+
+    def broken():
+        if index._held[0].serial == 2:
+            index._held.popleft()
+            raise ZeroDivisionError("a bug")
+        give()
+
+    monkeypatch.setattr(index, "_give", broken)
+    out: list[Out] = []
+    converter = Converter(out.append, index)
+    feed(converter, *(syscall(n, "unlink", CWD, IN_WORK, path(1, "DELETE", f"f{n}", 40 + n)) for n in (1, 2, 3)))
+    converter.close()
+    deleted = {e["serial"]: e["path"] for e in map(plain, out) if e["event"] == "file.delete"}
+    assert deleted == {1: "/home/agent/work/f1", 2: None, 3: "/home/agent/work/f3"}
+    assert converter.errors == sum(o.event == "log.error" for o in out) == 2
+
+
+def test_an_error_while_a_version_is_read_costs_only_the_version():
+    def broken(*_):
+        raise OSError("a bug")
+
+    events = run(package_json(1, 40, ms=0), tree=MODULES, find_version=broken)
+    assert [e["event"] for e in events] == ["log.error", "file.create", "package.installed"]
+    assert pick(events[2], "name", "version") == ["left-pad", None]
+
+
+def test_a_directory_that_comes_too_late_is_an_error():
+    out: list[Out] = []
+    converter = Converter(out.append, DirIndex.load(TREE))
+    late = syscall(1, "mkdir", CWD, IN_WORK, folder(1, "CREATE", "d", 40))
+    feed(converter, syscall(2, "unlink", CWD, folder(0, "PARENT", "d/", 40), path(1, "DELETE", "d/f", 41), ms=1000))
+    converter.tick(T0 + 70_000)
+    assert [plain(o)["path"] for o in out] == [None]
+    feed(converter, late)
+    assert [o.event for o in out] == ["file.delete", "log.error"]
+    assert converter.errors == 1
+
+
+def test_an_error_of_the_log_passes_through():
+    def full(_out):
+        raise OSError("no space left")
+
+    converter = Converter(full, DirIndex.load(TREE))
+    with pytest.raises(OSError, match="no space left"):
+        feed(converter, syscall(1, "exit_group", key="es-proc", success=None, exit=None))
+    converter = Converter(full, DirIndex.load(TREE))
+    feed(converter, syscall(1, "unlink", CWD, IN_WORK, path(1, "DELETE", "y", 41)))
+    with pytest.raises(OSError, match="no space left"):
+        converter.tick(T0 + 70_000)
+
+
+# --- packages ---------------------------------------------------------------------------------------------------------
+
+
+def program(serial: int, pid: int, *argv: str, ms: int = 0, ppid: int = 1) -> list[bytes]:
+    arguments = " ".join(f'a{n}="{arg}"' for n, arg in enumerate(argv))
+    return syscall(serial, "execve", f"EXECVE argc={len(argv)} {arguments}", CWD, ms=ms, pid=pid, ppid=ppid, items=0)
+
+
+def end(serial: int, pid: int, ms: int = 0, ppid: int = 1) -> list[bytes]:
+    return syscall(serial, "exit_group", ms=ms, pid=pid, ppid=ppid, key="es-proc", success=None, exit=None)
+
+
+MODULES = [*TREE, [7, 0, 30, 16, "node_modules"], [7, 0, 31, 30, "left-pad"]]
+
+
+def package_json(serial: int, inode: int, ms: int, pid: int = 500) -> list[bytes]:
+    parent = folder(0, "PARENT", "node_modules/left-pad/", 31)
+    created = path(1, "CREATE", "node_modules/left-pad/package.json", inode)
+    return syscall(serial, "openat", CWD, parent, created, ms=ms, pid=pid, a0="ffffff9c", a2=241)
+
+
+def test_npm_versions_are_read_when_the_manager_ends():
+    """The paths are known for certain only 65 s later. By then another version can be there."""
+    asked = []
+    out: list[Out] = []
+
+    def find_version(serial, name, key):
+        asked.append((serial, name, key, len([o for o in out if o.event == "proc.exit"])))
+        return f"1.0.{serial}"
+
+    converter = Converter(out.append, DirIndex.load(MODULES), find_version)
+    feed(
+        converter,
+        program(1, 500, "npm", "install", "left-pad"),
+        package_json(2, 40, ms=100),
+        end(3, 500, ms=5_000),
+        syscall(4, "unlink", CWD, folder(0, "PARENT", "/x/", 30), folder(1, "DELETE", "/x/left-pad", 31), ms=6_000),
+        program(5, 501, "/usr/bin/npm", "install", "left-pad", ms=7_000),
+        syscall(6, "mkdir", CWD, folder(0, "PARENT", "/x/", 30), folder(1, "CREATE", "/x/left-pad", 31), ms=8_000),
+        package_json(7, 41, ms=8_100, pid=501),
+        program(8, 501, "/usr/bin/sleep", "99", ms=8_200),
+        end(9, 502, ms=39_000),
+    )
+    name = "/home/agent/work/node_modules/left-pad/package.json"
+    assert asked == [(2, name, (7, 0, 40), 0), (7, name, (7, 0, 41), 1)]
+    converter.close()
+    installed = [o.data for o in out if o.event == "package.installed"]
+    assert [(d["version"], d["manager"], d["manager_pid"], d["serial"]) for d in installed] == [
+        ("1.0.2", "npm", 500, 2),
+        ("1.0.7", "npm", 501, 7),  # although the process is `sleep` by now
+    ]
+    assert [o.data["status"] for o in out if o.event == "package.command"] == [0, None]
+
+
+def test_a_version_is_read_after_30_seconds_without_a_manager():
+    asked = []
+    converter = Converter(lambda out: None, DirIndex.load(MODULES), lambda serial, *_: asked.append(serial))
+    converter.tick(T0)
+    feed(converter, package_json(2, 40, ms=100))  # still empty
+    converter.tick(T0 + 30_099)
+    assert asked == []
+    converter.tick(T0 + 30_100)
+    assert asked == [2]
+
+
+def test_python_package_in_a_directory_that_is_not_utf8():
+    tree = [
+        *TREE,
+        [7, 0, 30, 16, os.fsdecode(b"\xff")],
+        [7, 0, 31, 30, "site-packages"],
+        [7, 0, 32, 31, "a-1.dist-info"],
+    ]
+    created = [folder(0, "PARENT", "a-1.dist-info/", 32), path(1, "CREATE", "a-1.dist-info/METADATA", 40)]
+    install = syscall(2, "openat", CWD, *created, a2=241, ms=5)
+    *_, installed, command = run(program(1, 500, "pip", "install", "a"), install, tree=tree)
+    where = base64.b64encode(b"/home/agent/work/\xff/site-packages/a-1.dist-info").decode()
+    assert pick(installed, "name", "version", "manager", "path") == ["a", "1", "pip", {"b64": where}]
+    assert pick(command, "event", "action", "status") == ["package.command", "install", None]

@@ -16,7 +16,7 @@ LOST_MS = 90_000
 # Records without a SYSCALL record may still belong to a system call that is running.
 NO_SYSCALL_MS = 2_000
 MAX_WAITING = 50_000
-MAX_BEHIND = 500_000  # events that wait behind an unfinished one
+MAX_BEHIND = 200_000  # events that wait behind an unfinished one
 MAX_GAPS = 100
 
 _LINE = re.compile(rb"type=([A-Z0-9_\[\]]+) msg=audit\(([0-9]{1,12})\.([0-9]{3}):([0-9]{1,10})\): ?(.*)", re.DOTALL)

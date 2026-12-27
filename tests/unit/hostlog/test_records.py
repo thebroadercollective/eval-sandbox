@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from eval_sandbox.hostlog import records
 from eval_sandbox.hostlog.records import (
     Assembler,
     PathItem,
@@ -407,6 +408,22 @@ def test_too_many_waiting_events_end_the_wait():
     assert feed(assembler, singles[:-1]) == []
     assert len(assembler.feed(singles[-1])) == 50_000
     assert assembler.gaps == [(1, 1)]
+
+
+def test_too_many_events_behind_an_unfinished_one_end_the_wait(monkeypatch):
+    monkeypatch.setattr(records, "MAX_BEHIND", 1_000)
+    assembler = Assembler(1)
+    feed(assembler, [rec("SYSCALL", serial=1), rec("CWD", serial=1)])
+    behind = [rec("SECCOMP", serial=serial) for serial in range(2, 1_003)]
+    assert feed(assembler, behind[:-1]) == []
+    assert assembler.waiting == 1_001
+    events = assembler.feed(behind[-1])
+    assert [event.serial for event in events] == list(range(1, 1_003))
+    assert (events[0].complete, assembler.partial, assembler.missing, assembler.waiting) == (False, 1, 0, 0)
+    # The rest of it is not lost either.
+    assert summary(feed(assembler, [rec("PATH", serial=1), rec("PROCTITLE", serial=1)])) == (
+        [(1, ["PATH", "PROCTITLE"], True)]
+    )
 
 
 def test_only_a_hundred_gaps_are_kept():

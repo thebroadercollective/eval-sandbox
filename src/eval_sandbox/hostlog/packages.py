@@ -239,7 +239,7 @@ class PackageDetector:
 
     def _read_npm(self, directory: str) -> None:
         pending = self._pending.pop(directory)
-        self._npm(directory, pending, _version(self._read(pending.file)))
+        self._npm(directory, pending, package_version(self._read(pending.file)))
 
     def _npm(self, directory: str, p: _Pending, version: str | None) -> None:
         source = None if version is None else "package.json"
@@ -283,7 +283,7 @@ class PackageDetector:
         return True
 
 
-def _version(content: bytes | None) -> str | None:
+def package_version(content: bytes | None) -> str | None:
     if content is None:
         return None
     try:
