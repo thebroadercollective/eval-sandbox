@@ -1,7 +1,7 @@
 # Spike results
 
 Run 2026-12-26 on the test VM: Ubuntu 24.04.5 amd64, kernel 6.8.0-163, nftables 1.0.9, auditd 3.1.2, systemd 255, Python 3.12.3,
-mitmproxy 12.3.2 from PyPI. These answer most of the "prove first" list in `docs/design.md` section 12.
+mitmproxy 12.3.2 from PyPI. The sections up to "Not shown yet" are experiments from before the code, the later ones tests of the finished code.
 
 ## Network: works as designed
 
@@ -115,10 +115,13 @@ Run with the exact audit rules, agent unit and recorder program of `4-telemetry-
 - The final recorder program passes the kernel's check and records a typed `\x0a` correctly. 80,000 one-byte reads and a 20,017-byte command to dash
   were complete, 0 lost.
 
-## Not tested yet
+## Not shown yet
 
-The directory index under parallel `npm install` and `rm -rf`, boot order, and anything against real vLLM or a real LXC.
-Delivery timing of streamed chunks at the client was not measured, because curl buffered its output.
+- **The directory index under heavy parallel load fails.** In a load test with about 500,000 file events, 26 had a wrong path. This is being fixed; see `docs/status.md`.
+- Anything against real vLLM or a real LXC.
+
+Shown since: both volumes are mounted before auditd starts (`tests/vm/installer.py`, stage `reboot`), and a streamed body reaches the client piece by piece
+(`test_a_body_passes_piece_by_piece` in `tests/e2e/test_network.py`).
 
 ## SSH safety trial (finished code, 2026-12-27)
 

@@ -109,6 +109,9 @@ ip -br addr                    # the new card shows 10.66.0.2/24
 
 Give it no gateway (no `routes`) and no DNS servers. The VM's default route stays on the first card.
 
+A snapshot also holds the VM's hardware, so going back to one from before this step removes the card. To keep a clean
+snapshot with the card, go back to the clean one first, add the card, and take a new one.
+
 ## 3. Create a site container
 
 Copy this folder to the Proxmox host:
@@ -167,15 +170,8 @@ The script checks everything before it changes anything, refuses an id that is i
 files (it removes only its own temporary files). If it fails after creating the container, it keeps the container and
 prints how to look at it and how to remove it.
 
-At the end it prints a block for the VM's configuration. First test the container from the VM, **before** you add it
-(afterwards the VM's firewall lets only the sandbox's own proxy reach a site):
-
-```sh
-curl -H 'Host: docs.example.com' http://10.66.0.10/
-curl -k --resolve docs.example.com:443:10.66.0.10 https://docs.example.com/
-```
-
-Then add the block to `/etc/eval-sandbox/config.toml` on the VM and run `sudo eval-sandbox apply`:
+At the end it prints a block for the VM's configuration. Add it to `/etc/eval-sandbox/config.toml` on the VM and run
+`sudo eval-sandbox apply`:
 
 ```toml
 [[site]]
@@ -184,6 +180,16 @@ hosts   = ["*.example.org", "docs.example.com"]
 address = "10.66.0.10"
 ports   = [80, 443]
 ```
+
+Then test the container from the VM. Once the sandbox is installed, its firewall lets nobody but the user of the site proxy
+reach a site, not even `root`:
+
+```sh
+sudo -u es-sites curl -H 'Host: docs.example.com' http://10.66.0.10/
+sudo -u es-sites curl -k --resolve docs.example.com:443:10.66.0.10 https://docs.example.com/
+```
+
+`sudo eval-sandbox verify` also connects to every site.
 
 The container's certificate is self-signed, which is fine: the sandbox shows the agent its own certificate for each name
 and does not check the container's.

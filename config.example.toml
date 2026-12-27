@@ -4,7 +4,8 @@
 version = 1
 
 [admin]
-# Networks that may reach SSH on this VM. Include the address you connect from.
+# Networks that may reach SSH on this VM; nobody else can. Use the network you connect from, or an address reserved for
+# your computer: a single address from DHCP can change, and then you are locked out.
 ssh_from   = ["192.168.1.0/24"]
 # resolver   = "192.168.1.1"         # default: the one the VM uses at install time
 # ntp_server = "192.168.1.1"         # default: none, the VM keeps the host's clock

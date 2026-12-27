@@ -1,5 +1,8 @@
 # Plan 4: host telemetry, run lifecycle, end-to-end testing
 
+**Implemented.** The reference for the raw audit format (2.1), the run's steps (7.3), the events and the summary (8), and the probes and test runs (9). Section 11 is history.
+Overtaken by the code: arm64 (1), the directory index (3, see the docstring of `dirindex.py`), deleting raw logs (6.1), editing keys (6.6), and how a run in danger is ended (7.6). `contracts.md` has the rulings.
+
 Implements R8, R9, R10, the host half of R11, and the test strategy. Based on `docs/design.md`, `contracts.md` with its rulings,
 `spike-results.md`, and the interfaces in `1-installer.md`, `2-network.md` and `3-llm.md`. Where this plan differs from the design or
 the contracts, or fills a gap, the place is marked **[P1]**, **[P2]** … and listed in section 10.
@@ -494,8 +497,8 @@ is behind. Any `OSError` or `LogWriteError` on writing, `LogLost`, or an unexpec
 this service, so the run ends.
 
 `Stats` (also returned by `rebuild`): `events` by name, `missing_serials`, `gaps`, `partial_events`, `bad_lines`, `convert_errors`, `unresolved_paths`,
-`index_conflicts`, `kmsg_lost`, `lookups`, `lookups_failed`, `end_seen`, `auditd_restarted`, `first_serial`, `last_serial`, `copied_inodes`,
-`heartbeats_seen`, `input_lines`, `input_truncated`, `input_lost`. A `DAEMON_START` or `DAEMON_END` inside a run sets `auditd_restarted`.
+`index_conflicts`, `kmsg_lost`, `lookups`, `lookups_failed`, `end_seen`, `auditd_restarted`, `first_serial`, `last_serial`,
+`heartbeats_seen`, `input_lines`, `input_truncated`, `input_lost`, `files_not_read`. Names and versions that were looked up in the agent's directories are saved in `lookups.log`, for `rebuild`. A `DAEMON_START` or `DAEMON_END` inside a run sets `auditd_restarted`.
 
 ```python
 def rebuild(run_dir: Path, audit_dir: Path = AUDIT_DIR) -> Stats
@@ -532,8 +535,8 @@ def parse_packet(text: str) -> tuple[str, dict] | None  # event name, data
   read. Clock lines are accepted only with facility 1 and the exact prefix.
 - `KEY=VALUE` tokens up to the first `[` (an ICMP error quotes another packet): `SRC DST LEN PROTO SPT DPT TYPE CODE`, and the bare TCP flags.
 - `EPIPE` from a read means the ring buffer overtook us: add the jump in `seq` to `kmsg_lost`.
-- For a line younger than 2 s, ask `portowner.lookup(proto, (src, sport), (dst, dport))` for TCP and UDP. For older lines, for ICMP, and for
-  `es-host-agent`, `pid` is `null`.
+- For a UDP line younger than 2 s, ask `portowner.lookup(proto, (src, sport), (dst, dport))`. For older lines, for ICMP, and for `es-host-agent`,
+  `pid` is `null`. For TCP too: the refused socket no longer exists, and `net.connect` names the process.
 - Log lines are rate-limited by the firewall; the counters are not. The summary shows both.
 
 ### 6.5 Loss accounting
@@ -818,7 +821,6 @@ systemd-run --quiet --collect --wait --pipe --service-type=exec --expand-environ
   --setenv=SSL_CERT_FILE=<CA_BUNDLE>  --setenv=REQUESTS_CA_BUNDLE=<CA_BUNDLE>
   --setenv=NODE_EXTRA_CA_CERTS=<CA_BUNDLE>  --setenv=PIP_CERT=<CA_BUNDLE>
   --setenv=npm_config_audit=false  --setenv=npm_config_update_notifier=false
-  --setenv=<name>=<value>                                    one for each entry of the harness's env, last
   -p BindsTo=eval-supervisor.service nftables.service auditd.service eval-netns.service eval-portowner.service
              eval-hostlog.service eval-shellinput.service <services>
   -p After=<the same list>
@@ -831,13 +833,16 @@ systemd-run --quiet --collect --wait --pipe --service-type=exec --expand-environ
   -p ProtectProc=invisible  -p RemoveIPC=yes  -p UMask=0022
   -p NoNewPrivileges=yes  -p CapabilityBoundingSet=  -p AmbientCapabilities=
   -p RestrictSUIDSGID=yes  -p RestrictNamespaces=yes  -p SystemCallArchitectures=native
+  -p SystemCallFilter=~@keyring  -p SystemCallErrorNumber=EPERM
   -p RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
   -p LimitCORE=0  -p LimitNOFILE=8192  -p TasksMax=4096
   -p MemoryMax=<memory_max>  -p MemorySwapMax=0  -p OOMPolicy=continue  -p OOMScoreAdjust=500
   -p RuntimeMaxSec=<seconds>  -p KillMode=control-group  -p TimeoutStopSec=10
   -p ExecStopPost=:+/bin/sh -c 'echo "$SERVICE_RESULT $EXIT_CODE $EXIT_STATUS" > /var/log/eval-sandbox/<run>/agent-exit'
-  -- <command> <args>
+  -- /usr/bin/env <name>=<value>... <command> <args>
 ```
+
+The harness's own `env` is given to `/usr/bin/env` only. In the unit's environment, `ExecStopPost` would see it, and that runs as root.
 
 `<A>` is `/var/lib/eval-sandbox/agent`. This is a Python list given to `subprocess.Popen`: each `--…` and each value after `-p` is one element, so nothing is quoted for a shell. It is the one external command that
 does not go through `system.run`, because it runs for the whole time.
@@ -913,14 +918,14 @@ does it.
 | `proc.exit` | process | `status` 0–255, or null if a signal ended it, `signal` or null, `ppid`, `exe`, `serial` |
 | `proc.blocked` | process | `reason` `seccomp`/`io_uring`/`32bit`, `syscall` name or number, `arch`, `signal`, `result`, `code`, `exe`, `serial` |
 | `proc.seccomp` | process | a filter of the agent's own reported a call and let it through: `action` `log`, otherwise as `proc.blocked` |
-| `shell.input` | reading process | `text`; `truncated`: the recorded text stops before the line does; `end`: `newline`, `return`, `exit`, `cut` (goes on in the next event of this process, or data is missing) or `limit` (nothing more is recorded); `raw`: only if editing keys changed the text; `unresolved`: only if keys remain that could not be applied |
+| `shell.input` | reading process | `text`; `truncated`: the recorded text stops before the line does; `end`: `newline`, `return`, `exit`, `cut` (goes on in the next event of this process, or data is missing) or `limit` (nothing more is recorded); `unresolved`: only if the text has control characters other than tab, such as editing keys. The text is always as it was typed |
 | `file.create` | process | `path` or null, `name`, `kind` `file`/`dir`/`symlink`/`fifo`/`socket`/`device`, `mode`, `inode`, `dev`, `parent_inode`, `target` for symlinks, `syscall`, `serial` |
 | `file.delete` | process | the same without `mode` and `target`; `syscall` is `rename…` for an overwritten file |
 | `file.rename` | process | `from`, `to` (paths or null), `from_name`, `to_name`, `from_parent_inode`, `to_parent_inode`, `kind`, `inode`, `dev`, `exchange`, `syscall`, `serial` |
 | `file.truncate` | process | `path` or null, `path_basis` `index`/`text`, `name`, `inode`, `dev`, `syscall`, `serial` |
 | `net.connect` | process | `family`, `addr`, `port` or `path`, `result` `ok` or errno name, `serial` |
-| `net.denied` | from port owner | `where` `agent`/`host`, `reason` `rule`/`connection_cap`, `proto`, `src`, `sport`, `dst`, `dport`, `length`, `flags`, `icmp_type`, `icmp_code`. `conn` set, for example `tcp:10.200.0.2:35980>192.168.1.1:80#1` |
-| `net.dns_redirected` | from port owner | the packet fields of `net.denied`, with the server the agent chose as `dst` |
+| `net.denied` | UDP: from port owner, else null | `where` `agent`/`host`, `reason` `rule`/`connection_cap`, `proto`, `src`, `sport`, `dst`, `dport`, `length`, `flags`, `icmp_type`, `icmp_code`. `conn` set, for example `tcp:10.200.0.2:35980>192.168.1.1:80#1` |
+| `net.dns_redirected` | the same | the packet fields of `net.denied`, with the server the agent chose as `dst` |
 | `package.command` | manager | `manager`, `action` (first argument that is not an option), `argv` (about 8 KB; `argv_truncated` if there is more), `cwd`, `status`, `signal`, `ended`, `serial` |
 | `package.installed` | writer | `ecosystem`, `name`, `version`, `version_source` `directory`/`package.json`/null, `path`, `state`, `manager`, `manager_pid` or null, `serial` |
 | `log.error` | – | `serial`, `error` |
@@ -930,6 +935,7 @@ does it.
 | Event | `data` |
 |---|---|
 | `run.start` | `harness`, `command`, `tty`, `model`, `workdir`, `max_runtime_s`, `boot_id`, `kernel`, `version`, `config_sha256` |
+| `run.mark` | `lost`, `counters`: what the kernel had counted before the run |
 | `run.ready` | `services`, `endpoints` |
 | `run.agent_start` | – |
 | `run.warning` | `code`, `message` |
@@ -946,8 +952,8 @@ does it.
  "ended_by": "exit", "exit": {"result": "success", "code": "exited", "status": "0"},
  "started": "…", "agent_started": "…", "agent_ended": "…", "finished": "…",
  "audit": {"lost": 0, "missing_serials": 0, "gaps": [], "partial_events": 0, "bad_lines": 0, "convert_errors": 0,
-           "heartbeats_sent": 12, "heartbeats_seen": 12, "end_marker": true, "first_serial": 88100, "last_serial": 128426},
- "paths": {"unresolved": 0, "index_conflicts": 0},
+           "heartbeats_sent": 12, "heartbeats_seen": 12, "end_marker": true, "first_serial": 88100, "last_serial": 128426, "raw_log": null},
+ "paths": {"unresolved": 0, "index_conflicts": 0, "not_looked_up": 0},
  "shell_input": {"lines": 14, "truncated": 0, "lost_events": 0},
  "events": {"host": {"proc.exec": 41}, "dns": {}, "net": {}, "llm": {}},
  "without_pid": {"net.denied": 1, "conn.open": 0, "dns.query": 0, "llm.request": 0},
@@ -960,12 +966,14 @@ does it.
 ```
 
 **`complete` means the logs are known to be whole, not that the agent succeeded** **[P15]**. A harness that fails, a time limit and `stop` can all be complete. `ended_by`: `exit`, `stop`, `max_runtime`, `log_space`, `service_failed`,
-`audit_stalled`, `start_failed`, `shutdown`, `interrupted`.
+`audit_stalled`, `output_failed`, `supervisor_error`, `start_failed`, `shutdown`, `interrupted`.
 
 | Field | Content |
 |---|---|
 | `reasons` | codes from 6.5 and 7.3; `proxy_fatal` if a `proxy.fatal` event exists; `dns_dropped` if `dns.stop` has `dropped` above 0 or is missing |
 | `warnings` | `shell_input_lost`, `endpoint_version`, `old_update`, `workdir_skipped`, `agent_on_host` |
+| `audit.raw_log` | where the raw audit log was kept and why, if `host.jsonl` could not be completed |
+| `paths.not_looked_up` | questions about the agent's directories that were not answered, because their 30 seconds for each run were used up |
 | `packets` | differences of **all** counters from `firewall.counters()`; four are shown |
 | `without_pid` | events whose `pid` is null and that have no `pids` |
 | `partial_bodies` | `net-bodies/partial-*` and `llm-bodies/*.part`: bodies that were open when the run ended. Normal after a time limit or `stop`; no reason for `incomplete` |
@@ -1092,7 +1100,7 @@ errno is not logged. For these the result is checked and **no record is expected
 | `tree` 3 levels, `rm -rf` from another cwd | every delete with its full path |
 | `four-roots` one file in each root | agent paths, not host paths |
 | `input-pipe` one `bash` and one `dash` on a pipe: three commands, a heredoc, a 3,000-character line, `printf '\x0a'` typed literally | one `shell.input` per line with the shell's `pid`, text identical; `proc.exec` of what it starts |
-| `input-terminal` `bash` with line editing on a pseudo-terminal: a command with two backspaces, one with a pasted block, one with an arrow key | text after editing, with `raw`; for the arrow key `unresolved` |
+| `input-terminal` `bash` with line editing on a pseudo-terminal: a command with two backspaces, one with a pasted block, one with an arrow key | the keys as typed, with `unresolved` where they include editing keys |
 | `input-program` a script piped into `python3 -`; a renamed copy of `bash`; 100 KB into `cat` | the script's lines; the renamed shell's lines; `end: "limit"` for `cat` |
 | `input-unfinished` a line without an end, then the shell is killed | `shell.input` with `end: "exit"` |
 | `exec-direct` a program started without any shell | `proc.exec` only |

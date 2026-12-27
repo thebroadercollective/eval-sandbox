@@ -1,5 +1,8 @@
 # Plan 2: network services
 
+**Implemented**, and corrected since. The reference for the port owner, DNS, proxies, registry policy and events (3 to 8). For
+9.1 and 9.2, `1-installer.md` is more exact. The assumptions in 11 were tested: see `spike-results.md`. 12 is history.
+
 Covers the agent namespace, `portowner.py`, `dns.py`, the `proxy/` package, and `proxmox/`. Requirements: R4, R5, R6,
 R7, R10, R11 (network side). `docs/design.md` and `docs/plan/contracts.md` are the parents of this file; where this plan
 proposes a change to either, it says so in section 11 and nowhere else.
@@ -41,7 +44,8 @@ status at once (`os._exit(70)`). The port closes, `BindsTo=` stops the agent, an
 
 ## 2. Agent namespace: `eval-netns.service`
 
-Plan 1 ships this text as a template. It contains nothing configurable.
+Plan 1 ships this text as a template. It contains nothing configurable. As built, the unit is also bound to
+`eval-supervisor.service`, and first checks that our firewall rules are loaded.
 
 ```ini
 [Unit]
@@ -98,8 +102,8 @@ class Owner:
     pids: tuple[int, ...]             # every process that can be the one
 
 def lookup(proto: str, src: tuple[str, int], dst: tuple[str, int], timeout: float = 0.05) -> Owner
-async def alookup(proto: str, src: tuple[str, int], dst: tuple[str, int], timeout: float = 0.05) -> Owner
-async def alookup_many(lookups: Sequence[Lookup], timeout: float = 0.05) -> list[Owner]      # Lookup = (proto, src, dst)
+async def alookup(proto: str, src: tuple[str, int], dst: tuple[str, int], timeout: float = 0.2) -> Owner
+async def alookup_many(lookups: Sequence[Lookup], timeout: float = 0.2) -> list[Owner]      # Lookup = (proto, src, dst)
 ```
 
 One connection per request, one JSON line each way. A request holds 1 to 256 lookups, which share one search:
@@ -816,8 +820,8 @@ Element lists come from the same functions that build the JSON files, so they ca
    3. `ip daddr . tcp dport @sites`: `redirect to :8081`. Elements: every `(addr, port)` in `proxy.json`.
    4. `ip daddr . tcp dport @registries`: `redirect to :8082`. Elements: every `(addr, port)` in `registry.json`. Set
       empty when registries are off.
-2. `prerouting`, type filter, priority `dstnat + 10`: the `ct count` cap, accept `tcp dport 8100` to `10.200.0.1` and
-   `ct status dnat`, then log, count and reject **[spike]**. Ports 5300, 8081 and 8082 addressed directly must be
+2. `prerouting`, type filter, priority `dstnat + 10`: accept `tcp dport 8100` to `10.200.0.1` and `ct status dnat`, up to
+   a rate and the `ct count` cap, then log, count and reject **[spike]**. Ports 5300, 8081 and 8082 addressed directly must be
    rejected here.
 3. `input`: accept `iifname "agt0"` only with `ct status dnat` or TCP port 8100.
 4. `output`: the rules for uids 6101 to 6104 must come **before** `oifname "lo" accept` and end with `meta skuid {

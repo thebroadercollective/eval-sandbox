@@ -1,5 +1,8 @@
 # Plan 1: installer and configuration
 
+**Implemented**, and run on the VM (`spike-results.md`). Still the reference for the ruleset and its reasons (1), configuration rules and messages (3.4), and what happens after an interruption (4).
+Overtaken by the code: the units of hostlog, shellinput and supervisor (2.3), the trial script and which logins count (4.4, see `sshguard.py`), the setup command (4.6, see `harness.py`), the tasks (5). The rulings in `contracts.md` win.
+
 Covers `install.sh`, the shared base modules, configuration, rendering, the complete firewall, all unit templates, users, volumes, CA, hardening,
 the online window, the SSH safety check, harness installation, `apply`, `update`, and the dependency lock. Requirements: R1, R2, and the
 configuration side of R3 to R11.
@@ -291,7 +294,7 @@ Files in `src/eval_sandbox/templates/`. Placeholders are `@@{name}`, because nft
 | `/etc/tmpfiles.d/eval-sandbox.conf` | 0644 root | `tmpfiles.conf` | `systemd-tmpfiles --create <file>` |
 | `/etc/audit/auditd.conf` | 0640 root | `auditd.conf` | `systemctl restart auditd` |
 | `/etc/systemd/system/auditd.service.d/eval-sandbox.conf` | 0644 root | `auditd-dropin.conf` | restart auditd |
-| `/etc/audit/rules.d/50-eval-sandbox.rules` | 0640 root | `audit.rules`, **text from plan 4** | `augenrules --load` |
+| `/etc/audit/rules.d/50-eval-sandbox.rules` | 0640 root | `hostlog.rules.render_rules` | `augenrules --load` |
 | `/etc/systemd/resolved.conf.d/eval-sandbox.conf` | 0644 root | `resolved.conf` | restart `systemd-resolved` |
 | `/etc/systemd/timesyncd.conf.d/eval-sandbox.conf` | 0644 root | `timesyncd.conf`, only with `ntp_server` | restart `systemd-timesyncd` |
 | `/etc/apt/apt.conf.d/99eval-sandbox` | 0644 root | `apt.conf` | none |
@@ -303,7 +306,7 @@ Files in `src/eval_sandbox/templates/`. Placeholders are `@@{name}`, because nft
 | `G/dns.json` | 0640 `es-dns` | `render_dns` | none |
 | `G/proxy.json` | 0640 `es-sites` | `render_proxy` | none |
 | `G/registry.json` | 0640 `es-registry` | `render_registry` | none |
-| `G/hostlog.json`, `G/supervisor.json` | 0600 root | `render_hostlog`, `render_supervisor` | none |
+| `G/supervisor.json` | 0600 root | `render_supervisor` | none |
 
 `eval-registry.service`, `registry-resolv.conf` and `registry.json` exist only with a registry enabled. A file that the last `apply` wrote and the
 new config no longer needs is deleted.
@@ -870,7 +873,7 @@ Bash, `set -euo pipefail`, about 90 lines.
 
 | # | Step | Already done when | If it fails or is interrupted |
 |---|---|---|---|
-| 1 | Root; `/etc/os-release` says `ubuntu` and `24.04`; `x86_64` (warn on others) | | nothing changed |
+| 1 | Root; `/etc/os-release` says `ubuntu` and `24.04`; `x86_64` | | nothing changed |
 | 2 | Refuse if `eval-supervisor.service` or `eval-agent.service` is active | | nothing changed |
 | 3 | Choose the config: `CONFIG`, else the existing `/etc/eval-sandbox/config.toml`, else none. Validate it with the package in the source tree (`python3 -c` with `sys.path`) | | exit 2 with all problems, before the long upgrade |
 | 4 | If table `inet eval_sandbox` is live, open the window with the commands of 1.6; `trap` closes it on exit | | the timeout closes it |
@@ -1006,7 +1009,8 @@ to the old state.
    settings are back, nothing was changed permanently`. On Ctrl-C, a signal, or a failing command in steps 3 to 6, run `revert.sh` at once and stop the
    timer.
 
-`revert.sh`, plain `sh`, using nothing of ours:
+`revert.sh`, plain `sh`, using nothing of ours. As built (`sshguard.revert_script`) it can run twice, and calls `systemctl reset-failed ssh.service` before the restart: without
+that, the sixth start within ten seconds is refused, and nobody can log in until a reboot.
 
 ```sh
 #!/bin/sh
@@ -1180,7 +1184,7 @@ no answer fails the test. A `root` fixture redirects the path constants to a tem
 | Apply, update | order; window opened only when needed and always closed, also after an exception; stale files deleted; `live_problems` one by one |
 | Packaging | versions in `requirements.lock` equal those in `pyproject.toml`; every entry has a hash; the window mark, table name, paths and package list in `install.sh` equal `constants.py`; no `autoremove` anywhere |
 
-### 6.2 Only on the VM (`tests/vm/installer.sh`)
+### 6.2 Only on the VM (`tests/vm/installer.py`, and `sshguard.py` for 3 to 5)
 
 Driven from macOS over SSH, because 3 to 5 need a second connection. Starts from the snapshot `eval-clean-8g`.
 

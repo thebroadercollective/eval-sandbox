@@ -29,6 +29,8 @@ allowed communication channels.
   off by default and routed through the non-LLM choke point. All package
   installs by the agent must be logged.
 
+`design.md` section 15 lists the code and the tests for each of them.
+
 Environment facts given by the owner (2026-12-26):
 
 - The model endpoints are one or more vLLM servers on the owner's local network.

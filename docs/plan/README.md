@@ -1,5 +1,8 @@
 # Implementation plan
 
+The plans have been carried out; `../status.md` says what is left. They remain the reference for formats, limits and rules. The order of work below is a record: its task names (I1, N5, T12) appear in
+the plans, the reviews and the commits.
+
 | File | Content |
 |---|---|
 | `contracts.md` | shared interfaces and the coordinator's rulings. **Wins over the four plans** |
@@ -26,6 +29,8 @@ the tasks it needs are merged, not when the whole stage before it is done.
 The VM serves one task at a time and starts from the snapshot `eval-clean-8g`.
 
 ## Rules for implementers
+
+They still hold for any change.
 
 1. Read `contracts.md` first, then your task's plan, then the findings in `docs/research/plan-review.md` that name your task. The order of authority is: `contracts.md`, plan
    review, plan, `docs/design.md`.
