@@ -127,7 +127,7 @@ def _detail(event: str, data: dict, conn: str | None) -> str:
         case "proc.exec" | "package.command":
             return shlex.join(map(_text, data["argv"]))
         case "shell.input":
-            return f"< {_text(data['text'])}" + (" [cut]" if data["truncated"] else "")
+            return _words(data.get("exe"), "<", data["text"]) + (" [cut]" if data["truncated"] else "")
         case "proc.fork":
             return f"-> {_text(data['child'])}"
         case "proc.exit":
@@ -150,7 +150,9 @@ def _detail(event: str, data: dict, conn: str | None) -> str:
             return _words(data["qname"], data["qtype"], "->", data["rcode"], *data["answers"])
         case "http.request":
             refused = f" REFUSED {_text(data['refused'])}" if data["refused"] is not None else ""
-            return f"#{data['flow']} {_words(data['method'], data['url'])}{refused}"
+            # The agent chooses the name in the URL. The site is where the request really went.
+            site = f" -> {_text(data['site'])}" if data.get("site") is not None else ""
+            return f"#{data['flow']} {_words(data['method'], data['url'])}{site}{refused}"
         case "http.response":
             return f"#{data['flow']} {_text(data['status'])}"
         case "http.end":

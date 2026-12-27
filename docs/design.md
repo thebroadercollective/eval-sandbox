@@ -217,7 +217,8 @@ The raw audit log is kept with the run as ground truth.
 
 **Paths.** Audit logs the wrong parent path for calls that use a directory descriptor, which is how `rm -rf` works. The
 parent's inode number is right, so the converter keeps an index of agent-writable directories by inode. A call can reach the
-log up to a minute after it was made, so file events are held for 65 seconds before their paths are settled. An unresolved path
+log long after it was made, so file events are held for 65 seconds before their paths are settled, and the order of two calls
+counts only where the log proves it (`docs/plan/4-telemetry-runs.md`, section 3). An unresolved path
 is recorded as `null` with its inode and name, never guessed. So is a path of more than 4 KiB or 256 levels, with which an
 agent could fill the log volume.
 
@@ -462,13 +463,14 @@ the config instead.
 - **`tests/e2e`** runs on the owner's VM, driven from macOS over SSH, with a stub model and stub sites in another namespace. The
   final acceptance uses real vLLM, a real LXC and an agent that nobody here wrote.
 
-**Shown on the VM** (`docs/plan/spike-results.md`): the assumptions behind this design, and with the finished code the installer, the SSH
-trial and the network part except the gateway's memory limit, including packages from the real PyPI and npm. `docs/research/code-review.md` has the attacks on the code.
+**Shown on the VM** (`docs/plan/spike-results.md`): the assumptions behind this design, and with the finished code the installer, the SSH trial, the network
+part with packages from the real PyPI and npm, attacks from inside, failures of each component, real fake-site containers, and an acceptance with a real
+model server and agents that nobody here wrote. `docs/research/code-review.md` has the attacks on the code.
 
 **Still open** (`docs/status.md`):
-- The directory index under heavy parallel load. 26 of about 500,000 file events in a load test had a wrong path. That is being fixed;
-  where the log leaves a path open, it must be `null`.
-- The runs, attacks and failure cases of `tests/e2e` with the finished code, and the final acceptance.
+- The directory index under heavy parallel load, on the VM. Its first version gave up to 54 wrong paths in 500,000 file events. The present
+  one gave none for the same five recordings, converted again on the Mac.
+- What changed after those tests: the directory index and the two proxies. All of them are repeated once with the final code.
 
 ## 13. Accepted limits
 
@@ -499,9 +501,12 @@ trial and the network part except the gateway's memory limit, including packages
     which give their reason. Error pages name neither mitmproxy nor a private address.
 16. An agent can slow the model server for its other users, with many or expensive requests. Use a server of its own for evaluations if that matters.
 17. A harness's setup script runs without root, but it can reach services on the VM itself, such as SSH, and the internet while the online window is open.
-18. A file's path can be wrong, not only unknown, if one thread uses a directory while another thread renames or removes it, and the log shows no overlap. In simulations of programs that do
-    this all the time it happened to 0.3 % of the paths; programs that wait for their own calls had none among 10 million. Two files or directories of the same name that are
-    exchanged in one step (`RENAME_EXCHANGE`) are logged as a rename of the wrong one. Under heavy load on the VM, wrong paths were found that must not be there: see section 12.
+18. A file's path can be wrong, not only unknown, in two cases:
+    - Two files of the same name are exchanged in one step (`RENAME_EXCHANGE`). The kernel logs that as a rename of the wrong one. For directories the converter notices it, and the path is unknown.
+    - The change of a directory is logged later than events are held: 65 seconds, or less when more than 100,000 events wait. The run is then `incomplete`, and a `log.error` says why.
+
+    Where the log does not prove the order of two calls, the path is `null`. That is rare in ordinary use: 1 of 166,000 paths in twelve acceptance runs. It is common only if processes
+    or threads rename and remove the same directories all the time, and do not name them by an absolute path.
 19. Commands that a shell reads from anywhere but its standard input are not recorded as text: `bash script.sh`, `bash <(curl ...)`, a named pipe, an environment variable that a
     command evaluates, or what is typed into zsh on a terminal, which reads its keys from another descriptor. The programs they start, the files they touch and their connections are logged, and what `curl` fetched is in the proxy's log.
 20. Debuggers and tracers (`gdb`, `strace`, LeakSanitizer) do not work for the agent: with `ptrace` it could falsify the logged arguments of its programs.
@@ -513,6 +518,8 @@ trial and the network part except the gateway's memory limit, including packages
 25. Fake-site containers on one bridge are not isolated from each other, and one can answer in the place of another. The log names the address of a site, not the container that answered.
     A site that is meant to be attacked needs a bridge of its own (`proxmox/README.md`).
 26. If a site sends an interim answer (`103 Early Hints`) before the real one, mitmproxy takes it for the final one and the request fails. Web servers do not send it unless told to.
+27. If two processes hold the same socket, and the one that sends on it has put its descriptor into the queue of a Unix socket and closed it, only the other one is found, and the request is logged
+    under that one. `conn.open` and `net.connect` name the process that opened the connection.
 
 ## 14. Review outcome
 

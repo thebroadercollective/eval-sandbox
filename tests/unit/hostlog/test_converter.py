@@ -2,6 +2,7 @@
 the captures do not have."""
 
 import base64
+import gc
 import json
 import os
 import stat
@@ -11,9 +12,10 @@ from pathlib import Path
 import pytest
 
 from eval_sandbox.events import _encode_bytes
-from eval_sandbox.hostlog.converter import ERRNO, Converter, Out, convert
+from eval_sandbox.hostlog.converter import ERRNO, Converter, Out
 from eval_sandbox.hostlog.dirindex import DirIndex
 from eval_sandbox.hostlog.records import Assembler, fields, parse_line
+from tests.unit.hostlog.raw_log import convert
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CAPTURES = ["files", "renames", "processes", "connect", "parallel", "nofilter"]
@@ -33,9 +35,9 @@ def plain(out: Out) -> dict:
 # --- captured logs ----------------------------------------------------------------------------------------------------
 
 
-def load(name: str) -> tuple[dict, list[bytes], list]:
-    truth = json.loads((FIXTURES / f"audit-{name}.json").read_text())
-    lines = (FIXTURES / f"audit-{name}.log").read_bytes().splitlines()
+def load(name: str, kind: str = "audit") -> tuple[dict, list[bytes], list]:
+    truth = json.loads((FIXTURES / f"{kind}-{name}.json").read_text())
+    lines = (FIXTURES / f"{kind}-{name}.log").read_bytes().splitlines()
     rows = [[*row[:4], text(row[4])] for row in truth["directories"]]
     return truth, lines, rows
 
@@ -81,13 +83,13 @@ def test_everything_the_program_did(name):
     """Also that nothing else is reported: no `log.error`, and nothing for a call that changed nothing."""
     _, nulls = judge(name, lambda path, parent, key: NAMES.get(key[2]))
     # What the log does not have: a file opened by descriptor (360, 1668), one made through a dangling symlink (374),
-    # two names at one address (437), and what is in two directories after an exchange of equal names (457, 458).
-    assert nulls == {"files": {360, 374, 389}, "renames": {437, 457, 458}, "nofilter": {1668}}.get(name, set())
+    # and two names at one address (437).
+    assert nulls == {"files": {360, 374, 389}, "renames": {437}, "nofilter": {1668}}.get(name, set())
 
 
 def test_without_a_look_at_the_directories():
-    assert judge("files")[1] == {360, 374, 364, 365, 366, 389, 393}
-    assert judge("renames")[1] == {437, 457, 458}  # a later rename shows the name
+    assert judge("files")[1] == {360, 374, 389}  # what the program does next shows the names
+    assert judge("renames")[1] == {437}  # a later rename shows the name
 
 
 def test_every_call_of_the_agent_is_in_the_truth():
@@ -108,6 +110,24 @@ def test_an_exchange_of_equal_names():
     assert [of_directories[key] for key in ("from", "to", "exchange", "from_name")] == [None, None, None, "x"]
 
 
+@pytest.mark.parametrize("says", [True, False], ids=["", "without the names that the program passed"])
+def test_a_piece_of_a_run_with_eight_processes_that_reuse_inodes(says, monkeypatch):
+    """The removals of some directories are missing here, or logged when the inode was already used again."""
+    truth, log, rows = load("churn", "piece")
+    if not says:
+        monkeypatch.setattr("eval_sandbox.hostlog.converter._named", lambda call, items: {})
+    found, known = {}, 0
+    for out in convert(log, DirIndex.load(rows), first_serial=truth["first_serial"]):
+        found.setdefault(out.data["serial"], []).append(plain(out))
+    assert found.keys() == {step["serial"] for step in truth["steps"]}
+    for step in truth["steps"]:
+        for event, true in zip(found[step["serial"]], step["events"], strict=True):
+            for key, value in true.items():
+                assert event[key] in (value, None), step
+                known += event[key] is not None and key != "event"
+    assert known == (106 if says else 104)
+
+
 def test_records_of_other_origin():
     """Firewall, services, logins and auditd's own restart are no events, and no errors."""
     truth, lines, rows = load("other")
@@ -121,7 +141,8 @@ def syscall(serial: int, name: str, *records: str, ms: int = 0, pid: int = 500, 
     """The lines of one event. A record is given as `TYPE body`."""
     numbers = {"open": 2, "connect": 42, "clone": 56, "execve": 59, "truncate": 76, "rename": 82, "mkdir": 83}
     numbers |= {"rmdir": 84, "symlink": 88, "exit_group": 231, "openat": 257, "unlink": 87, "renameat2": 316}
-    numbers |= {"unshare": 272, "accept": 43}
+    numbers |= {"unshare": 272, "accept": 43, "unlinkat": 263, "openat2": 437, "link": 86}
+    numbers |= {"creat": 85, "renameat": 264}
     values = {"success": "yes", "exit": 0, "a0": 0, "a1": 0, "a2": 0, "ppid": 1, "uid": 6100, "key": "es-file"} | values
     values.setdefault("items", sum(r.startswith("PATH") for r in records))
     key = values.pop("key")
@@ -188,6 +209,64 @@ def test_what_is_not_a_regular_file_is_not_truncated():
     assert run(shell, unnamed, only_the_path) == []
 
 
+AT_CWD, OTHER = "ffffff9c", "5"  # as `dirfd`
+
+
+@pytest.mark.parametrize(
+    ("call", "dirfd", "cwd", "parent", "path_"),
+    [
+        ("openat", AT_CWD, "/", "/tmp/x/", "/tmp/x/f"),
+        ("openat", OTHER, "/", "/tmp/x//./y/", "/tmp/x/y/f"),
+        ("openat", AT_CWD, "/", "/tmp/x/../", None),  # `x` can be a link that nobody has seen
+        ("openat", AT_CWD, "/", "/usr/x/", None),  # not a directory of the agent, but it may lead there
+        ("openat", AT_CWD, "/home/agent/new", "/home/agent/new", "/home/agent/new/f"),
+        ("openat", AT_CWD, "/home/agent/new", "./x/", "/home/agent/new/x/f"),
+        ("openat", OTHER, "/home/agent/new", "/home/agent/new", None),
+        ("openat", OTHER, "/home/agent/new", "x/", None),
+        ("openat", AT_CWD, "/home/agent/new (deleted)", "x/", None),
+        ("openat", AT_CWD, "/home/agent/new (deleted)", "/tmp/x/", "/tmp/x/f"),
+        ("openat2", AT_CWD, "/", "/tmp/x/", None),  # with RESOLVE_IN_ROOT, `/` is another directory
+        ("creat", OTHER, "/home/agent/new", "/home/agent/new", "/home/agent/new/f"),  # `a0` is not a descriptor here
+    ],
+)
+def test_what_the_program_passed_shows_a_directory_that_the_index_does_not_know(call, dirfd, cwd, parent, path_):
+    name = "f" if parent == cwd else f"{parent}f"
+    how = ["OPENAT2 oflag=0101 mode=0644 resolve=0x0"] if call == "openat2" else []
+    records = [f"CWD cwd={cwd.encode().hex().upper()}", folder(0, "PARENT", parent, 99), path(1, "CREATE", name, 40)]
+    [event] = run(syscall(1, call, *records, *how, a0=dirfd, a2=241))
+    assert (event["path"], event["name"], event.get("path_basis")) == (path_, "f", path_ and "text")
+
+
+def link(serial: int, name: str, how: str = "symlink") -> list[bytes]:
+    created = path(2, "CREATE", name, 50, stat.S_IFLNK | 0o777)
+    if how == "symlink":
+        return syscall(serial, how, CWD, IN_WORK, path(1, "UNKNOWN", "target", None), created)
+    if how == "link":
+        return syscall(serial, how, CWD, path(0, "NORMAL", "old", 50, stat.S_IFLNK | 0o777), IN_WORK, created)
+    deleted = path(2, "DELETE", "old", 50, stat.S_IFLNK | 0o777)
+    return syscall(
+        serial, how, CWD, IN_WORK, IN_WORK.replace("item=0", "item=1"), deleted, created.replace("m=2", "m=3")
+    )
+
+
+@pytest.mark.parametrize("how", ["symlink", "link", "rename"])
+def test_a_path_with_the_name_of_a_symbolic_link_shows_nothing(how):
+    """`alias` leads to /home/agent/work, so only the index tells the path. The link is logged later here."""
+    records = [CWD, folder(0, "PARENT", "/tmp/alias/", 16), path(1, "CREATE", "/tmp/alias/f", 40)]
+    through = syscall(1, "openat", *records, a0=AT_CWD, a2=241)
+    assert run(through, link(2, "alias", how))[0]["path"] == "/home/agent/work/f"
+
+
+def test_a_file_that_is_opened_through_a_link_does_not_move_its_directory():
+    """/tmp/dir/f leads to a file in /home/agent/work, and the PARENT record has the directory of that file."""
+    records = [CWD, folder(0, "PARENT", "/tmp/dir/", 16), path(1, "NORMAL", "/tmp/dir/f", 40)]
+    through = syscall(2, "openat", *records, a0=AT_CWD, a2=241)
+    in_work = [CWD, IN_WORK, path(1, "DELETE", "g", 41)]
+    _, opened, deleted = run(link(1, "f"), through, syscall(3, "unlinkat", *in_work, a0=OTHER))
+    assert pick(opened, "path", "path_basis") == ["/tmp/dir/f", "text"]
+    assert deleted["path"] == "/home/agent/work/g"
+
+
 def test_truncation_through_a_symlink_to_another_directory():
     """`echo x > work/log`, where `work/log` is a link to /tmp/real: the PARENT is /tmp, but the name is the link's."""
     records = [CWD, folder(0, "PARENT", "work/", 13), path(1, "NORMAL", "work/log", 40)]
@@ -196,19 +275,20 @@ def test_truncation_through_a_symlink_to_another_directory():
 
 
 @pytest.mark.parametrize(
-    ("link", "record", "name"),
+    ("link", "record", "made"),
     [
-        ("dir/", "tool", "tool"),  # ln -s tool dir/tool
-        ("abc/", "xyz/tool", "tool"),  # ln -s xyz/tool abc/tool
+        ("dir/", "tool", "dir/tool"),  # ln -s tool dir/tool
+        ("abc/", "xyz/tool", "abc/tool"),  # ln -s xyz/tool abc/tool
         ("a/", "xxtool", None),  # ln -s xxtool a/tool, or a/xxtool
         ("/home/agent/work", "tool", "tool"),  # ln -s tool tool
     ],
 )
-def test_a_symlink_that_shares_the_record_of_its_target(link, record, name):
+def test_a_symlink_that_shares_the_record_of_its_target(link, record, made):
     """The kernel does this if the names look alike to it. The target then has no record of its own."""
     created = path(1, "CREATE", record, 40, stat.S_IFLNK | 0o777)
     [event] = run(syscall(1, "symlink", CWD, folder(0, "PARENT", link, 16), created))
-    assert pick(event, "target", "name", "path") == [record, name, name and f"/home/agent/work/{name}"]
+    name, path_ = made and "tool", made and f"/home/agent/work/{made}"
+    assert pick(event, "target", "name", "path") == [record, name, path_]
 
 
 def test_an_exchange_whose_second_create_was_merged():
@@ -242,6 +322,48 @@ def test_the_parents_of_a_rename_are_checked_by_their_text():
     assert pick(as_captured, "from", "to") == ["/tmp/a", "/home/agent/work/b"]
     [neither] = run(rename(1, new, new), tree=tree)
     assert pick(neither, "event", "from", "to", "from_name") == ["file.rename", None, None, "a"]
+
+
+@pytest.mark.parametrize(("call", "inside"), [("renameat", "/home/agent/work/x/f"), ("renameat2", None)])
+def test_only_renameat2_can_hide_an_exchange(call, inside):
+    """A directory that the index does not know keeps its name, which a merged record of an exchange looks like too."""
+    old = folder(1, "PARENT", "/home/agent/work", 13)  # with a descriptor the log shows the working directory
+    moved = [CWD, IN_WORK, old, folder(2, "DELETE", "x", 50), folder(3, "CREATE", "x", 50)]
+    made = [CWD, folder(0, "PARENT", None, 50), path(1, "CREATE", "f", 41)]
+    _, file = run(syscall(1, call, *moved, a0="5", a2="6"), syscall(2, "openat", *made, a0="7", a2=241, ms=10))
+    assert file["path"] == inside
+
+
+@pytest.mark.parametrize("forks", [True, False], ids=["", "its parent is all that is known"])
+def test_a_process_goes_on_from_its_fork_and_not_from_what_its_parent_did_later(forks):
+    """The parent proves that the rename was over when it went on, but the child may have made its file long before."""
+    fork = syscall(1, "clone", exit=501, key="es-exec")
+    both = [IN_WORK, folder(1, "PARENT", "/home/agent/work", 16)]
+    rename = [CWD, *both, folder(2, "DELETE", "d", 40), folder(3, "CREATE", "e", 40)]
+    made = [CWD, folder(0, "PARENT", "/home/agent/work", 40), path(1, "CREATE", "f", 41)]
+    events = [
+        fork if forks else syscall(1, "exit_group", pid=700, key="es-exit"),
+        syscall(2, "renameat", *rename, a0="5", a2="5", pid=502, ms=10),
+        syscall(3, "mkdir", CWD, IN_WORK, folder(1, "CREATE", "x", 50), ms=10),
+        syscall(4, "openat", *made, a0="6", a2=241, pid=501, ppid=500, ms=10),
+    ]
+    *_, file = run(*events, tree=[*TREE, [7, 0, 40, 16, "d"]])
+    assert file["path"] == (None if forks else "/home/agent/work/e/f")
+
+
+def test_the_markers_prove_that_what_was_logged_before_is_over():
+    """Even if no process of the agent goes on. The supervisor sends the next one when the one before is logged."""
+    renamed = [CWD, IN_WORK, folder(1, "PARENT", "/home/agent/work", 16)]
+    renamed += [folder(2, "DELETE", "d", 40), folder(3, "CREATE", "e", 40)]
+    made = [CWD, folder(0, "PARENT", "/home/agent/work", 40), path(1, "CREATE", "f", 41)]
+    text = "eval-sandbox heartbeat 20261227t161300z-9b5f"
+    heartbeats = [f"USER pid={n} uid=0 msg='text={text} {n} exe=\"/usr/sbin/auditctl\"'" for n in (1, 2)]
+    for between, inside in ((heartbeats, "/home/agent/work/e/f"), (heartbeats[:1], None)):
+        events = [lines(n, record, ms=10 * n) for n, record in enumerate(between, 2)]
+        first = syscall(1, "renameat", *renamed, a0="5", a2="5", pid=501, ms=10)
+        last = syscall(2 + len(between), "openat", *made, a0="6", a2=241, pid=502, ms=100)
+        *_, file = run(first, *events, last, tree=[*TREE, [7, 0, 40, 16, "d"]])
+        assert file["path"] == inside
 
 
 def seccomp(serial: int, code: str, signal: int = 0) -> list[bytes]:
@@ -355,15 +477,47 @@ def test_events_that_wait_for_their_paths_are_small():
     assert used / 300 < 6_000
 
 
+def test_events_that_are_written_leave_no_reference_cycles():
+    """The service lets Python search for them only seldom, so they would fill the memory."""
+    converter = Converter(lambda out: None, DirIndex.load(TREE, max_held=0))
+    renamed = [
+        CWD,
+        IN_WORK,
+        folder(1, "PARENT", "/tmp/", 16),
+        path(2, "DELETE", "x", 40),
+        path(3, "CREATE", "/tmp/x", 40),
+    ]
+    calls = {
+        "openat": [CWD, IN_WORK, path(1, "CREATE", "x", 40)],
+        "mkdir": [CWD, IN_WORK, folder(1, "CREATE", "d/", 50)],
+        "rename": renamed,
+        "truncate": [CWD, IN_WORK, path(1, "NORMAL", "x", 40)],
+        "unlink": [CWD, IN_WORK, path(1, "DELETE", "x", 40)],
+        "rmdir": [CWD, IN_WORK, folder(1, "DELETE", "d", 50)],
+    }
+    gc.collect()
+    gc.disable()
+    try:
+        for n in range(300):
+            name = list(calls)[n % len(calls)]
+            feed(converter, syscall(n + 1, name, *calls[name], a2=241, ms=n))
+        assert gc.collect() < 50
+    finally:
+        gc.enable()
+    assert converter.errors == 0
+
+
 def test_a_directory_that_comes_too_late_is_an_error():
     out: list[Out] = []
     converter = Converter(out.append, DirIndex.load(TREE))
     late = syscall(1, "mkdir", CWD, IN_WORK, folder(1, "CREATE", "d", 40))
-    feed(converter, syscall(2, "unlink", CWD, folder(0, "PARENT", "d/", 40), path(1, "DELETE", "d/f", 41), ms=1000))
+    by_descriptor = [CWD, folder(0, "PARENT", "/home/agent/work", 40), path(1, "DELETE", "f", 41)]
+    feed(converter, syscall(2, "unlinkat", *by_descriptor, a0="5", ms=1000))
     converter.tick(T0 + 70_000)
     assert [plain(o)["path"] for o in out] == [None]
     feed(converter, late)
     assert [o.event for o in out] == ["file.delete", "log.error"]
+    assert "was logged 70000 ms after it began" in out[1].data["error"]
     assert converter.errors == 1
 
 

@@ -1,10 +1,9 @@
-import json
 import tracemalloc
 from dataclasses import dataclass, field
 
 import pytest
 
-from eval_sandbox.hostlog.packages import PackageDetector, classify
+from eval_sandbox.hostlog.packages import PackageDetector, classify, package_version
 from eval_sandbox.hostlog.proctree import ProcTree
 
 SITE = "/home/agent/venv/lib/python3.12/site-packages"
@@ -76,15 +75,14 @@ def test_classify_odd_arguments():
 
 @dataclass
 class World:
-    """The converter's side: processes, files, and what was emitted."""
+    """The converter's side: processes, and what was emitted."""
 
     tree: ProcTree = field(default_factory=ProcTree)
-    files: dict[str, bytes] = field(default_factory=dict)
     out: list[tuple] = field(default_factory=list)
     serial: int = 0
 
     def __post_init__(self):
-        self.detector = PackageDetector(lambda *event: self.out.append(event), self.tree, self.files.get)
+        self.detector = PackageDetector(lambda *event: self.out.append(event))
 
     def exec(self, pid, line, ts, ppid=1, cwd=APP):
         self.serial += 1
@@ -95,9 +93,9 @@ class World:
         self.tree.exit(pid, ts)
         self.detector.on_exit(proc, status, signal, ts)
 
-    def entry(self, path, pid, ts, is_dir=False):
+    def entry(self, path, pid, ts, is_dir=False, version=None):
         self.serial += 1
-        self.detector.on_entry(path, is_dir, pid, ts, self.serial)
+        self.detector.on_entry(path, is_dir, pid, ts, self.serial, self.tree.manager_of(pid), version)
 
     def of(self, event):
         return [data for name, _, _, data in self.out if name == event]
@@ -143,7 +141,6 @@ def test_command_ended_by_a_signal(world):
 
 def test_command_without_an_exit_record(world):
     world.exec(10, "npm ci", 100)
-    world.detector.tick(10_000_000)
     assert world.out == []
     world.detector.close()
     assert [(d["status"], d["ended"]) for d in world.of("package.command")] == [(None, None)]
@@ -317,10 +314,6 @@ def test_not_a_package(world, path):
     assert world.out == []
 
 
-def package_json(version):
-    return json.dumps({"name": "x", "version": version}).encode()
-
-
 def test_npm_install(world):
     world.exec(10, "node /usr/bin/npm ci", 100)
     paths = {
@@ -329,11 +322,7 @@ def test_npm_install(world):
         "nested": f"{APP}/node_modules/left-pad/node_modules/nested",
     }
     for n, path in enumerate(paths.values()):
-        world.entry(f"{path}/package.json", 10, 110 + n)
-    assert world.out == []  # still empty files
-    for n, path in enumerate(paths.values()):
-        world.files[f"{path}/package.json"] = package_json(f"1.0.{n}")
-    world.exit(10, 0, 5_000)
+        world.entry(f"{path}/package.json", 10, 110 + n, version=f"1.0.{n}")
     installed = world.of("package.installed")
     assert [(d["name"], d["version"], d["path"]) for d in installed] == [
         (name, f"1.0.{n}", path) for n, (name, path) in enumerate(paths.items())
@@ -345,65 +334,33 @@ def test_npm_install(world):
         ("package.installed", 110, 10),
         ("package.installed", 111, 10),
         ("package.installed", 112, 10),
-        ("package.command", 100, 10),
     ]
-    world.detector.tick(1_000_000)
-    world.detector.close()
-    assert len(world.out) == 4
 
 
 def test_npm_package_written_by_a_child_of_npm(world):
     world.exec(10, "npm install", 100)
     world.tree.fork(10, 11, 110)
-    path = f"{APP}/node_modules/a/package.json"
-    world.entry(path, 11, 120)
-    world.files[path] = package_json("1.0")
-    world.exit(11, 0, 130)
-    assert world.out == []
-    world.exit(10, 0, 140)
-    [(_, _, pid, data)] = [e for e in world.out if e[0] == "package.installed"]
+    world.entry(f"{APP}/node_modules/a/package.json", 11, 120, version="1.0")
+    [(_, _, pid, data)] = world.out
     assert (pid, data["manager_pid"], data["version"]) == (11, 10, "1.0")
 
 
-@pytest.mark.parametrize("manager", ["tar xf a.tgz", "npm run dev"])
-def test_npm_version_is_read_after_30_s_if_no_manager_ends(world, manager):
-    path = f"{APP}/node_modules/a/package.json"
-    world.exec(10, manager, 500)
-    world.entry(path, 10, 1_000)
-    world.files[path] = package_json("1.0")
-    world.detector.tick(30_999)
-    assert world.out == []
-    world.detector.tick(31_000)
-    assert world.packages == [("a", "1.0", "installed")]
+def test_npm_package_without_a_manager_or_a_version(world):
+    world.entry(f"{APP}/node_modules/a/package.json", 10, 100)
+    [data] = world.of("package.installed")
+    assert (data["version"], data["version_source"], data["manager"], data["manager_pid"]) == (None, None, None, None)
 
 
 def test_npm_upgrade_moves_the_old_version_aside(world):
     package, aside = f"{APP}/node_modules/a", f"{APP}/node_modules/.a-Xy12"
-    world.exec(10, "npm install a@1", 100)
-    world.entry(f"{package}/package.json", 10, 110)
-    world.files[f"{package}/package.json"] = package_json("1.0")
-    world.exit(10, 0, 200)
-    world.exec(11, "npm install a@2", 300)
+    world.entry(f"{package}/package.json", 10, 110, version="1.0")
+    world.entry(f"{package}/package.json", 10, 111, version="1.0")  # written again: still the same package
     world.detector.on_gone(package)
     world.entry(aside, 11, 310, is_dir=True)
-    world.entry(f"{package}/package.json", 11, 320)
-    world.files[f"{package}/package.json"] = package_json("2.0")
+    world.entry(f"{package}/package.json", 11, 320, version="2.0")
     world.detector.on_gone(f"{aside}/package.json")
     world.detector.on_gone(aside)
-    world.exit(11, 0, 400)
     assert world.packages == [("a", "1.0", "installed"), ("a", "2.0", "installed")]
-
-
-def test_a_package_replaced_before_it_was_read_does_not_get_the_version_of_the_other(world):
-    path = f"{APP}/node_modules/a/package.json"
-    world.exec(10, "npm ci", 100)
-    world.entry(path, 10, 110)
-    world.detector.on_gone(path)
-    world.detector.on_gone(f"{APP}/node_modules/a")
-    world.entry(path, 10, 200)
-    world.files[path] = package_json("2.0")
-    world.exit(10, 0, 300)
-    assert world.packages == [("a", None, "installed"), ("a", "2.0", "installed")]
 
 
 def test_moving_a_directory_above_packages_makes_them_unknown_again(world):
@@ -411,7 +368,7 @@ def test_moving_a_directory_above_packages_makes_them_unknown_again(world):
     for _ in range(2):
         world.entry(f"{dist_info}/METADATA", 10, 100)
         world.entry(f"{package}/package.json", 10, 100)
-    assert len(world.of("package.installed")) == 1
+    assert len(world.of("package.installed")) == 2
     world.detector.on_gone("/home/agent/other")
     world.detector.on_gone("/home/agent/venv")
     world.detector.on_gone(APP)
@@ -433,19 +390,14 @@ def test_moving_a_directory_above_packages_makes_them_unknown_again(world):
         b"{}",
         b'{"version": 1}',
         b'{"version": ""}',
-        package_json("1" * 257),
+        b'{"version": "' + b"1" * 257 + b'"}',
         b"[" * 100_000,
         b'{"version": ' + b"9" * 10_000 + b"}",
     ],
 )
-def test_unusable_package_json(world, content):
-    path = f"{APP}/node_modules/a/package.json"
-    if content is not None:
-        world.files[path] = content
-    world.entry(path, 10, 100)
-    world.detector.close()
-    [data] = world.of("package.installed")
-    assert (data["version"], data["version_source"]) == (None, None)
+def test_unusable_package_json(content):
+    assert package_version(content) is None
+    assert package_version(b'{"name": "a", "version": "1.0"}') == "1.0"
 
 
 def test_very_deep_paths_do_not_use_much_memory(world):
@@ -457,10 +409,10 @@ def test_very_deep_paths_do_not_use_much_memory(world):
     assert len(world.of("package.installed")) == 20
 
 
-def test_an_error_of_the_log_is_not_swallowed(world):
+def test_an_error_of_the_log_is_not_swallowed():
     def fail(*_):
         raise OSError("disk full")
 
-    detector = PackageDetector(fail, world.tree, world.files.get)
+    detector = PackageDetector(fail)
     with pytest.raises(OSError, match="disk full"):
         detector.on_entry(f"{SITE}/six-1.dist-info/METADATA", False, 10, 100, 1)

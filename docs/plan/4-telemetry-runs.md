@@ -1,7 +1,7 @@
 # Plan 4: host telemetry, run lifecycle, end-to-end testing
 
 **Implemented.** The reference for the raw audit format (2.1), the run's steps (7.3), the events and the summary (8), and the probes and test runs (9). Section 11 is history.
-Overtaken by the code: arm64 (1), the directory index (3, see the docstring of `dirindex.py`), deleting raw logs (6.1), editing keys (6.6), and how a run in danger is ended (7.6). `contracts.md` has the rulings.
+Overtaken by the code: arm64 (1), deleting raw logs (6.1), editing keys (6.6), and how a run in danger is ended (7.6). `contracts.md` has the rulings.
 
 Implements R8, R9, R10, the host half of R11, and the test strategy. Based on `docs/design.md`, `contracts.md` with its rulings,
 `spike-results.md`, and the interfaces in `1-installer.md`, `2-network.md` and `3-llm.md`. Where this plan differs from the design or
@@ -196,7 +196,7 @@ No serial number is skipped **[spike]**, so the assembler delivers events in str
 
 ```python
 @dataclass(slots=True)
-class AuditEvent: serial: int; ts_ms: int; records: list[Record]; complete: bool
+class AuditEvent: serial: int; ts_ms: int; records: list[Record]; complete: bool; over: int     # its serial, or a higher one if it got that before its end (3.3)
 class Assembler:
     def __init__(self, first_serial: int)
     def feed(self, rec: Record) -> list[AuditEvent]
@@ -227,12 +227,12 @@ serial. A missing serial means a record vanished **after** the kernel, in auditd
 
 ### 3.1 What it must solve
 
-Audit gives the parent's inode, never a reliable path. Events arrive in serial order, which is almost the order of completion. The
-exception: a task may be preempted or put to sleep between finishing a call and taking its serial. So a child can be logged before
-its parent's `mkdir`, and an operation inside a directory after that directory's `rmdir`, possibly when the inode number already
-belongs to a new directory.
+Audit gives the parent's inode, never a reliable path. The index knows where each directory was at the start, and follows every `mkdir`, `rmdir` and
+rename. What makes that hard is the order: a call gets its place in the log when it ends, and its process can lose the processor before that. So the
+removal of a directory can be logged after its inode was given to a new one, and a file can be logged before its directory. In a recording of `churn`
+(9.3) 0.2 % of the records came late, by up to 0.5 s, and with 64 busy processes next to it by up to 4.6 s. **There is no upper limit, and an agent can cause it.**
 
-**Rule:** when the index cannot tell, the path is `null`. It is never built from cwd plus a guess.
+**Rule:** when the log does not settle a path, it is `null`. It is never a guess, and no rule may depend on how late a record can be.
 
 ### 3.2 Where the agent can write
 
@@ -254,75 +254,52 @@ A bind mount is the same filesystem with the same inode numbers, so the index is
 to the agent's view is only the choice of the root's name. `os.lstat` of the host path gives the same numbers as audit on ext4 and
 tmpfs **[prove A3]**.
 
-### 3.3 Data and functions
+### 3.3 The rules
 
-```python
-Key = tuple[int, int, int]
-@dataclass(slots=True)
-class Version: ts_ms: int; parent: Key | None; name: bytes; alive: bool      # a root: parent None, name = its agent path
+The docstring of `dirindex.py` explains them and is the reference for the interface. In short:
 
-class DirIndex:
-    def scan(self, roots: Sequence[Root]) -> int                 # number of directories
-    def dump(self) -> list
-    @classmethod
-    def load(cls, data: list) -> "DirIndex"
-    def place(self, key: Key, parent: Key, name: bytes, ts_ms: int) -> None     # mkdir and rename
-    def remove(self, key: Key, ts_ms: int) -> None                              # rmdir, or overwritten by a rename
-    def forget(self, key: Key) -> None                                          # contradictory data: later lookups fail
-    def path(self, key: Key, ts_ms: int) -> bytes | Unknown      # Unknown(key, last): the directory that is missing
-    def prune(self, clock_ms: int) -> None
-```
+1. An event gets its serial when its call ends. A process without threads begins a call after the end of its previous one. So everything with a serial up
+   to that of the previous one, by whatever process, was over before this call began, and before every call with a later time. Without such a proof two
+   calls may have overlapped, however far apart they are. A process that has started a thread proves nothing with its own calls. A call that a seccomp
+   filter of the agent logs gets its serial at the beginning; it counts as over after the highest serial that was in the log when it ended.
+2. All orders that are possible are tried. If they do not all lead to the same path, it is `null`.
+3. A change that is proven to come after all that are known, but only fits after one that is logged later, is settled after that one.
+4. An absolute path that the program passed, or its working directory with a relative name, proves where the directory was, unless a part of it is a name
+   that a symbolic link had at any time in this run. It wins against the index, and the event has `"path_basis":"text"`. This is safe because the agent
+   can neither make namespaces nor use `chroot` or `io_uring`.
+5. A contradiction makes a directory unknown until a later change tells its place again. Each one counts in `index_conflicts`.
 
-- **Initial scan**, before the agent starts, so nothing changes under it: an explicit stack over `os.scandir`, `lstat` only,
-  directories only, same device only, no symlinks followed. Every directory gets one version with `ts_ms = -1`. The result is saved
-  as `<run>/dirs.json` **[P7]**, so the archived raw log can be converted again exactly.
-- **History per directory.** `place` and `remove` append a version; nothing is overwritten. Renaming a directory adds one version,
-  and every path below it changes with it, because paths are built by walking up.
-- **Choosing a version** for time `t`: the newest one with `ts_ms <= t`; in a tie the one logged last. If all are newer than `t`,
-  the oldest one, provided it is alive (the operation entered the kernel just before the `mkdir` did).
-- **`path`** walks up to a root, choosing a version for `t` at each step. A missing or dead directory on the way returns `Unknown`.
-  At most 4,096 steps.
-- **`prune`**, once per 10 s of clock: drop versions more than 130 s older than the newest one of the same key, and dead keys older
-  than 130 s.
+The scan before the agent starts is saved as `<run>/dirs.json` **[P7]**. Each name that was looked up on the disk, and the names of all symbolic links
+that were there before the agent (`["links", [...]]`), are rows in `<run>/lookups.log`. With these files `rebuild` needs no file system. A recording from
+before December 27, 2026 has no such row and is converted as if there had been no link.
 
-### 3.4 Applying an event
+### 3.4 How long an event waits, and what comes later
 
-For one event, in this order:
+A file event is held for 65 s of clock, so that late records can still be used. It is given out earlier if 100,000 events wait, or if what is kept for
+them reaches 64 MiB. At the 28,000 events per second of `churn` that shortens the time to about 3.5 s.
 
-1. Match each `CREATE` and `DELETE` to its `PARENT` (section 2.1).
-2. For each `CREATE` that is a directory (`S_ISDIR(mode)`): `place(key, parent, last component, ts)`. **The parent need not be
-   known yet.**
-3. For each `DELETE` that is a directory and whose key is not among the created ones: `remove(key, ts)`. This covers `rmdir` and a
-   rename over an empty directory.
-4. **Consistency check** for a renamed directory: if the index says it was not under the `DELETE` item's parent, `forget` it and
-   count `index_conflicts`. This happens for `renameat2(RENAME_EXCHANGE)` between equal names, where the kernel merges both entries
-   and the flag is the unlogged fifth argument. The agent could use it to mislead us, so everything below that directory becomes
-   `null` instead of wrong. For files see **[P17]**.
-5. Resolve the paths of the output events. If the parent is `Unknown`, hold the output.
-
-**Holding.** A held output waits under the missing key, for 65 s of clock (the backlog wait plus a margin). `place(key)` retries
-what waits for it, in serial order; it may then wait for another key. Only the output is held, never the update of the index, and
-other events pass. On expiry: if the last version is dead with the same millisecond as the event, use the version before it, since
-the operation finished before the `rmdir`; otherwise emit `path: null` with `inode`, `dev`, `name` and `parent_inode`, and count
-`unresolved_paths`. At most 100,000 outputs are held; beyond that the oldest expire.
-
-| Case | Result |
+| What is logged later than that | Result |
 |---|---|
-| Child logged before its parent's `mkdir` | held, then resolved |
-| Delete in a directory logged after that directory's `rmdir` | the version alive at the event's time: right path |
-| The same, and the inode already belongs to a new directory | time decides: right path |
-| Event entered the kernel after the `rmdir`, new `mkdir` not logged yet | held, then resolved to the new directory |
-| Records lost | unknown directories give `null`; the run is `incomplete` anyway. No rescan: it would describe the present, not the time of the event |
-| Parent outside the four roots | `null`. Cannot happen with a read-only root |
+| A change of a directory, or a new name of a symbolic link, that began before a path was given out | **That path may be wrong.** The late record gets a `log.error`, which says how late it was and that the log itself is not damaged. It counts in `convert_errors`, so the run is `incomplete` with the reason `audit_damaged` |
+| An operation on a file whose directory changed since, so long ago that the change is no longer kept | `null` |
+| An operation on a file in a directory that did not change | the right path |
 
-**Remaining risk.** Times are milliseconds at syscall entry. If one thread operates in a directory while a second removes it and a
-third creates a new one that gets the same inode, all overlapping within a scheduling delay, the older or the newer path may be
-chosen wrongly. The `churn` test (9.3) provokes exactly this and counts wrong paths.
+So a wrong path never comes without a notice.
+
+**Why 100,000.** Measured with five recordings of `churn`, two of them with 64 busy processes next to it: between the beginning of a late call and its
+record, at most 9,900 other events were logged, so nothing came later than the events were held. At this rate the service needs 530 MiB. A limit of
+200,000 would take 810 MiB, and 400,000 1.4 GiB. The unit has no `MemoryMax`, but on a VM with 8 GB the agent may use 75 %, which leaves 2 GB for
+everything else. `churn` makes its 490,000 events in 14 s, and the VM needed 107 s to convert them with an earlier version that took 10 % more processor
+time. The supervisor waits up to 15 minutes for that.
+
+Paths stay `null`, and are only counted (`unresolved_paths`), when the order of two calls is not proven, and the program did not name the directory by an
+absolute path. In twelve recordings with ordinary agents that was 1 path of 166,000. In simulations in which processes rename and remove each other's
+directories all the time it is about 7 %, and if they are threads, about 40 %.
 
 **Paths without a parent record** (`truncate`, or `O_TRUNC` without `O_CREAT`): there is only the text the program passed. An
 absolute name is used as it is; a relative one is joined to the logged cwd for `truncate`, `open`, and `openat` with `a0=ffffff9c`;
 with a directory descriptor the path is `null`. These events carry `"path_basis":"text"`, because symlinks in the text are not
-resolved.
+resolved. The same mark on `file.create`, `file.delete` and `file.rename` means that rule 4 of 3.3 decided.
 
 ---
 
@@ -331,18 +308,17 @@ resolved.
 ```python
 @dataclass(frozen=True, slots=True)
 class Out: event: str; ts_ms: int; pid: int | None; data: dict
-ReadFile = Callable[[str], bytes | None]                       # agent path -> content; injected
+FindVersion = Callable[[int, str, Key], str | None]            # version in a package.json; injected
 
 class Converter:
-    def __init__(self, emit: Callable[[Out], None], index: DirIndex, read: ReadFile, uid: int = 6100)
+    def __init__(self, emit: Callable[[Out], None], index: DirIndex, find_version: FindVersion, uid: int = 6100)
     def feed(self, ev: AuditEvent) -> None
     def tick(self, clock_ms: int) -> None                      # expire held outputs and pending packages
     def close(self) -> None
     counts: Counters
-def convert(lines: Iterable[bytes], index: DirIndex, read: ReadFile = lambda p: None, first_serial: int = 0) -> list[Out]
 ```
 
-`convert` is the whole pipeline as a pure function; every fixture test uses it. `feed` ignores events whose `uid` is not 6100 and
+`convert` in `tests/unit/hostlog/raw_log.py` is the whole pipeline as a pure function; every fixture test uses it. `feed` ignores events whose `uid` is not 6100 and
 all types other than `SYSCALL`, `SECCOMP` and `ANOM_ABEND`. A bug must not hide the rest of the log: an exception while converting
 one event is caught in `feed`, counted as `convert_errors`, and emitted as `log.error` with the serial. The run is then
 `incomplete`. An exception from `emit` itself is never caught.
@@ -370,12 +346,14 @@ process killed by `SIGKILL`, `SIGTERM` or `SIGPIPE` leaves no exit record** **[P
 ```python
 @dataclass(eq=False, slots=True)
 class Proc:
-    pid: int; parent: "Proc | None"; start_ms: int; end_ms: int | None
-    argv: list[bytes]; exe: bytes; manager: "Command | None"
+    pid: int; parent: "Proc | None"; start_ms: int; end_ms: int | None; exec_ms: int | None
+    manager: "Command | None"; programs: tuple[tuple[int, bytes | None], ...]             # the last few, with their start
 class ProcTree:
     def touch(self, pid: int, ppid: int, ts_ms: int) -> Proc         # any record that names a process
-    def fork(self, parent: int, child: int, ts_ms: int) -> None
+    def exec(self, pid: int, ppid: int, ts_ms: int, exe: bytes | None) -> Proc
+    def fork(self, parent: int, child: int, ts_ms: int, exe: bytes | None) -> None
     def exit(self, pid: int, ts_ms: int) -> None
+    def program_of(self, pid: int, ts_ms: int) -> bytes | None       # at that time; None if the log does not say
     def manager_of(self, pid: int) -> "Command | None"               # nearest ancestor that is a package manager
 ```
 
@@ -392,12 +370,12 @@ same process, and only its parent is set; otherwise the id was reused and a new 
 MANAGERS = {"pip","pipx","uv","uvx","poetry","npm","npx","pnpm","yarn","cargo","gem","go","conda","apt","apt-get","dpkg"}
 def classify(argv: list[bytes]) -> tuple[str, list[bytes]] | None      # manager, the arguments after it
 class PackageDetector:
-    def __init__(self, emit, procs: ProcTree, read: ReadFile)
+    def __init__(self, emit)
     def on_exec(self, proc: Proc, cwd: str | None, serial: int) -> None
     def on_exit(self, proc: Proc, status: int | None, signal: int | None, ts_ms: int) -> None
-    def on_entry(self, path: str, is_dir: bool, pid: int, ts_ms: int, serial: int) -> None     # created or renamed to
+    def on_entry(self, path: str, is_dir: bool, pid: int, ts_ms: int, serial: int,           # created or renamed to
+                 command: Command | None = None, version: str | None = None) -> None          # by whom; from package.json
     def on_gone(self, path: str) -> None                                                      # deleted or renamed away
-    def tick(self, clock_ms: int) -> None
     def close(self) -> None
 ```
 
@@ -481,12 +459,13 @@ start:  index.scan(ROOTS); write dirs.json
 loop:   poll kmsg, 200 ms if the last round read nothing, else 0
         handle every waiting kmsg record
         lines = tailer.read(); copy to audit.log, assemble, convert
-        read up to 256 KiB of new lines from shellinput.log; InputLines.feed
+        read up to 256 KiB of new lines from shellinput.log; InputLines.feed. Each finished line waits until the audit log is 5 s past it,
+        then the process tree tells `exe`. If 100,000 lines or 64 MiB wait, the rest stays in the file
         if the audit log gave nothing: assembler.expire(now); converter.tick(now)
         every 30 s: write a clock line to kmsg
 end:    end marker seen, and then either 1 s without data or 5 s passed
         or SIGTERM received and the tailer is at the end
-        read shellinput.log to its end; InputLines.close(); assembler.close(); converter.close()
+        assembler.close(); read shellinput.log to its end; InputLines.close(); converter.close()
         fsync; write hostlog-stats.json (temporary file, rename); exit 0
 ```
 
@@ -547,14 +526,14 @@ def parse_packet(text: str) -> tuple[str, dict] | None  # event name, data
 | serial missing | assembler | `audit_serial_gap` |
 | heartbeat not in the raw log within 60 s | supervisor; the run is stopped | `audit_stalled` |
 | end marker not in the raw log within 60 s | supervisor and hostlog | `end_marker_missing` |
-| event without its last record, unreadable line, converter bug | stats | `audit_damaged` |
+| event without its last record, unreadable line, converter bug, or a directory change logged later than events are held (3.4) | stats | `audit_damaged` |
 | gap in `seq` in any file | `rundir.count_events` | `seq_gap:<file>` |
 | hostlog ended without stats | supervisor | `host_log_rebuilt` |
 | bpftrace prints `Lost N events`, or a record cannot be read | `InputLines` | `shell_input_lost`; the number is in `shell_input.lost_events` |
 
 All of these make the run `incomplete`. auditd stays the ground truth for what ran, but an agent that floods its own standard input could hide typed lines
 from the recorder. No ordinary program does that: 80,000 rapid reads lose nothing, and the recorder stops after 64 KB for what is not a shell. An unresolved
-path is only counted.
+path is only counted. A `log.error` in `host.jsonl` says which case of `audit_damaged` it was.
 
 ### 6.6 Shell input: `eval-shellinput`
 
@@ -722,7 +701,7 @@ def seal(run_dir: Path, summary: dict) -> None               # owners, modes, su
 
 | Command | Options | Exit status |
 |---|---|---|
-| `run HARNESS [--workdir DIR] [--max-runtime DURATION] [-- ARGS…]` | `--max-runtime` can only shorten the configured limit | 0 complete, 1 refused or failed to start, 3 incomplete |
+| `run HARNESS [--workdir DIR] [--max-runtime DURATION] [-- ARGS…]` | `--max-runtime` can only shorten the configured limit | 0 complete, 1 refused or failed to start, 2 unknown harness or wrong option, 3 incomplete |
 | `stop` | – | 0, also if nothing is running |
 | `verify` | – | 0 if every check passed, else 1 |
 | `log [RUN] [--src S]… [--event PATTERN] [--pid N] [--since T] [--until T] [--json]` | 9.1 | 0 |
@@ -747,7 +726,7 @@ This part runs in the CLI, as root, holding `system.lock()` from the first step 
 2. `recover()`.
 3. `check()`. All problems are printed together, then `SandboxError`.
 4. Write `request.json`, `systemctl start eval-supervisor.service`, release the lock. If the start fails, delete the request.
-5. `follow`: print `output.log` as it grows until the unit is inactive, then the result and the reasons. Ctrl-C only stops following, and says so.
+5. `follow`: print `output.log` as it grows until the unit is inactive, then the result, the reasons, how the agent ended, and whether its output was cut. Ctrl-C only stops following, and says so.
 
 **`follow` escapes control characters** except newline and tab, and turns `\r\n` into a newline, because the output comes from the agent and is printed on the admin's terminal.
 `output.log` keeps the original bytes.
@@ -919,10 +898,10 @@ does it.
 | `proc.exit` | process | `status` 0–255, or null if a signal ended it, `signal` or null, `ppid`, `exe`, `serial` |
 | `proc.blocked` | process | `reason` `seccomp`/`io_uring`/`32bit`, `syscall` name or number, `arch`, `signal`, `result`, `code`, `exe`, `serial` |
 | `proc.seccomp` | process | a filter of the agent's own reported a call and let it through: `action` `log`, otherwise as `proc.blocked` |
-| `shell.input` | reading process | `text`; `truncated`: the recorded text stops before the line does; `end`: `newline`, `return`, `exit`, `cut` (goes on in the next event of this process, or data is missing) or `limit` (nothing more is recorded); `unresolved`: only if the text has control characters other than tab, such as editing keys. The text is always as it was typed |
-| `file.create` | process | `path` or null, `name`, `kind` `file`/`dir`/`symlink`/`fifo`/`socket`/`device`, `mode`, `inode`, `dev`, `parent_inode`, `target` for symlinks, `syscall`, `serial` |
+| `shell.input` | reading process | `text`; `truncated`: the recorded text stops before the line does; `end`: `newline`, `return`, `exit`, `cut` (goes on in the next event of this process, or data is missing) or `limit` (nothing more is recorded); `unresolved`: only if the text has control characters other than tab, such as editing keys. The text is always as it was typed. `exe`: the program that the process was running when it read the line, or null if the log does not say. That is so if the process started another program less than 2 ms before, because the times in the audit log are not more exact, and the read can have come first |
+| `file.create` | process | `path` or null, `name`, `kind` `file`/`dir`/`symlink`/`fifo`/`socket`/`device`, `mode`, `inode`, `dev`, `parent_inode`, `target` for symlinks, `syscall`, `serial`; `path_basis` `text` if the path comes from what the program passed (3.3) |
 | `file.delete` | process | the same without `mode` and `target`; `syscall` is `rename…` for an overwritten file |
-| `file.rename` | process | `from`, `to` (paths or null), `from_name`, `to_name`, `from_parent_inode`, `to_parent_inode`, `kind`, `inode`, `dev`, `exchange`, `syscall`, `serial` |
+| `file.rename` | process | `from`, `to` (paths or null), `from_name`, `to_name`, `from_parent_inode`, `to_parent_inode`, `kind`, `inode`, `dev`, `exchange`, `syscall`, `serial`; `path_basis` as in `file.create` |
 | `file.truncate` | process | `path` or null, `path_basis` `index`/`text`, `name`, `inode`, `dev`, `syscall`, `serial` |
 | `net.connect` | process | `family`, `addr`, `port` or `path`, `result` `ok` or errno name, `serial` |
 | `net.denied` | UDP: from port owner, else null | `where` `agent`/`host`, `reason` `rule`/`connection_cap`, `proto`, `src`, `sport`, `dst`, `dport`, `length`, `flags`, `icmp_type`, `icmp_code`. `conn` set, for example `tcp:10.200.0.2:35980>192.168.1.1:80#1` |
@@ -935,7 +914,7 @@ does it.
 
 | Event | `data` |
 |---|---|
-| `run.start` | `harness`, `command`, `tty`, `model`, `workdir`, `max_runtime_s`, `boot_id`, `kernel`, `version`, `config_sha256` |
+| `run.start` | `harness`, `harness_sha256`, `harness_installed`, `command`, `tty`, `model`, `workdir`, `max_runtime_s`, `boot_id`, `kernel`, `version`, `config_sha256` |
 | `run.mark` | `lost`, `counters`: what the kernel had counted before the run |
 | `run.ready` | `services`, `endpoints` |
 | `run.agent_start` | – |
@@ -948,7 +927,8 @@ does it.
 ### 8.3 `summary.json`
 
 ```json
-{"v": 1, "run": "20261226t230210z-7f3a", "harness": "testagent", "command": ["python3", "/opt/harness/testagent/agent.py"], "tty": false,
+{"v": 1, "run": "20261226t230210z-7f3a", "harness": "testagent", "harness_sha256": "…", "harness_installed": "2026-12-26T10:00:00Z",
+ "command": ["python3", "/opt/harness/testagent/agent.py"], "tty": false,
  "result": "complete", "reasons": [], "warnings": [],
  "ended_by": "exit", "exit": {"result": "success", "code": "exited", "status": "0"},
  "started": "…", "agent_started": "…", "agent_ended": "…", "finished": "…",
@@ -971,6 +951,7 @@ does it.
 
 | Field | Content |
 |---|---|
+| `harness_sha256`, `harness_installed` | a hash of the installed files, made at the end of the installation, and its time (`1-installer.md`, 4.6). The same hash means the same files. null for `verify` |
 | `reasons` | codes from 6.5 and 7.3; `proxy_fatal` if a `proxy.fatal` event exists; `dns_dropped` if `dns.stop` has `dropped` above 0 or is missing |
 | `warnings` | `endpoint_version`, `old_update`, `workdir_skipped`, `agent_on_host` |
 | `audit.raw_log` | where the raw audit log was kept and why, if `host.jsonl` could not be completed |
@@ -1004,7 +985,7 @@ JSON:
 | Events | Text |
 |---|---|
 | `proc.exec`, `package.command` | arguments, shell-quoted |
-| `shell.input` | the text, after `<`; `[cut]` if truncated |
+| `shell.input` | the program that read it or `-`, then `<` and the text; `[cut]` if truncated |
 | `proc.fork`, `proc.exit` | `-> <child>`; `status <n>` or `signal <n>` |
 | `file.*` | path, or `inode <n> name <name>`; `from -> to` |
 | `net.connect`, `net.denied`, `net.dns_redirected`, `conn.open`, `conn.refused` | protocol, address, port, result or reason |
@@ -1270,7 +1251,7 @@ already covers.
 | P14 | design 9 | "Output goes to `output.log`": as an inherited descriptor it could be truncated or used to fill the log volume | a pipe or a terminal, with a limit; escaped when printed |
 | P15 | design 9 | `complete` is not defined | logs are whole |
 | P16 | design 7, 12 | "Any 32-bit call as a tripwire" and "each must fail **and** leave the expected record": seccomp refuses first, so the rule cannot fire and most refusals leave nothing | the `SECCOMP` record for 32-bit calls; result only for the others. The rule stays for the case that the filter is missing |
-| P17 | design 7 | A **file** exchanged with `RENAME_EXCHANGE` against one of the same name is logged as a plain rename | accepted limit; directories are detected (3.4) |
+| P17 | design 7 | A **file** exchanged with `RENAME_EXCHANGE` against one of the same name is logged as a plain rename | accepted limit; directories are detected (docstring of `dirindex.py`) |
 | P18 | plan 1, `read_untrusted` | `O_NOFOLLOW` protects only the last component. An agent's symlinked directory would lead root to a file elsewhere | optional argument `root`: every component below it is opened without following links |
 | P19 | plan 1, `EventWriter` | `seq` always starts at 1, but finalising an interrupted run appends to its `run.jsonl` | optional argument `first_seq=1` |
 

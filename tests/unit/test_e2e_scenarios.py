@@ -767,6 +767,30 @@ def test_files_that_do_not_add_up_are_noticed(churned: Run, tmp_path: Path, name
     assert expected in "\n".join(problems)
 
 
+def test_a_few_unknown_paths_are_accepted_and_hide_nothing_else(
+    churned: Run, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forget(lines: list, name: str) -> list:
+        """One event without its path, as the converter writes it."""
+        n = next(n for n, line in enumerate(lines) if str(line["data"].get("path")).endswith(f"/{name}"))
+        data = lines[n]["data"] | {"path": None, "name": name.rpartition("/")[2]}
+        return [*lines[:n], lines[n] | {"data": data}, *lines[n + 1 :]]
+
+    def problems(folder: str, edit: Callable[[list], list]) -> str:
+        run = damaged(churned, tmp_path / folder, "run/host.jsonl", edit)
+        return "\n".join(churn_tests.trace_problems(run) + churn_tests.left_problems(run))
+
+    monkeypatch.setattr(churn_tests, "ONE_UNKNOWN_IN", 1000)
+    assert problems("one", lambda lines: forget(lines, "w2/kept4/inside")) == ""
+    assert "in another order" in problems("order", lambda lines: in_other_order(forget(lines, "w2/kept4/inside")))
+    wrong = problems("wrong", lambda lines: set_path(forget(lines, "w2/kept4/inside"), "/home/agent/work/elsewhere"))
+    assert "WRONG: worker" in wrong and "without its path" not in wrong
+    left = problems("left", lambda lines: without_path("file.delete", "/w5/t3")(forget(lines, "w2/kept4/inside")))
+    assert "the log says it is there, and it is not" in left
+    monkeypatch.undo()
+    assert "without its path" in problems("strict", lambda lines: forget(lines, "w2/kept4/inside"))
+
+
 def test_the_order_of_a_race_does_not_matter() -> None:
     """A file can be logged before its directory, and the end of the directory before that of the file."""
     files = churn_tests.Files()

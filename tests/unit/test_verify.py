@@ -21,13 +21,13 @@ from mitmproxy.certs import CertStore
 from eval_sandbox import config, constants, dns, probes, provision, render, supervisor, system, verify
 from eval_sandbox.events import EventWriter
 from eval_sandbox.gateway.bodies import BodyStore
-from eval_sandbox.hostlog.converter import convert
 from eval_sandbox.hostlog.dirindex import DirIndex
 from eval_sandbox.hostlog.inputlines import InputLines
 from eval_sandbox.hostlog.kmsg import Kmsg, parse_packet
 from eval_sandbox.portowner import Owner
 from eval_sandbox.probes import Answer, Attempt, Context, Probe, Reply, Result, record
 from tests.e2e.stub_llm import StubServer
+from tests.unit.hostlog.raw_log import convert
 from tests.unit.llm.gateway_thread import GatewayThread, endpoint
 from tests.unit.test_proxy_live import Backend, Proxy, free_port, serve_banner, serve_web
 

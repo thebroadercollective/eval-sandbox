@@ -1,4 +1,4 @@
-"""The agent's processes, to find the package manager behind a file.
+"""The agent's processes, to find the package manager behind a file and the program that read a line.
 
 Events must arrive in serial order, which is the order of completion, not of time.
 """
@@ -14,6 +14,11 @@ _FORGET_MS = 130_000
 _MAX_DEPTH = 4_096
 # Many processes end without a record: by SIGKILL, or by the plain exit call. 4,096 can live at the same time.
 _MAX_PROCS = 200_000
+# The time of an event is that of the last clock tick, which comes every millisecond on Ubuntu 24.04, cut to whole
+# milliseconds. So what it describes happened less than this much later.
+_CLOCK_MS = 2
+_MAX_PROGRAMS = 4  # of one process, for what it read a little earlier
+_MAX_EXE = 512  # bytes
 
 
 @dataclass(eq=False, slots=True)
@@ -27,7 +32,7 @@ class Command:
 
 @dataclass(eq=False, slots=True)
 class Proc:
-    """Children keep their ancestors in memory, so it must stay small: no arguments, no paths."""
+    """Children keep their ancestors in memory, so it must stay small: no arguments, and only short paths."""
 
     pid: int
     parent: "Proc | None"
@@ -35,6 +40,7 @@ class Proc:
     end_ms: int | None = None
     exec_ms: int | None = None  # the latest exec
     manager: Command | None = None
+    programs: tuple[tuple[int, bytes | None], ...] = ()  # the latest ones, each with the time when it was started
 
 
 class ProcTree:
@@ -55,22 +61,27 @@ class ProcTree:
             self._procs.move_to_end(pid)
         return proc
 
-    def exec(self, pid: int, ppid: int, ts_ms: int) -> Proc:
+    def exec(self, pid: int, ppid: int, ts_ms: int, exe: bytes | None = None) -> Proc:
         proc = self.touch(pid, ppid, ts_ms)
         proc.exec_ms = ts_ms
+        if exe is None or not proc.programs or proc.programs[-1][1] != exe:
+            proc.programs = (*proc.programs[1 - _MAX_PROGRAMS :], (ts_ms, _short(exe)))
         return proc
 
-    def fork(self, parent: int, child: int, ts_ms: int) -> None:
+    def fork(self, parent: int, child: int, ts_ms: int, exe: bytes | None = None) -> None:
+        """`exe`: the program of the parent, with which the child begins."""
         above = self._current(parent, ts_ms)
         if above is None:
             above = self._add(Proc(parent, None, ts_ms))
         proc = self._procs.get(child)
+        # The child cannot have read anything before this call, so there is no doubt about its first moments.
+        first = ts_ms - _CLOCK_MS, _short(exe)
         # The parent of a vfork goes on only after the child's exec, so the child can be known before its fork is
         # logged. Anything known from before the fork was another process with the same id.
         if proc is None or max(proc.start_ms, proc.exec_ms or 0) < ts_ms:
-            self._add(Proc(child, above, ts_ms))
+            self._add(Proc(child, above, ts_ms, programs=(first,)))
         else:
-            proc.parent, proc.start_ms = above, ts_ms
+            proc.parent, proc.start_ms, proc.programs = above, ts_ms, (first, *proc.programs)
 
     def exit(self, pid: int, ts_ms: int) -> None:
         proc = self._procs.get(pid)
@@ -82,6 +93,19 @@ class ProcTree:
             self._ended.popleft()
             if self._procs.get(oldest.pid) is oldest:
                 del self._procs[oldest.pid]
+
+    def program_of(self, pid: int, ts_ms: int) -> bytes | None:
+        """What the process was running when it finished a read at this time. None if the log does not say.
+
+        Ask only when all that was logged until then has been passed on.
+        """
+        proc = self._current(pid, ts_ms)
+        for started_ms, exe in reversed(proc.programs if proc else ()):
+            if ts_ms >= started_ms + _CLOCK_MS:
+                return exe
+            if ts_ms >= started_ms:
+                return None  # it can have read just before it started this program, or just after
+        return None
 
     def manager_of(self, pid: int) -> Command | None:
         """The nearest package manager among a process and its ancestors, also if that has ended."""
@@ -107,3 +131,7 @@ class ProcTree:
         if proc is None or (proc.end_ms is not None and proc.end_ms + _LATE_MS < ts_ms):
             return None
         return proc
+
+
+def _short(exe: bytes | None) -> bytes | None:
+    return exe if exe is not None and len(exe) <= _MAX_EXE else None

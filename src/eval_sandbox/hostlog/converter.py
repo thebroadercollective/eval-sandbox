@@ -6,19 +6,19 @@ versions of npm packages, are looked up by functions that the service injects.
 No event is dropped without a trace: what cannot be converted becomes a `log.error` with its serial, and is counted.
 """
 
-import json
+from __future__ import annotations  # or Python would build those of the inner functions again for each event
+
 import posixpath
 import stat
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 
 from eval_sandbox.constants import UIDS
-from eval_sandbox.hostlog.dirindex import UNKNOWN, Change, DirIndex, Ends, Key, Place
+from eval_sandbox.hostlog.dirindex import UNKNOWN, Change, DirIndex, Ends, Key, Named, Place
 from eval_sandbox.hostlog.packages import PackageDetector
 from eval_sandbox.hostlog.proctree import Command, ProcTree
 from eval_sandbox.hostlog.records import (
     RENAME_PARENTS,
-    Assembler,
     AuditEvent,
     PathItem,
     Record,
@@ -27,9 +27,9 @@ from eval_sandbox.hostlog.records import (
     decode_path,
     decode_sockaddr,
     fields,
-    parse_line,
 )
 from eval_sandbox.hostlog.rules import syscall_name
+from eval_sandbox.hostlog.tail import parse_marker
 
 # Linux values. Python's own depend on the system that this runs on.
 O_TRUNC = 0o1000
@@ -69,9 +69,19 @@ _CREATING = {"mkdir", "mkdirat", "mknod", "mknodat", "symlink", "symlinkat", "li
 _DELETING = {"unlink", "unlinkat", "rmdir"}
 _OPENING = {"open", "openat", "openat2", "creat"}
 _RENAMING = {"rename", "renameat", "renameat2"}
+# The arguments with the directories that relative names belong to. All other calls take the working directory.
+_DIRECTORIES = {
+    "openat": (0,),
+    "mkdirat": (0,),
+    "mknodat": (0,),
+    "unlinkat": (0,),
+    "symlinkat": (1,),
+    "linkat": (2,),
+    "renameat": (0, 2),
+    "renameat2": (0, 2),
+}
 
 _READ_AFTER_MS = 30_000
-_ALWAYS = 1 << 62  # later than any time in a log
 _MAX_FAILURES = 1_000  # of the index while it is closed
 
 
@@ -127,6 +137,7 @@ class _Question:
     places: list[Place | None]
     answer: Callable[[list[Ends], list[bytes | None]], None]
     size: int = 0  # of the text that `answer` keeps, apart from names
+    named: dict[Key, Named] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -137,15 +148,6 @@ class _NewFile:
     key: Key
     ts_ms: int
     command: Command | None
-
-
-class _ManagerThen:
-    """Answers `PackageDetector` for the time of a call. Later the process may run another program."""
-
-    command: Command | None = None
-
-    def manager_of(self, pid: int) -> Command | None:
-        return self.command
 
 
 class Converter:
@@ -167,20 +169,19 @@ class Converter:
         self._find_version = find_version
         self._uid = uid
         self._ready: list[Out] = []
+        self._caller: dict[str, int] = {}  # what the index is told about the process of the present event
         self._clock = 0
         self._late = self._conflicts = 0  # of the index, as far as they are dealt with
         self._contradicted = False  # what the index knew about a directory does not fit the event being answered
-        self._asked: dict[object, tuple[int, int, _Question]] = {}  # what the index has not answered: serial, time
+        self._asked: dict[int, tuple[int, int, _Question]] = {}  # what the index has not answered, by id: serial, time
         self._new_files: dict[int, _NewFile] = {}  # by serial
         self._versions: dict[int, str | None] = {}  # what was in them
-        self._version: str | None = None  # for the package that is being reported
         self._procs = ProcTree()
-        self._then = _ManagerThen()
-        self._packages = PackageDetector(self._package_event, self._then, self._read_package)
+        self._packages = PackageDetector(self._package_event)
 
     def feed(self, ev: AuditEvent) -> None:
         self._clock = max(self._clock, ev.ts_ms)
-        question = None
+        question, self._caller = None, {}
         try:
             question = self._convert(ev)
         except Exception as e:  # one event must not hide the rest of the log
@@ -189,10 +190,14 @@ class Converter:
             if question:
                 self._ask(ev, question)
             else:
-                self._index.observe(ev.ts_ms)
+                self._index.observe(ev.ts_ms, serial=ev.serial, **self._caller)
             if self._index.late_changes > self._late:
                 self._late = self._index.late_changes
-                raise Damaged("came so late that paths given out before it may be wrong")
+                late = self._clock - ev.ts_ms
+                raise Damaged(
+                    f"this change of a directory or link was logged {late} ms after it began, when paths of other "
+                    "events were already written. No record is lost or damaged, but some of those paths may be wrong"
+                )
         except Exception as e:
             self._fail(ev.serial, ev.ts_ms, e)
         self._read_new_files()
@@ -207,6 +212,10 @@ class Converter:
             self._fail(None, self._clock, e)
         self._read_new_files()
         self._flush()
+
+    def program_of(self, pid: int, ts_ms: int) -> bytes | None:
+        """What the process was running at a time that all events so far have passed. None if the log does not say."""
+        return self._procs.program_of(pid, ts_ms)
 
     def close(self) -> None:
         self._read_new_files(closing=True)
@@ -255,6 +264,8 @@ class Converter:
         if "SYSCALL" not in records:
             if parts := sorted(_PARTS & records.keys()):
                 raise Damaged(f"no SYSCALL record, only {' '.join(parts)}")
+            if any(parse_marker(rec) for rec in records.get("USER", ())):
+                self._caller = {"pid": 0}  # the supervisor sends one after the other
             return None  # not about a system call
 
         values = fields(records["SYSCALL"][0].body)
@@ -265,6 +276,7 @@ class Converter:
         pid, ppid = int(values["pid"]), int(values["ppid"])
         arch, number = int(values["arch"], 16), int(values["syscall"])
         self._procs.touch(pid, ppid, ev.ts_ms)
+        self._caller = {"pid": pid, "parent": ppid}
         if arch == ARCH_I386:
             self._blocked(ev, pid, values, "32bit", number)
             return None
@@ -291,6 +303,8 @@ class Converter:
             self._fork(call)
         else:
             question = self._file(call)
+            if question:
+                question.size += sum(len(named.path) for named in question.named.values())
             call.records, call.values = {}, {}  # the answer comes a minute later and does not need them
             return question
         return None
@@ -309,12 +323,14 @@ class Converter:
             "serial": call.serial,
         }
         self._out("proc.exec", call.ts_ms, call.pid, data)
-        proc = self._procs.exec(call.pid, call.ppid, call.ts_ms)
+        self._caller["threads"] = False  # the others have ended
+        proc = self._procs.exec(call.pid, call.ppid, call.ts_ms, exe)
         self._packages.on_exec(proc, argv, None if cwd is None else _text(cwd), call.serial)
 
     def _fork(self, call: _Call) -> None:
         flags = call.values["a0"] if call.name == "clone" else None
         if flags and int(flags, 16) & CLONE_THREAD:
+            self._caller["threads"] = True
             return
         child = call.exit()
         if child is None:
@@ -322,8 +338,10 @@ class Converter:
         data = {"child": child, "syscall": call.name, "flags": flags, "serial": call.serial}
         if call.name == "clone3":
             data["thread"] = None  # its flags are in memory, so nobody knows
+            self._caller["threads"] = True
         self._out("proc.fork", call.ts_ms, call.pid, data)
-        self._procs.fork(call.pid, child, call.ts_ms)
+        self._procs.fork(call.pid, child, call.ts_ms, decode(call.values.get("exe")))
+        self._caller["child"] = child
 
     def _exit(self, call: _Call) -> None:
         status = call.argument(0) & 0xFF
@@ -454,6 +472,8 @@ class Converter:
         command = self._procs.manager_of(call.pid)
         for item, parent, name in zip(created, parents, names, strict=True):
             self._note_new_file(call, item, _place(parent, name), command)
+            self._note_link(call, item, name)
+        named = _named(call, items)
 
         def answer(ends: list[Ends], _paths: list[bytes | None]) -> None:
             for item, parent, name, (_, path) in zip(created, parents, names, ends, strict=True):
@@ -471,6 +491,7 @@ class Converter:
                 }
                 if not stat.S_ISLNK(item.mode):
                     del data["target"]
+                data |= _basis(named)
                 self._out("file.create", call.ts_ms, call.pid, data)
                 if path and not stat.S_ISDIR(item.mode):
                     self._entry(call, path, False, command)
@@ -479,20 +500,27 @@ class Converter:
             Change(item.key, None, _place(parent, name), stat.S_ISDIR(item.mode))
             for item, parent, name in zip(created, parents, names, strict=True)
         ]
-        return _Question(changes, [], answer, len(target or b""))
+        return _Question(changes, [], answer, len(target or b""), named)
 
     def _delete(self, call: _Call, items: list[PathItem], deleted: list[PathItem]) -> _Question:
         gone = [(_bare(item), _last(item.name), _bare(_parent_of(item, items))) for item in deleted]
         changes = [Change(item.key, _place(parent, name), None, stat.S_ISDIR(item.mode)) for item, name, parent in gone]
+        named = _named(call, items)
 
         def answer(ends: list[Ends], _paths: list[bytes | None]) -> None:
             for (item, name, parent), (path, _) in zip(gone, ends, strict=True):
-                self._deleted(call, item, name, parent, path)
+                self._deleted(call, item, name, parent, path, named)
 
-        return _Question(changes, [], answer)
+        return _Question(changes, [], answer, named=named)
 
     def _deleted(
-        self, call: _Call, item: PathItem, name: bytes | None, parent: PathItem | None, path: bytes | None
+        self,
+        call: _Call,
+        item: PathItem,
+        name: bytes | None,
+        parent: PathItem | None,
+        path: bytes | None,
+        named: dict[Key, Named],
     ) -> None:
         data = {
             "path": path,
@@ -504,7 +532,7 @@ class Converter:
             "syscall": call.name,
             "serial": call.serial,
         }
-        self._out("file.delete", call.ts_ms, call.pid, data)
+        self._out("file.delete", call.ts_ms, call.pid, data | _basis(named))
         self._gone(path)
 
     def _rename(
@@ -534,16 +562,22 @@ class Converter:
         moved, over, other = _bare(moved), _bare(over), _bare(other)
 
         moves = [(moved, old, new)] if other is None else [(moved, old, new), (other, new, old)]
-        changes = [Change(item.key, _place(*a), _place(*b), stat.S_ISDIR(item.mode)) for item, a, b in moves]
+        can_exchange = call.name == "renameat2"
+        changes = [
+            Change(item.key, _place(*a), _place(*b), stat.S_ISDIR(item.mode), can_exchange) for item, a, b in moves
+        ]
         if over:
             changes.insert(0, Change(over.key, _place(*new), None, stat.S_ISDIR(over.mode)))
         command = self._procs.manager_of(call.pid)
         if other is None:  # two package.json would need two versions; nobody exchanges them
             self._note_new_file(call, moved, _place(*new), command)
+        for item, _, (_, name) in moves:
+            self._note_link(call, item, name)
+        named = _named(call, items)
 
         def answer(ends: list[Ends], _paths: list[bytes | None]) -> None:
             if over:
-                self._deleted(call, over, new[1], new[0], ends[0][0])
+                self._deleted(call, over, new[1], new[0], ends[0][0], named)
                 ends = ends[1:]
             # Of an exchange of equal names the log shows only the second object, as if it had moved the wrong way. For
             # directories the index notices.
@@ -567,11 +601,11 @@ class Converter:
                     "syscall": call.name,
                     "serial": call.serial,
                 }
-                self._out("file.rename", call.ts_ms, call.pid, data)
+                self._out("file.rename", call.ts_ms, call.pid, data | _basis(named))
                 if after:
                     self._entry(call, after, stat.S_ISDIR(item.mode), command)
 
-        return _Question(changes, [], answer)
+        return _Question(changes, [], answer, named=named)
 
     def _truncate(self, call: _Call, items: list[PathItem], at_cwd: bool) -> _Question | None:
         found = [i for i in items if i.nametype == "NORMAL" and stat.S_ISREG(i.mode) and i.key]
@@ -580,9 +614,10 @@ class Converter:
         item, name = _bare(found[0]), _last(found[0].name)
         text = _as_passed(found[0].name, call.cwd() if at_cwd else None)
         parent = next((i for i in items if i.nametype == "PARENT"), None)
+        named = _named(call, items)
 
         def answer(_ends: list[Ends], paths: list[bytes | None]) -> None:
-            path, basis = paths[0], "index"
+            path, basis = paths[0], _basis(named).get("path_basis", "index")
             # The directory is the one of the file itself, and the name is as passed. If that was a symlink to another
             # directory, the two do not belong together, and only what the program passed is certain.
             if text is not None and path != posixpath.normpath(text):
@@ -604,7 +639,7 @@ class Converter:
         if parent is None or parent.key is None or name is None:
             write(text, "text")
             return None
-        return _Question([], [(parent.key, name)], answer, len(text or b""))
+        return _Question([], [(parent.key, name)], answer, len(text or b""), named)
 
     # --- waiting for paths
 
@@ -614,11 +649,21 @@ class Converter:
         def ready(ends: list[Ends], paths: list[bytes | None]) -> None:
             self._contradicted = self._index.conflicts > self._conflicts
             self._conflicts = self._index.conflicts
-            if self._asked.pop(ready, None):
+            if self._asked.pop(id(question), None):
                 self._answer(serial, ts_ms, question, ends, paths)
 
-        self._asked[ready] = serial, ts_ms, question
-        self._index.event(serial, ts_ms, question.changes, question.places, ready, question.size)
+        self._asked[id(question)] = serial, ts_ms, question  # not by `ready`, which would then refer to itself
+        self._index.event(
+            serial,
+            ts_ms,
+            question.changes,
+            question.places,
+            ready,
+            question.size,
+            over=ev.over,
+            named=question.named,
+            **self._caller,
+        )
 
     def _answer(
         self, serial: int, ts_ms: int, question: _Question, ends: list[Ends], paths: list[bytes | None]
@@ -634,9 +679,8 @@ class Converter:
     # --- packages
 
     def _entry(self, call: _Call, path: bytes, is_dir: bool, command: Command | None) -> None:
-        self._then.command, self._version = command, self._versions.get(call.serial)
-        self._packages.on_entry(_text(path), is_dir, call.pid, call.ts_ms, call.serial)
-        self._packages.tick(_ALWAYS)  # the version is known, so there is nothing to wait for
+        version = self._versions.get(call.serial)
+        self._packages.on_entry(_text(path), is_dir, call.pid, call.ts_ms, call.serial, command, version)
 
     def _gone(self, path: bytes | None) -> None:
         if path:
@@ -646,12 +690,13 @@ class Converter:
         # Paths went in as text, because that is what the detector works with.
         self._out(event, ts_ms, pid, {name: _original(value) for name, value in data.items()})
 
-    def _read_package(self, _path: str) -> bytes | None:
-        return None if self._version is None else json.dumps({"version": self._version}).encode()
-
     def _note_new_file(self, call: _Call, item: PathItem, place: Place, command: Command | None) -> None:
         if place[1] == b"package.json" and place != UNKNOWN and stat.S_ISREG(item.mode):
             self._new_files[call.serial] = _NewFile(place, item.key, call.ts_ms, command)
+
+    def _note_link(self, call: _Call, item: PathItem, name: bytes | None) -> None:
+        if stat.S_ISLNK(item.mode):
+            self._index.link(name, call.ts_ms)
 
     def _read_new_files(self, closing: bool = False) -> None:
         """What a package manager has written is complete when it ends, or 30 s later."""
@@ -669,23 +714,6 @@ class Converter:
                 self._versions[serial] = self._find_version(serial, _text(path), file.key)
         except Exception as e:
             self._fail(serial, file.ts_ms, e)
-
-
-def convert(
-    lines: Iterable[bytes], index: DirIndex, find_version: FindVersion = lambda *_: None, first_serial: int = 0
-) -> list[Out]:
-    """The events of a complete raw log."""
-    out: list[Out] = []
-    assembler, converter = Assembler(first_serial), Converter(out.append, index, find_version)
-    for line in lines:
-        rec = parse_line(line)
-        if rec and not rec.type.startswith("DAEMON_"):
-            for ev in assembler.feed(rec):
-                converter.feed(ev)
-    for ev in assembler.close():
-        converter.feed(ev)
-    converter.close()
-    return out
 
 
 def _some(items: list[PathItem], kind: str) -> list[PathItem]:
@@ -760,6 +788,44 @@ def _name_of_merged_link(call: _Call, items: list[PathItem], record: bytes | Non
     names = {record, *(record[length:] for length in lengths)}
     names = {name for name in names if name and b"/" not in name and len(name) <= NAME_MAX}
     return names.pop() if len(names) == 1 else None
+
+
+def _named(call: _Call, items: list[PathItem]) -> dict[Key, Named]:
+    """The directories of the call, with the absolute paths by which the program reached them.
+
+    A PARENT record has the directory part of the name that was passed, with its slash, or, if there is none, the
+    working directory, although the name may belong to another one. The kernel knows the working directory by its real
+    path, not by the one that the program used.
+    """
+    if call.name == "openat2":
+        return {}  # its flags can give an absolute path another meaning
+    followed = b""
+    if call.name in _OPENING:  # if the last name is a link, the directory is the one of its target
+        followed = next((_last(i.name) for i in items if i.nametype in ("CREATE", "NORMAL")), None)
+        if followed is None:
+            return {}
+    cwd = call.cwd()
+    here = all(call.argument(n) & 0xFFFFFFFF == AT_FDCWD for n in _DIRECTORIES.get(call.name, ()))
+    if cwd is None or cwd.endswith(b" (deleted)"):
+        here = False
+    found = {}
+    for item in items:
+        if item.nametype != "PARENT" or item.key is None or item.name is None:
+            continue
+        path = item.name
+        if not path.endswith(b"/") or not path.startswith(b"/"):
+            if not here:
+                continue
+            path = cwd + b"/" + path if path.endswith(b"/") else cwd
+        names = [name for name in path.split(b"/") if name not in (b"", b".")]
+        if b".." not in names:
+            found[item.key] = Named(b"/" + b"/".join(names), followed)
+    return found
+
+
+def _basis(named: dict[Key, Named]) -> dict[str, str]:
+    """Says that a path of the event comes from what the program passed, and not from the index."""
+    return {"path_basis": "text"} if any(directory.used for directory in named.values()) else {}
 
 
 def _as_passed(name: bytes | None, cwd: bytes | None) -> bytes | None:

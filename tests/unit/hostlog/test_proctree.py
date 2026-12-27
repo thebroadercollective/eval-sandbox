@@ -188,3 +188,28 @@ def test_a_recorded_run():
     daemon = next(proc for proc in seen.values() if proc.parent not in (main, None))
     assert parents == {main, daemon.parent}
     assert daemon.parent.parent is main  # the record of its exec names process 1
+
+
+def test_the_program_at_a_time(tree):
+    tree.exec(10, 1, 100, b"/bin/sh")
+    tree.fork(10, 11, 200, b"/bin/sh")
+    tree.exec(11, 10, 300, b"/bin/wc")
+    assert [tree.program_of(10, ms) for ms in (99, 100, 101, 102, 500)] == [None, None, None, b"/bin/sh", b"/bin/sh"]
+    assert [tree.program_of(11, ms) for ms in (200, 299, 300, 301, 302)] == [b"/bin/sh"] * 2 + [None] * 2 + [b"/bin/wc"]
+    tree.exec(11, 10, 400, b"/bin/wc")  # the same again, so it does not matter which of the two it was
+    assert tree.program_of(11, 400) == b"/bin/wc"
+    assert tree.program_of(12, 400) is None
+
+
+def test_the_program_of_a_process_whose_fork_is_logged_after_its_exec(tree):
+    tree.exec(11, 10, 205, b"/bin/wc")
+    tree.fork(10, 11, 200, b"/bin/sh")
+    assert [tree.program_of(11, ms) for ms in (199, 203, 206, 207)] == [None, b"/bin/sh", None, b"/bin/wc"]
+
+
+def test_only_the_latest_programs_are_remembered(tree):
+    for n in range(100):
+        tree.exec(10, 1, 100 * n, b"/bin/%d" % n)
+    tree.exec(10, 1, 20_000, b"/" + b"x" * 5_000)
+    assert [tree.program_of(10, ms) for ms in (150, 9_950, 20_010)] == [None, b"/bin/99", None]
+    assert len(tree.touch(10, 1, 20_000).programs) <= 5

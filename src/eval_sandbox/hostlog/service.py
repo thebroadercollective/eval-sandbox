@@ -5,7 +5,9 @@ do not say, and was looked up in the agent's directories instead, is saved in `l
 has it too. Only the kernel log is stored nowhere else: its events are taken over from the old `host.jsonl`.
 """
 
+import gc
 import json
+import math
 import os
 import re
 import select
@@ -13,19 +15,20 @@ import signal
 import stat
 import sys
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
 from eval_sandbox import constants, portowner, system
-from eval_sandbox.events import EventWriter
+from eval_sandbox.events import HEAD, EventWriter
 from eval_sandbox.hostlog import packages, tail
 from eval_sandbox.hostlog.converter import Converter, FindVersion, Out
 from eval_sandbox.hostlog.dirindex import ROOTS, DirIndex, Key, Root
 from eval_sandbox.hostlog.inputlines import InputLines
 from eval_sandbox.hostlog.kmsg import Kmsg, KmsgClock, clock_line, parse_kmsg, parse_packet
-from eval_sandbox.hostlog.records import Assembler, Record, parse_line
+from eval_sandbox.hostlog.records import Assembler, AuditEvent, Record, parse_line
 
 KMSG = "/dev/kmsg"
 POLL_SECONDS = 0.2
@@ -43,12 +46,15 @@ FRESH_SECONDS = 2.0  # a kernel line older than this says nothing about the sock
 LOOKUP_SECONDS = 30.0
 MAX_ENTRIES = 10_000  # of a directory that is searched for a name
 MAX_PACKAGE_JSON = 1 << 20
+# How far the audit log must be past a line of input before it is said which program read it. A record that comes even
+# later can only make that unknown, not wrong.
+INPUT_WAITS_MS = 5_000
+MAX_INPUT_WAITING = 100_000  # lines, or
+MAX_INPUT_BYTES = 64 * 1024 * 1024
 
 _NOT_READ = "unread "  # begins the kind of a row in lookups.log
 _BOOT = re.compile(rb"type=DAEMON_START msg=audit\(")
-_FROM_KERNEL_LOG = re.compile(
-    rb'\{"v":1,"ts":"[^"]*","run":"[^"]*","src":"host","event":"net\.(?:denied|dns_redirected)"'
-)
+_FROM_KERNEL_LOG = {b"net.denied", b"net.dns_redirected"}
 
 
 @dataclass
@@ -91,7 +97,8 @@ class Lookups:
         self._roots = roots
         self._left = LOOKUP_SECONDS
         self._refused = False  # the latest question
-        self.names: list[list] = []  # for `DirIndex.load`
+        self.names: list[list] = []  # this and `links` are for `DirIndex.load`
+        self.links: list[str] | None = []
         self._versions: dict[int, str | None] = {}
         self._fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
         content = path.read_bytes()
@@ -101,7 +108,9 @@ class Lookups:
             except ValueError:
                 continue  # the last one, if the service was killed while it wrote
             self.not_read += kind.startswith(_NOT_READ)
-            if kind.endswith("name"):
+            if kind == "links":
+                self.links = row[0]
+            elif kind.endswith("name"):
                 self.names.append(row)
             else:
                 self._versions[row[0]] = row[1]
@@ -120,6 +129,10 @@ class Lookups:
             return look(*args)
         finally:
             self._left -= time.monotonic() - began
+
+    def save_links(self, names: list[str] | None) -> None:
+        """The names of the symbolic links that were there before the agent."""
+        _write(self._fd, json.dumps(["links", names]).encode() + b"\n")
 
     def save_name(self, row: list) -> None:
         self._save("name", row)
@@ -232,8 +245,10 @@ class Pipeline:
         self._end_ms = 0
         self._assembler = Assembler(first_serial or 0)
         self._converter = Converter(self._out, index, find_version)
-        self._input_events: list[Out] = []
-        self._input = InputLines(lambda *fields: self._input_events.append(Out(*fields)))
+        self._audit_ms = 0.0  # all that was logged until then has been converted
+        self._typed: deque[Out] = deque()  # lines of input that wait for the audit log
+        self._typed_bytes = 0
+        self._input = InputLines(self._read_line)
 
     def emit(self, event: str, data: dict, **envelope) -> None:
         self._writer.emit(event, data, **envelope)
@@ -256,8 +271,13 @@ class Pipeline:
         if kept and self._copy is not None:
             _write(self._copy, b"\n".join(kept) + b"\n")
         for rec in records:
-            for ev in self._assembler.feed(rec):
-                self._converter.feed(ev)
+            self._convert(self._assembler.feed(rec))
+
+    def _convert(self, events: Iterable[AuditEvent]) -> None:
+        for ev in events:
+            self._converter.feed(ev)
+            self._audit_ms = max(self._audit_ms, ev.ts_ms)
+            self._give_input()
 
     def _belongs(self, line: bytes, rec: Record | None) -> bool:
         stats = self.stats
@@ -289,17 +309,39 @@ class Pipeline:
 
     def audit_idle(self, now_ms: int) -> None:
         """Everything that was in the audit log at `now_ms` has been read."""
-        for ev in self._assembler.expire(now_ms):
-            self._converter.feed(ev)
+        self._convert(self._assembler.expire(now_ms))
         if not self._assembler.waiting:
             self._converter.tick(now_ms)
+
+    def audit_ended(self) -> None:
+        self._convert(self._assembler.close())
+        self._audit_ms = math.inf
+        self._give_input()
+
+    @property
+    def wants_input(self) -> bool:
+        """False while so many lines wait for the audit log that the next ones should stay in their file."""
+        return len(self._typed) < MAX_INPUT_WAITING and self._typed_bytes < MAX_INPUT_BYTES
 
     def shell_input(self, lines: Iterable[bytes]) -> None:
         for line in lines:
             self._guarded(self._input.feed, line)
+        self._give_input()
 
     def input_idle(self) -> None:
         self._guarded(self._input.idle)
+        self._give_input()
+
+    def _read_line(self, event: str, ts_ms: int, pid: int | None, data: dict) -> None:
+        self._typed.append(Out(event, ts_ms, pid, data))
+        self._typed_bytes += len(data["text"])
+
+    def _give_input(self) -> None:
+        while self._typed and self._typed[0].ts_ms + INPUT_WAITS_MS < self._audit_ms:
+            out = self._typed.popleft()
+            self._typed_bytes -= len(out.data["text"])
+            out.data["exe"] = self._converter.program_of(out.pid, out.ts_ms)
+            self._out(out)
 
     def _guarded(self, step: Callable, *args) -> None:
         """As in the converter: one line must not hide the rest, but an error of `emit` must stop the service."""
@@ -307,16 +349,13 @@ class Pipeline:
             step(*args)
         except Exception as e:
             error = {"serial": None, "error": f"shell input: {type(e).__name__}: {e}"}
-            self._input_events.append(Out("log.error", time.time_ns() // 1_000_000, None, error))
+            self._out(Out("log.error", time.time_ns() // 1_000_000, None, error))
             self.stats.convert_errors += 1
-        events, self._input_events = self._input_events, []
-        for out in events:
-            self._out(out)
 
     def close(self) -> Stats:
+        self.audit_ended()
         self._guarded(self._input.close)
-        for ev in self._assembler.close():
-            self._converter.feed(ev)
+        self._give_input()
         self._converter.close()
         stats = self.stats
         stats.missing_serials, stats.gaps = self._assembler.missing, self._assembler.gaps
@@ -386,6 +425,7 @@ class Service:
         lookups = Lookups(self._dir / "lookups.log", self._roots)
         index = DirIndex(find_name=lookups.find_name, save_name=lookups.save_name)
         index.scan(self._roots)
+        lookups.save_links(index.links())
         _replace(self._dir / "dirs.json", index.dump())
         start = tail.find_marker(self._audit_dir, "start", self._run)
         if start is None:
@@ -402,6 +442,7 @@ class Service:
         self._follow(pipeline, kernel_log, tailer, typed)
 
         self._read_kernel_log(pipeline, kernel_log)
+        pipeline.audit_ended()
         while lines := typed.read():
             pipeline.shell_input(lines)
         pipeline.shell_input(typed.rest())
@@ -438,11 +479,12 @@ class Service:
                 pipeline.audit_idle(int(now * 1000))
             nothing = 0 if lines else nothing + 1
 
-            typed_lines = typed.read()
+            reads_input = pipeline.wants_input
+            typed_lines = typed.read() if reads_input else []
             if typed_lines:
                 pipeline.shell_input(typed_lines)
                 last_typed = moment
-            elif moment - last_typed >= INPUT_IDLE_SECONDS:
+            elif reads_input and moment - last_typed >= INPUT_IDLE_SECONDS:
                 pipeline.input_idle()
 
             if pipeline.stats.end_seen and ended is None:
@@ -513,7 +555,14 @@ class _Lines:
         return [self._rest] if self._rest else []
 
 
+def _collect_seldom() -> None:
+    # Up to 100,000 events wait in memory. By default Python searches them for reference cycles so often that this takes
+    # a third of the time, and there are none.
+    gc.set_threshold(50_000, 20, 10)
+
+
 def main() -> int:
+    _collect_seldom()
     try:
         service = Service(Path(os.environ["RUN_DIR"]), os.environ["RUN_ID"])
         signal.signal(signal.SIGTERM, lambda *_: service.stop())
@@ -532,6 +581,7 @@ def rebuild(run_dir: Path, audit_dir: Path = tail.AUDIT_DIR) -> Stats:
 
     Reads the live log if it still has the run, else the run's own copy. Can be repeated, also after it was interrupted.
     """
+    _collect_seldom()
     run = run_dir.name
     source = audit_dir
     start = tail.find_marker(audit_dir, "start", run)
@@ -546,7 +596,7 @@ def rebuild(run_dir: Path, audit_dir: Path = tail.AUDIT_DIR) -> Stats:
         rows = json.loads((run_dir / "dirs.json").read_bytes())
     except (FileNotFoundError, ValueError):
         rows = []  # killed before the scan was saved, so before the agent started
-    index = DirIndex.load(rows, lookups.names, **looking)
+    index = DirIndex.load(rows, lookups.names, lookups.links, **looking)
 
     new_events, new_copy = run_dir / "host.jsonl.new", run_dir / "audit.log.new"
     for path in (new_events, new_copy):
@@ -558,18 +608,21 @@ def rebuild(run_dir: Path, audit_dir: Path = tail.AUDIT_DIR) -> Stats:
     for old in _events_from_kernel_log(run_dir / "host.jsonl"):
         envelope = {name: old.get(name) for name in ("ts", "pid", "pids", "conn")}
         pipeline.emit(old["event"], old["data"], **envelope)
+    typed = _Lines(run_dir / "shellinput.log") if (run_dir / "shellinput.log").exists() else None
     if start:
         tailer = tail.Tailer(source, start)
         nothing = 0
         while not pipeline.finished and nothing < NOTHING_LEFT:
+            if typed:
+                _read_ahead(pipeline, typed)
             lines = tailer.read(READ_BYTES)
             pipeline.audit(lines)
             nothing = 0 if lines else nothing + 1
         tailer.close()
-    typed = run_dir / "shellinput.log"
-    if typed.exists():
-        with open(typed, "rb") as file:
-            pipeline.shell_input(line.rstrip(b"\n") for line in file)
+    pipeline.audit_ended()
+    if typed:
+        _read_ahead(pipeline, typed)
+        pipeline.shell_input(typed.rest())
     stats = pipeline.close()
     stats.kmsg_lost = stats.lookups = stats.lookups_failed = None
     stats.files_not_read = lookups.not_read
@@ -584,6 +637,15 @@ def rebuild(run_dir: Path, audit_dir: Path = tail.AUDIT_DIR) -> Stats:
         new_copy.unlink()
     os.rename(new_events, run_dir / "host.jsonl")
     return stats
+
+
+def _read_ahead(pipeline: Pipeline, typed: _Lines) -> None:
+    """The input must be read before the part of the audit log that says which programs ran at that time."""
+    while pipeline.wants_input:
+        if not (lines := typed.read()):
+            pipeline.input_idle()
+            return
+        pipeline.shell_input(lines)
 
 
 def _roots_left(run: str) -> Sequence[Root]:
@@ -604,7 +666,8 @@ def _events_from_kernel_log(path: Path) -> Iterator[dict]:
         return
     with open(path, "rb") as file:
         for line in file:
-            if _FROM_KERNEL_LOG.match(line):
+            head = HEAD.match(line)
+            if head and head[3] in _FROM_KERNEL_LOG:
                 try:
                     yield json.loads(line)
                 except ValueError:

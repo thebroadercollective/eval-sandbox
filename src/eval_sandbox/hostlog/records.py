@@ -4,7 +4,7 @@ import binascii
 import heapq
 import ipaddress
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # Which of the two PARENT records of a rename comes first. The kernel logs the new directory before the old one.
 RENAME_PARENTS = ("new", "old")
@@ -155,6 +155,10 @@ class AuditEvent:
     ts_ms: int
     records: list[Record]
     complete: bool
+    # When an event with this serial or a higher one had ended, so had this one. Mostly it is the event's own serial,
+    # which it gets with its first record, and that is written when the call ends. But an agent can have the beginning
+    # of a call logged too, by a seccomp filter.
+    over: int = field(default=0, compare=False)
 
 
 @dataclass(slots=True)
@@ -185,6 +189,7 @@ class Assembler:
         self.partial = 0
         self._first = self._next = first_serial
         self._clock = 0
+        self._newest = 0
         self._waiting: dict[int, _Waiting] = {}
         self._order: list[int] = []  # heap of the serials in _waiting
         self._late: dict[int, _Waiting] = {}
@@ -193,6 +198,7 @@ class Assembler:
         if rec.serial < self._first:
             return []
         self._clock = max(self._clock, rec.ts_ms)
+        self._newest = max(self._newest, rec.serial)
         late = rec.serial < self._next
         group = self._late if late else self._waiting
         waiting = group.get(rec.serial)
@@ -202,6 +208,8 @@ class Assembler:
                 self._not_missing(rec.serial)
             else:
                 heapq.heappush(self._order, rec.serial)
+        if rec.type == "SYSCALL":
+            waiting.event.over = self._newest + 1 if late or waiting.event.records else rec.serial
         waiting.event.records.append(rec)
         return self._deliver()
 

@@ -350,6 +350,15 @@ def test_events_come_in_serial_order_though_their_records_interleave():
     assert summary(assembler.feed(mixed[-1])) == [(1, kinds, True), (2, kinds, True), (3, kinds, True)]
 
 
+def test_an_event_says_which_ones_ended_after_it():
+    """A call that a seccomp filter logs has its serial from the beginning, and others can end before it does."""
+    records = [rec("SECCOMP", b"syscall=82"), *syscall_event(2), *syscall_event(1)]
+    events = feed(Assembler(1), records)
+    assert [(event.serial, event.over) for event in events] == [(1, 0), (2, 2), (1, 3)]
+    [event] = feed(Assembler(1), [rec("AVC"), rec("BPF", serial=7), *syscall_event(1)])
+    assert (event.serial, event.over) == (1, 8)
+
+
 def test_records_without_a_system_call_wait_two_seconds():
     assembler = Assembler(5)
     assembler.feed(rec("AVC", serial=5, ms=100))

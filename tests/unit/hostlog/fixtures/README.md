@@ -1,6 +1,6 @@
 # Captured host telemetry
 
-Real output of auditd and of the shell input recorder, each with a JSON file that says what really happened. Made on 2026-12-26 by
+Real output of auditd and of the shell input recorder, each with a JSON file that says what really happened. All but the last of the audit logs were made on 2026-12-26 by
 `tests/e2e/capture.py` on a clean Ubuntu 24.04.5 VM (kernel 6.8.0-163-generic, auditd 3.1.2, bpftrace 0.20.2, systemd 255, coreutils 9.4). To make
 them again, start from a clean VM; it takes about 35 seconds:
 
@@ -44,6 +44,13 @@ only `serial` was looked up, by process and order of calls (for `rm`: by inode).
 - `path_basis: "text"` marks truncations for which the log has only the text that the program passed.
 - `may_be_null`: the log does not hold enough to know the path. `null` is right, and so is the true path. Another path is wrong.
 - `misleading`: the log describes something else than what happened (see "Exchange" below).
+
+### A piece of a run under load: `piece-churn.log` and `.json`
+
+101 calls out of the middle of a run of `tests/e2e/churn.py` on the same VM on 2026-12-27, which made and deleted 230,000 files with eight processes in
+18 seconds. The lines are unedited. An inode is used again at once there, by another process, and the removal of the earlier directory is sometimes logged
+up to 0.3 s later. Because it is a piece, some of these records are missing. `first_serial` is that of the first call, `directories` is the tree
+at that moment, and `steps` has only paths, all as the programs wrote them down.
 
 ## Shell input: `input-<name>.log` and `.json`
 

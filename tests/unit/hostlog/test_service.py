@@ -16,10 +16,10 @@ import pytest
 from eval_sandbox import constants, system
 from eval_sandbox.events import LogWriteError
 from eval_sandbox.hostlog import service, tail
-from eval_sandbox.hostlog.converter import convert
 from eval_sandbox.hostlog.dirindex import DirIndex, Root
 from eval_sandbox.hostlog.service import Lookups, Service, rebuild
 from eval_sandbox.portowner import Owner
+from tests.unit.hostlog.raw_log import convert
 
 FIXTURES = Path(__file__).parent / "fixtures"
 RUN = "20261226t230210z-7f3a"
@@ -71,14 +71,14 @@ class Machine:
         return self.event(f"USER pid=9 uid=0 auid=1 ses=1 subj=unconfined msg='text={text} exe=\"/usr/sbin/auditctl\"'")
 
     def syscall(
-        self, number: int, *records: str, pid: int = 500, uid: int = 6100, ago: float = 0, **values: object
+        self, number: int, *records: str, pid: int = 500, uid: int = 6100, ago: float = 0, exe: str = "x", **values
     ) -> int:
         values = {"success": "yes", "exit": 0, "a0": "ffffff9c", "a1": 0, "a2": "241"} | values
         items = sum(record.startswith("PATH") for record in records)
         body = " ".join(f"{k}={v}" for k, v in values.items())
         first = f"SYSCALL arch=c000003e syscall={number} {body} items={items} ppid=1 pid={pid} uid={uid} "
         return self.event(
-            first + 'comm="x" exe="/usr/bin/x" key="es-file"', *records, "PROCTITLE proctitle=78", ago=ago
+            first + f'comm="x" exe="/usr/bin/{exe}" key="es-file"', *records, "PROCTITLE proctitle=78", ago=ago
         )
 
     def _path(self, item: int, kind: str, name: str | None, path: Path) -> str:
@@ -102,10 +102,11 @@ class Machine:
         made = self._path(4, "CREATE", None, path)
         return self.syscall(83, 'CWD cwd="/x"', parent, parents[0], before, parents[1], made)
 
-    def create(self, name: str, content: str = "", pid: int = 500) -> int:
+    def create(self, name: str, content: str = "", pid: int = 500, said: str = "/x/") -> int:
+        """`said` is the directory as the program passed it."""
         path = self.home / name
         path.write_text(content)
-        records = [self._path(0, "PARENT", "/x/", path.parent), self._path(1, "CREATE", f"/x/{path.name}", path)]
+        records = [self._path(0, "PARENT", said, path.parent), self._path(1, "CREATE", f"{said}{path.name}", path)]
         return self.syscall(257, 'CWD cwd="/x"', *records, pid=pid)
 
     def rename(self, old: str, new: str) -> int:
@@ -115,9 +116,9 @@ class Machine:
         names = [self._path(2, "DELETE", f"/x/{a.name}", b), self._path(3, "CREATE", f"/x/{b.name}", b)]
         return self.syscall(82, 'CWD cwd="/x"', *parents, *names)
 
-    def program(self, pid: int, *argv: str) -> int:
+    def program(self, pid: int, *argv: str, exe: str = "x") -> int:
         arguments = " ".join(f'a{n}="{arg}"' for n, arg in enumerate(argv))
-        return self.syscall(59, f"EXECVE argc={len(argv)} {arguments}", 'CWD cwd="/x"', pid=pid)
+        return self.syscall(59, f"EXECVE argc={len(argv)} {arguments}", 'CWD cwd="/x"', pid=pid, exe=exe)
 
     def exit(self, pid: int) -> int:
         return self.syscall(231, pid=pid, a0=0)
@@ -261,12 +262,90 @@ def test_events_are_written_while_the_run_goes_on(machine):
 
     machine.steps += [lambda: machine.create("work/f"), lambda: machine.exit(500)]
     machine.steps.append(lambda: (directory / "shellinput.log").write_bytes(record))
-    machine.steps += [*[lambda: None] * 10, look]  # 2 seconds: a line of input can still be out of order after 1 s
+    machine.steps += [*[lambda: None] * 30, lambda: machine.marker("heartbeat", 1)]  # 6 seconds, see INPUT_WAITS_MS
+    machine.steps += [*[lambda: None] * 2, look]
     machine.steps += [*[lambda: None] * 330, look]  # 68 seconds: a directory can still have been renamed after 65 s
     machine.steps.append(lambda: machine.marker("end"))
     stats = machine.service(directory).run()
     assert seen == [["proc.exit", "shell.input"], ["proc.exit", "shell.input", "file.create"]]
     assert stats.input_lost == 1  # the record that nobody can read
+
+
+def input_line(machine, pid: int, text: str, ago: float = 0) -> bytes:
+    at = round((machine.time - ago - T0) * 1e3) * 1_000_000 + 500_000
+    return b"in|%d|%d|%d|0|%s\n" % (at, pid, len(text) + 1, (text.encode() + b"\n").hex(" ").encode())
+
+
+@pytest.mark.parametrize("waiting", [1, 100_000], ids=["one line waits at a time", ""])
+def test_a_line_names_the_program_that_read_it(machine, monkeypatch, waiting, close_files):
+    """The lines come from another log, so it matters what the process was running then, not what it runs now."""
+    monkeypatch.setattr(service, "MAX_INPUT_WAITING", waiting)
+    monkeypatch.setattr(service, "READ_BYTES", 400)  # so that both logs are read in many pieces
+    typed = [b"clock|0|%d\nready\n" % (T0 * 1e9)]
+
+    def reads(pid, text, ago=0.0):
+        typed.append(input_line(machine, pid, text, ago))
+
+    machine.marker("start")
+    machine.program(7, "bash", exe="bash")
+    machine.time += 1
+    reads(7, "ls | wc")
+    machine.syscall(56, pid=7, exit=8, a0=0, exe="bash")
+    machine.program(8, "wc", exe="wc")
+    machine.time += 0.001
+    reads(8, "perhaps bash, just before it started wc")
+    machine.time += 0.001
+    reads(8, "a")
+    machine.syscall(56, pid=7, exit=9, a0=0, exe="bash")
+    reads(9, "a subshell")
+    reads(99, "nobody knows this one")
+    machine.time += 1
+    reads(7, "exec python3")
+    machine.time += 0.001
+    machine.program(7, "python3", exe="python3")
+    machine.time += 0.002
+    reads(7, "print()")
+    machine.exit(7)
+    machine.time += 20
+    machine.marker("heartbeat", 1)
+    machine.marker("end")
+    directory = machine.run_dir()
+    (directory / "shellinput.log").write_bytes(b"".join(typed))
+    machine.service(directory).run()
+    expected = {
+        "ls | wc": "/usr/bin/bash",
+        "perhaps bash, just before it started wc": None,
+        "a": "/usr/bin/wc",
+        "a subshell": "/usr/bin/bash",
+        "nobody knows this one": None,
+        "exec python3": "/usr/bin/bash",
+        "print()": "/usr/bin/python3",
+    }
+    assert {e["data"]["text"]: e["data"]["exe"] for e in of(directory, "shell.input")} == expected
+    live = content(directory)
+    rebuild(directory, machine.audit_dir)
+    assert content(directory) == live
+
+
+def test_lines_that_wait_for_the_audit_log_do_not_fill_the_memory(machine, monkeypatch, close_files):
+    monkeypatch.setattr(service, "MAX_INPUT_WAITING", 20)
+    monkeypatch.setattr(service, "READ_BYTES", 400)
+    waiting, read_line = [], service.Pipeline._read_line
+
+    def count(pipeline, *fields):
+        read_line(pipeline, *fields)
+        waiting.append(len(pipeline._typed))
+
+    monkeypatch.setattr(service.Pipeline, "_read_line", count)
+    machine.marker("start")
+    machine.time += 300
+    typed = b"".join(input_line(machine, 7, f"line {n}", ago=280 - n / 2) for n in range(500))
+    machine.steps += [*[lambda: None] * 100, lambda: machine.marker("heartbeat", 1), lambda: machine.marker("end")]
+    directory = machine.run_dir()
+    (directory / "shellinput.log").write_bytes(b"clock|0|%d\nready\n" % (T0 * 1e9) + typed)
+    machine.service(directory).run()
+    assert len(of(directory, "shell.input")) == 500
+    assert max(waiting) < 60
 
 
 def test_no_path_is_given_out_while_an_event_is_unfinished(machine):
@@ -276,7 +355,7 @@ def test_no_path_is_given_out_while_an_event_is_unfinished(machine):
 
     def half():
         (machine.home / "work" / "d").mkdir()
-        machine.create("work/d/f")
+        machine.create("work/d/f", pid=501)
         machine.log_mkdir("work/d", ago=0.01)
         content = machine.log.read_bytes()
         end = content.rindex(b"type=PATH")
@@ -641,6 +720,19 @@ def test_the_file_system_is_not_needed_for_what_was_looked_up(machine, monkeypat
     machine.log.touch()
     rebuild(directory, machine.audit_dir)
     assert content(directory) == expected
+
+
+def test_links_from_before_the_run_are_known_to_rebuild_as_well(machine):
+    (machine.home / "alias").symlink_to("work")
+    machine.marker("start")
+    machine.create("work/f", said="/home/agent/alias/")
+    machine.marker("end")
+    directory = machine.run_dir()
+    machine.service(directory).run()
+    live = content(directory)
+    assert [e["data"]["path"] for e in of(directory, "file.create")] == ["/home/agent/work/f"]
+    rebuild(directory, machine.audit_dir)
+    assert content(directory) == live
 
 
 def test_nothing_is_looked_up_in_the_directories_of_another_run(machine, monkeypatch, kill, close_files):
