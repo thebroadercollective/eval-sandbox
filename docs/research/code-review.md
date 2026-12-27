@@ -57,3 +57,25 @@ file and process calls without a record, apart from finding 11; ending hostlog w
 | 11 | low, unproven | `RENAME_WHITEOUT` leaves a file without a record | Documented |
 | 12 | low | The inodes of the agent volume are not checked before a run | Fix |
 | 13 | low | Tool matching trusts `argv[0]` | Fix: `exe` is shown, and a shell must be one |
+
+## Unnecessary complexity (2026-12-27)
+
+Verdict: about right, almost no dead code. The reviewer measured most proposals on copies. Decisions:
+
+| # | Finding | Decision |
+|---|---|---|
+| 1 | The committed directory index has six mechanisms that cause most of the unknown paths and prevent only one or two wrong ones | Taken: the rewrite replaces it, and each old mechanism stays only if it changes the result |
+| 2 | HTTP/2 between agent and fake sites: no requirement asks for it, and it caused two findings of the proxy review | Taken: only HTTP/1.1 is offered. Clients that speak nothing but HTTP/2, such as gRPC, cannot use a site; the log shows what they offered |
+| 3 | Two mechanisms wait for package versions | Taken: one, in the converter |
+| 4 | Unit tests with time limits so tight that a busy machine fails them | Taken: they count steps or allow ten times as much |
+| 5 | The same facts written twice: audit status, `sysctl.conf`, owners of a connection, the format of an event line, effort levels | Taken |
+| 6 | Code in the product that only tests use | Taken |
+| 7 | Tests of the test drivers pin how those work, about 1,000 lines | Later. Tests that show that a check notices damage stay in any case |
+| 8 | `gateway/config.py` and `proxy/config.py` validate files that we generated and whose hashes are compared before each run, about 110 lines | Later |
+| 9 | Replacing a harness keeps the old tree, which cannot be used anyway, about 40 lines | Later |
+| 10 | `install.sh` repeats settings of the Python modules, about 25 lines. Tests keep them equal | Later, together with a full pass of the installer suite |
+| 11 | The gateway's counting of header bytes rests on private attributes of aiohttp | Taken: a comment that explains the sum, and a test that fails if an upgrade moves them |
+| 12, 13 | A second port owner client; EDNS in `dns.py` | Left as they are |
+
+Suspected, tested and kept: the name rules in `toolmatch.py`, three rules in `sessions.py`, WebSocket messages, the SSH trial, the port owner and our own protocol detection. Each has a reason that the
+reviewer confirmed.
