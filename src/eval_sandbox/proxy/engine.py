@@ -19,6 +19,7 @@ HTTP/2 is off, so mitmproxy's code for it is not changed here. `ClientTls` refus
 
 import asyncio
 import contextlib
+import gc
 import heapq
 import itertools
 import logging
@@ -49,6 +50,7 @@ MIN_FRAGMENT = 4000  # of a WebSocket message. Smaller ones are joined
 MAX_CONTROL = 100  # pings and pongs of a WebSocket in one read
 MAX_HELD = 640 * 1024 * 1024  # by all connections together: what is not complete, or waits for a slow receiver
 STUCK = 1024 * 1024  # what a slow receiver costs besides, in buffers of asyncio and OpenSSL. Measured with TLS
+GARBAGE = 64 * 1024 * 1024  # bytes that ended connections have held before they are looked for
 MAX_ANSWERS = 1024 * 1024  # of our own to a client that sends and does not read
 READ = 65535  # bytes taken from a socket at once, like mitmproxy takes them from asyncio. Its default is 256 kB
 TURN, SLICE = 0.005, 0.02  # seconds of the processor: see `_Turns`, and what one connection gets in a turn at most
@@ -63,6 +65,29 @@ client_reads: WeakKeyDictionary[Client, int] = WeakKeyDictionary()
 # of a message in progress.
 _unfinished: WeakKeyDictionary[Connection, int] = WeakKeyDictionary()
 _budget = Budget(MAX_HELD)
+
+
+class _Garbage:
+    """Frees what ended connections have held.
+
+    The objects of a connection refer to each other, so Python only frees them when it looks for such cycles. It decides
+    when by the number of objects. A few connections with large messages would fill the memory long before.
+    """
+
+    def __init__(self) -> None:
+        self._size = 0
+
+    def add(self, size: int) -> None:
+        before, self._size = self._size, self._size + size
+        if before <= GARBAGE < self._size:
+            asyncio.get_running_loop().call_later(0.1, self._collect)  # the last tasks of the connection end first
+
+    def _collect(self) -> None:
+        self._size = 0
+        gc.collect()
+
+
+_garbage = _Garbage()
 
 
 class Deadline:
@@ -161,7 +186,7 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
         self._opening: dict[Connection, Deadline] = {}
         self._progress = asyncio.Event()
         self._server_event_lock = _TimedLock()
-        self.held = 0  # of the budget
+        self.held = self._most_held = 0  # of the budget
         self._used, self._used_at = 0.0, time.monotonic()  # seconds of the processor. Half is forgotten every second
         self._per_byte = WORST  # of the last read
 
@@ -185,6 +210,7 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
         if self._open:
             await asyncio.wait(list(self._open))
         _budget.hold(self, 0)
+        _garbage.add(self._most_held)
         await self.handle_hook(ClientClosedHook(self.client))
 
     async def handle_hook(self, hook: commands.StartHook) -> None:
@@ -252,7 +278,9 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
     def _hold(self) -> bool:
         waiting = [size for writer in self._open.values() if (size := writer.transport.get_write_buffer_size())]
         unfinished = sum(_unfinished.get(connection, 0) for connection in self.transports)
-        return _budget.hold(self, unfinished + sum(waiting) + STUCK * len(waiting))
+        granted = _budget.hold(self, unfinished + sum(waiting) + STUCK * len(waiting))
+        self._most_held = max(self._most_held, self.held)
+        return granted
 
     def log(self, message: str, level: int = logging.INFO, exc_info=None) -> None:
         super().log(message, level, exc_info)

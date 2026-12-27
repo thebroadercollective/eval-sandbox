@@ -588,9 +588,14 @@ Without this, mitmproxy reports "mitmproxy has crashed!" and carries on. If that
 being decided, it handles everything it has received so far again with each new read. That gave events for requests
 that never happened, and filled the memory and the disk.
 
-**Memory.** The unit has 2 GB. Measured on macOS with 1,000 connections of the worst kinds (both sides send and nobody
-reads; heads of 250 kB in both directions, with TLS), and with 90 unfinished WebSocket messages of 16 MB: 1.3 GiB at
-most. Without a limit for all together, 46 such messages reached 2 GiB. The same class `Budget` limits the gateway.
+**Memory.** The unit has 2 GB. Measured on the VM with 1,000 connections of the worst kinds at once (both sides send and nobody reads; heads of 250 kB in both
+directions, with TLS; unfinished WebSocket messages of 15 MB), some of them closed and opened again: 1.3 to 1.55 GiB, of which 420 MiB are the kernel's socket buffers. `MAX_HELD` counts
+neither those nor what a new connection needs at its beginning, so a lower limit would save hardly anything. Without a limit for all together, 46 unfinished messages
+reached 2 GiB. The same class `Budget` limits the gateway.
+
+What an ended connection has held must also go. Its objects refer to each other, and Python looks for such cycles by the number of objects, not by their size. 38 connections with
+15 MB each, again and again, reached 2 GiB within 35 s. So after every 64 MB that ended connections have held, we make Python look (`_Garbage`). That takes 10 to 60 ms, and 0.3 s with
+1,000 connections.
 
 **One connection must not hold up the others.** mitmproxy handles everything from one read without a pause, and piece by
 piece: 88 kB/s of chunks of one byte delayed everybody else by 30 s. Therefore:

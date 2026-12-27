@@ -1230,6 +1230,28 @@ def test_all_connections_together_have_one_limit(failing):
         proxy.events(port_of(third), "ws.message")
 
 
+def test_large_unfinished_messages_are_freed_soon_after_their_connection(tmp_path, ca, backends):
+    """Python looks for such memory by itself, but late: 38 connections with 15 MB each, again and again, took 2 GB."""
+    sabotage = COUNTS_CLIENTS.replace("    gc.collect()\n", "") + "gc.disable()\n"  # so that only we do it
+    sabotage += "from eval_sandbox.proxy import engine\nengine.GARBAGE = 3_000_000\n"
+    proxy = Proxy(tmp_path, ca, "sites", {WEB: ("127.0.0.1", backends[WEB].port, None)}, sabotage=sabotage)
+    for _ in range(2):
+        with proxy.connect(WEB) as sock:
+            port = port_of(sock)
+            begin_message(sock, 2_000_000)
+            settle(proxy)
+        proxy.events(port)
+
+    def freed() -> bool:
+        proxy.process.send_signal(signal.SIGUSR1)
+        time.sleep(0.1)
+        counts = re.findall(r"clients: (\d+)\n", proxy.stderr())
+        return bool(counts) and int(counts[-1]) == 0
+
+    until(freed)
+    assert proxy.stop() == 0
+
+
 def test_slow_receivers_count_until_they_are_gone(failing):
     proxy = failing["little memory"]  # each counts 1 MB and what waits for it
     for _ in range(4):
