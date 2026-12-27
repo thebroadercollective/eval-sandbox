@@ -22,6 +22,7 @@ SYSCTLS = {
     "kernel.io_uring_disabled": "2",
     "kernel.unprivileged_userns_clone": "0",
     "kernel.core_pattern": "core",
+    "net.core.rmem_max": "4194304",
 }
 
 
@@ -81,6 +82,7 @@ class FakeVM(FakeRunner):
             "proc/sys/net/ipv4/ip_forward": "1\n",
             "proc/sys/kernel/io_uring_disabled": "0\n",
             "proc/sys/kernel/core_pattern": "|/usr/share/apport/apport\n",
+            "proc/sys/net/core/rmem_max": "212992\n",
             "proc/sys/kernel/unprivileged_userns_clone": "1\n",
         }.items():
             (root / path).parent.mkdir(parents=True, exist_ok=True)

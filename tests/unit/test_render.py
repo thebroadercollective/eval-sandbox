@@ -413,6 +413,7 @@ def test_kernel_settings():
         "kernel.io_uring_disabled": "2",
         "kernel.unprivileged_userns_clone": "0",
         "kernel.core_pattern": "core",
+        "net.core.rmem_max": "4194304",
     }
 
 

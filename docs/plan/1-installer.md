@@ -336,6 +336,7 @@ net.ipv4.ip_forward = 0
 kernel.io_uring_disabled = 2
 kernel.unprivileged_userns_clone = 0
 kernel.core_pattern = core
+net.core.rmem_max = 4194304
 ```
 
 `core_pattern` is needed as well as `LimitCORE=0`: the limit is ignored while cores are piped to a program, as apport does
