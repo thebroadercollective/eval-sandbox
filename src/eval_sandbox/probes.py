@@ -117,8 +117,10 @@ def b64(value: bytes) -> dict[str, str]:
     return {"b64": base64.b64encode(value).decode()}
 
 
-def started(pid: int, argv: Sequence[str | bytes], *, exe: str | None = None, cwd: str | None = None) -> list[dict]:
-    """The records of a program that this process has started."""
+def started(
+    pid: int, argv: Sequence[str | bytes], *, exe: str | None = None, cwd: str | None = None, shared: bool = False
+) -> list[dict]:
+    """The records of a program that this process has started. `shared`: other probes start the same one."""
     argv = [os.fsencode(argument) for argument in argv]
     data = {
         "ppid": os.getpid(),
@@ -127,7 +129,7 @@ def started(pid: int, argv: Sequence[str | bytes], *, exe: str | None = None, cw
         "argv_complete": True,
         "cwd": cwd or os.getcwd(),
     }
-    return [record("host", "proc.fork", {"child": pid}), record("host", "proc.exec", data, pid=pid)]
+    return [record("host", "proc.fork", {"child": pid}), record("host", "proc.exec", data, pid=pid, shared=shared)]
 
 
 def started_by(shell: int, argv: Sequence[str]) -> dict:
@@ -1099,7 +1101,7 @@ def input_pipe(ctx: Context) -> Result:
         ]
         pid, status = run([shell], b"\n".join(lines) + b"\n")
         statuses.append(status)
-        expect += started(pid, [shell]) + read_by(pid, lines)
+        expect += started(pid, [shell], shared=True) + read_by(pid, lines)
         for argv in ([TRUE, f"{name}-1"], [TRUE, f"{name} 2"], ["/usr/bin/cat"]):
             expect.append(started_by(pid, argv))
     return Result(statuses == [0, 0], f"exit statuses {statuses}", expect=expect)

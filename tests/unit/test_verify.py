@@ -773,7 +773,9 @@ def test_host_events_as_the_kernel_logged_them_on_the_vm(name):
     seen, checked = {}, 0
     for step in truth["steps"]:
         for true in step["events"]:
-            if true.keys() & {"may_be_null", "misleading"}:
+            if (
+                true.keys() & {"may_be_null", "misleading"} or len(true.get("path") or "") > 4096
+            ):  # too long to be logged
                 continue
             kind = true["event"]
             spec = record("host", kind, {field: true[field] for field in FIELDS[kind]}, pid=step["pid"], shared=True)

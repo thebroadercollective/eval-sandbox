@@ -39,8 +39,10 @@ clear_units() {
 
 down() {
   clear_units
-  if [[ -e $NETNS ]]; then ip netns del stubs; fi
+  # The link first, which takes its other end with it. The kernel removes a namespace, and what is in it, some time after
+  # the command has returned.
   if [[ -e /sys/class/net/stub0 ]]; then ip link del stub0; fi
+  if [[ -e $NETNS ]]; then ip netns del stubs; fi
 }
 
 up() {
