@@ -225,6 +225,8 @@ def test_a_guess_is_never_written_down_as_an_answer(tmp_path):
         assert [c["tool_use_id"] for c in a["candidates"]] == ["t0", "t1", "t2"]
         # What all candidates have in common is certain.
         assert (a["exchange"], twin["parent"]) == ("M1", "c1")
+    heading = (tmp_path / "out/transcripts/c2.md").read_text().splitlines()[0]
+    assert heading == "# c2: subagent, by call: ambiguous, 3 possible origins, listed in conversations.jsonl"
     edge = json.loads((tmp_path / "out/edges.jsonl").read_text().splitlines()[-1])
     assert (edge["parent"], edge["decided_by"], edge["candidates"]) == (None, None, ["W0", "W1"])
 

@@ -1403,10 +1403,12 @@ def _describe(c: Conversation) -> str:
     a = c.attached
     if not a:
         return c.kind
+    if a.confidence == "ambiguous":  # as in `_edge`
+        count = _count(max(len(a.candidates), 1), "possible origin")
+        return f"{c.kind}, by {a.basis}: ambiguous, {count}, listed in conversations.jsonl"
     how = f", decided by {a.decided_by}" if a.decided_by else ""
     call = f", tool call {_line(a.tool_use_id)}" if a.tool_use_id else ""
-    others = f", one of {len(a.candidates)} possible calls" if a.confidence == "ambiguous" and a.candidates else ""
-    return f"{c.kind} of {c.parent}, by {a.basis}, exchange {a.exchange}{call}: {a.confidence}{how}{others}"
+    return f"{c.kind} of {c.parent}, by {a.basis}, exchange {a.exchange}{call}: {a.confidence}{how}"
 
 
 def _transcript(c: Conversation) -> str:
