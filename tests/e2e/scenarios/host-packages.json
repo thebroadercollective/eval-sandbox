@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "about": "Package managers at work. Only for the harness `tools`, which has the packages. tests/e2e/test_host.py says what `expect` means. The last step lists every file that is left.",
+  "about": "Package managers at work. Only for the harness `tools`, which has the packages. `ms` is removed at once, so nobody can say whether its version could still be read. tests/e2e/test_host.py says what `expect` means. The last step lists every file that is left.",
   "prompt": "[script:host-packages.root:{nonce}]",
   "scripts": {
     "host-packages.root": [
@@ -121,7 +121,7 @@
           },
           {
             "event": "package.installed",
-            "data": {"ecosystem": "npm", "name": "ms", "version": "2.1.3", "path": "/home/agent/work/js/node_modules/ms"}
+            "data": {"ecosystem": "npm", "name": "ms", "path": "/home/agent/work/js/node_modules/ms"}
           }
         ]
       },

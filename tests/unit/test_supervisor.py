@@ -1371,6 +1371,31 @@ def test_the_raw_log_stays_with_a_run_that_it_cannot_be_converted_for(
     sealed(machine)  # the hashes are still right
 
 
+def test_the_raw_log_can_be_kept_when_hostlog_has_used_up_the_space(
+    machine: Machine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On the VM not even the directory for the links could be made, although a part of the reserve was left."""
+    hostlog_dies(machine)
+    keep = rundir.keep_raw_log
+
+    def interfere(label: str) -> None:
+        if label == "rebuild":
+            machine.free[constants.LOG_ROOT] -= machine.room()
+            raise OSError(28, "No space left on device")
+
+    def keep_if_there_is_room(*paths: Path) -> None:
+        if machine.room() <= 0:
+            raise OSError(28, "No space left on device")
+        keep(*paths)
+
+    machine.interfere = interfere
+    monkeypatch.setattr(rundir, "keep_raw_log", keep_if_there_is_room)
+    summary = finish(machine)
+    assert summary["reasons"] == ["service_failed:eval-hostlog", "host_log_missing"]
+    assert summary["audit"]["raw_log"]["directory"] == "raw-audit"
+    assert is_known(str(Path(constants.LOG_ROOT, RUN, "raw-audit")))
+
+
 def test_a_run_is_not_sealed_while_only_the_live_log_has_its_records(
     machine: Machine, cfg: config.Config, harness: Harness
 ) -> None:

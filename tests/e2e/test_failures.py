@@ -419,8 +419,8 @@ def test_a_backlog_that_does_not_fit_any_more_is_kept_as_it_is(live_run, record_
     vm: Vm = live_run.vm
     logs = f"{LOGS}/{live_run.id}"
     before = int(vm.root(RAW_SIZE).stdout)
-    # systemd wakes it up again when it is told to stop.
-    vm.root("systemctl kill --kill-whom=all --signal=STOP eval-hostlog.service")
+    pause = "systemctl kill --kill-whom=all --signal={} eval-hostlog.service"
+    vm.root(pause.format("STOP"))
     _, status, said = live_run.agent(["python3", "-I", CHURN, "--files", "200000", "--no-npm"], timeout=900)
     assert status == 0, said
     assert live_run.agent(["touch", "the-last-thing"])[1] == 0
@@ -431,6 +431,7 @@ def test_a_backlog_that_does_not_fit_any_more_is_kept_as_it_is(live_run, record_
     try:
         filled = vm.root(WATCH.format(how=FILL_UP, limit=20)).stdout.split()
         assert int(filled[0]) < 4096, "the volume was not full"
+        vm.root(pause.format("CONT"))  # the agent is gone, and now it may try to catch up
         wait_inactive(vm, seconds=1800)
     finally:
         vm.root(EMPTY)

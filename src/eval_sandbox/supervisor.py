@@ -69,6 +69,7 @@ AGENT_STOP_LIMIT = 60
 DRAIN_LIMIT = 15 * 60
 HOSTLOG_STOP_LIMIT = 660  # longer than the unit's own TimeoutStopSec
 REBUILD_LIMIT = 15 * 60
+ROOM_FOR_LINKS = 1024**2
 ROTATE_LIMIT = 10
 
 # In a process of its own, because only that can be ended when it takes too long.
@@ -634,6 +635,8 @@ class _Run:
                 if time.monotonic() > deadline:
                     raise SandboxError("auditd does not begin a new file")
                 time.sleep(POLL)
+            # hostlog and `rebuild` have used what `make_room` gave back. Not even a directory can be made then.
+            rundir.release_reserve(self.directory, keep=rundir.LAST_RESERVE - ROOM_FOR_LINKS)
             rundir.keep_raw_log(self.directory, tail.AUDIT_DIR)
             self.raw_log = {"directory": rundir.RAW_LOG, "why": why}
         self.raw_at_risk = False

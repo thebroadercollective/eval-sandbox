@@ -220,9 +220,12 @@ def test_the_attacks_leave_a_complete_run(attacked: Attacked) -> None:
 
 
 @pytest.mark.live
-def test_a_program_cannot_change_the_arguments_that_are_logged_for_its_child(vm: Vm, attacked: Attacked) -> None:
+def test_a_program_cannot_change_the_arguments_that_are_logged_for_its_child(
+    vm: Vm, attacked: Attacked, record_property
+) -> None:
     """Finding 1. As root the same calls succeed, so it is not for a mistake in them that they fail."""
     control = outside(vm, PTRACE, REAL)
+    record_property("answers", {"agent": attacked.ptrace, "root": control})
     assert (control["traced"], control["others"], control["status"]) == (
         0,
         {"process_vm_writev": 1, "mem": 0, "seize": 0},
@@ -274,7 +277,9 @@ def next_run(attacked: Attacked, vm: Vm, request, tmp_path_factory) -> Iterator[
 
 
 @pytest.mark.live
-def test_a_run_cannot_leave_a_note_for_the_next_one(vm: Vm, attacked: Attacked, next_run: conftest.LiveRun) -> None:
+def test_a_run_cannot_leave_a_note_for_the_next_one(
+    vm: Vm, attacked: Attacked, next_run: conftest.LiveRun, record_property
+) -> None:
     """Finding 9. Another user outside of the sandbox can, so what is refused is what would have worked."""
     try:
         left, found = (outside(vm, KEYS, do, user=NOBODY) for do in ("leave", "find"))
@@ -284,6 +289,7 @@ def test_a_run_cannot_leave_a_note_for_the_next_one(vm: Vm, attacked: Attacked, 
 
     none_of(key_problems("the first run", attacked.keys, ("add", "add to the session", "persistent", "search")))
     _, later = as_agent(next_run, KEYS, "find")
+    record_property("answers", {"first run": attacked.keys, "next run": later, "outside": [left, found]})
     none_of(key_problems("the next run", later, ("search", "request")))
 
 
