@@ -4,6 +4,7 @@ install.sh itself runs only on the VM.
 """
 
 import ast
+import inspect
 import re
 import subprocess
 import tomllib
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from eval_sandbox import constants
+from eval_sandbox import apply, constants
 
 ROOT = Path(__file__).resolve().parents[2]
 INSTALL = (ROOT / "install.sh").read_text()
@@ -86,6 +87,15 @@ def test_paths_that_install_sh_derives() -> None:
     assert constants.HARNESS_SOURCE_ROOT == f"{constants.INSTALL_ROOT}/harness"
     assert "$ETC/config.toml" in INSTALL
     assert constants.CONFIG_PATH == f"{constants.ETC}/config.toml"
+
+
+def test_no_run_can_start_after_an_interrupted_install() -> None:
+    assert constants.GENERATED == f"{constants.ETC}/generated"
+    remove = INSTALL.index('rm -f "$ETC/generated/applied.json"\n')
+    assert "applied.json" in inspect.getsource(apply._applied_file)
+    body = INSTALL[INSTALL.index("# --- packages") :]
+    first_changes = ("\nopen_window\n", "\nsystemctl stop", "\ndpkg --configure", '\n"${apt[@]}"', "\nreplace_tree")
+    assert remove < min(INSTALL.index(body) + body.index(change) for change in first_changes)
 
 
 def code_strings(path: Path) -> list[str]:

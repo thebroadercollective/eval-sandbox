@@ -79,6 +79,10 @@ fi
 
 # --- packages ---------------------------------------------------------------------------------------------------------
 
+# The first change: without this file no run starts until `apply` has finished. An upgrade can bring back what `apply`
+# has removed, and new code must not run with the files that the old code generated.
+rm -f "$ETC/generated/applied.json"
+
 trap 'close_window || echo "install.sh: the online window is still open; it closes by itself within an hour" >&2' EXIT
 open_window
 
