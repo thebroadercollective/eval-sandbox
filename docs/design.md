@@ -491,8 +491,8 @@ model server and agents that nobody here wrote. `docs/research/code-review.md` h
    name one of them where it should be marked as ambiguous.
 10. The proxies speak no HTTP/2. Clients that speak nothing else, such as gRPC over TLS, cannot use a fake site: their handshake is refused, and the log says why. Without TLS,
     HTTP/2 is recorded byte for byte as a TCP stream, without separate `http.*` events.
-11. Some malformed HTTP (for example trailers in a chunked HTTP/1 message) makes mitmproxy abandon the connection. Nothing is passed on and the failure is
-    logged, but the agent's side stays open until the timeout.
+11. mitmproxy cannot handle some HTTP, for example trailers after a chunked HTTP/1 body. The connection then ends at once on both sides, and the reason is in the log. What had
+    been passed on before is recorded; nothing after it is passed on or handled again.
 12. `bash < script` with a script over 8 KB: if a program in it reads part of the script itself, some of the text may be missing without a mark.
 13. A package that npm 6 or pnpm moves into `node_modules` as a whole directory gives no `package.installed` event. The command and the files are logged.
 14. A tool call can be matched to the wrong program in one rare pattern: a line that names a program without starting it, directly after a line that starts
@@ -520,6 +520,12 @@ model server and agents that nobody here wrote. `docs/research/code-review.md` h
 26. If a site sends an interim answer (`103 Early Hints`) before the real one, mitmproxy takes it for the final one and the request fails. Web servers do not send it unless told to.
 27. If two processes hold the same socket, and the one that sends on it has put its descriptor into the queue of a Unix socket and closed it, only the other one is found, and the request is logged
     under that one. `conn.open` and `net.connect` name the process that opened the connection.
+28. An answer of a fake site with contradictory or odd length headers becomes status 502 for the agent: `Content-Length` twice or together with `Transfer-Encoding: chunked`, a length like `005`,
+    a space in or after a header's name, chunks with HTTP/1.0 or status 204. Most clients accept these. The log has the reason.
+29. A client that closes its sending side right after an HTTP request (`nc -N`, `socat`, `ncat`) gets no answer from a fake site or a registry, although the site has received the request. The log says
+    `Client disconnected`. The proxy cannot tell such a client from one that has gone.
+30. The proxy for fake sites and the one for registries each keep at most 1,024 connections and 640 MB of unfinished data. An agent that uses this up is refused or cut off, with a record, and
+    the other proxy and the model gateway are not affected. While it keeps the proxy busy, its other connections there are slower.
 
 ## 14. Review outcome
 

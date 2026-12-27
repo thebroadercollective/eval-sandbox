@@ -86,6 +86,7 @@ DOWN, SECURE_DOWN = ("192.0.2.14", 80), ("192.0.2.14", 443)
 DYING, SECURE_DYING = ("192.0.2.15", 80), ("192.0.2.15", 443)
 NOT_TLS, QUIET = ("192.0.2.17", 443), ("192.0.2.18", 443)
 FLOODING, HOLDING = ("192.0.2.19", 9999), ("192.0.2.20", 9999)
+CLOSING, RESETTING, TALKING = ("192.0.2.21", 25), ("192.0.2.22", 25), ("192.0.2.23", 9999)
 INDEX, FILES, WRONG_CERT, SWITCHING = ((f"198.18.0.{n}", 443) for n in (1, 2, 3, 4))
 WHEEL = f"/packages/ab/cd/{'0' * 60}/six-1.17.0-py2.py3-none-any.whl"
 BIG = 20 * 1024 * 1024
@@ -180,6 +181,19 @@ def serve_web(peer: Peer) -> None:
             peer.sock.sendall(b"HTTP/1.1 413 No\r\nContent-Length: 0\r\n\r\n")
             peer.recv()
             return
+        if path == "/trailer":
+            peer.sock.sendall(CHUNKED + b"5\r\nhello\r\n")
+            peer.more.acquire(timeout=0.1)
+            peer.sock.sendall(b"6\r\n world\r\n0\r\nX-Sum: 1\r\n\r\n")
+            peer.recv()
+            return
+        if path == "/many-headers":
+            peer.sock.sendall(OK + b"a: 1\r\n" * 1001 + b"Content-Length: 5\r\n\r\nhello")
+            return
+        if path == "/tiny-chunks":
+            peer.sock.sendall(CHUNKED)
+            serve_flood(peer, TINY_CHUNKS)
+            return
         if path in ("/malformed", "/unfinished"):
             peer.sock.sendall(b"HTTP/1.1 yes " + b"a" * 100_000 + (b"\r\n\r\n" if path == "/malformed" else b""))
             return
@@ -233,6 +247,8 @@ def serve_websocket(peer: Peer) -> None:
     while data := peer.recv():
         if b"?unreadable" in peer.received:
             peer.sock.sendall(UNREADABLE_FRAME)
+        if b"?pinging" in peer.received:
+            serve_flood(peer, PINGS)
         connection.receive_data(data)
         for event in connection.events():
             if isinstance(event, ws.Message):
@@ -263,11 +279,31 @@ def serve_raw_flood(peer: Peer) -> None:
     serve_flood(peer)
 
 
+def serve_reset(peer: Peer) -> None:
+    peer.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, RESET)
+
+
+TALK = 10_000_000
+
+
+def serve_talk_first(peer: Peer) -> None:
+    """Takes nothing until it has got rid of its own data."""
+    first = peer.recv()
+    peer.more.acquire(timeout=0.3)  # until everything between us and the client is full
+    peer.sock.sendall(b"t" * TALK)
+    received = len(first)
+    while received < TALK:
+        received += len(peer.sock.recv(1 << 18))
+    peer.sock.sendall(b"all received")
+
+
 def serve_when_told(peer: Peer) -> None:
     peer.more.acquire()
     serve_nothing(peer)
 
 
+TINY_CHUNKS, TINY_FRAGMENTS = b"1\r\nx\r\n" * 10_000, b"\0\x81\0\0\0\0x" * 10_000
+PINGS = b"\x89\x00" * 5000
 OK, CHUNKED = b"HTTP/1.1 200 OK\r\n", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
 ENDLESS = {  # what an answer begins with, and what then comes again and again
     "status-line": (b"HTTP/1.1 200 ", b"a" * 65536),
@@ -507,6 +543,9 @@ def backends(upstream_ca) -> dict[tuple[str, int], Backend]:
         QUIET: Backend(serve_nothing),
         FLOODING: Backend(serve_raw_flood),
         HOLDING: Backend(serve_when_told),
+        CLOSING: Backend(lambda peer: None),
+        RESETTING: Backend(serve_reset),
+        TALKING: Backend(serve_talk_first),
         BANNER: Backend(serve_banner),
         SECURE_BANNER: Backend(serve_banner, server_context(upstream_ca, "backend.internal")),
         ECHO: Backend(serve_echo),
@@ -954,14 +993,8 @@ def test_unreadable_websocket_frame_shows_nothing(sites, sender):
 
 # in engine.py, not in mitmproxy
 OWN_METHODS = {
-    "_is_ahead",
-    "_client_is_gone",
-    "_made_progress",
-    "_watch",
-    "_close_all",
-    "refuse",
-    "_open_within",
-    "_opened",
+    *("_break_off", "_client_is_gone", "_close_all", "_hold", "_is_ahead", "_made_progress", "_open_within", "_opened"),
+    *("_watch", "_data", "_handle", "refuse", "_head_size", "_start", "_add"),
 }
 
 
@@ -981,6 +1014,10 @@ def test_the_engine_is_the_one_we_changed():
             " ProxyConnectionHandler(",
             ".drain_writers(",
             ".recv_buffer",
+            "mitmproxy has crashed!",
+            ".read(65535)",
+            "._server_event_lock",
+            "assert command.connection.peername",
         )
     }
     assert found == {
@@ -997,12 +1034,18 @@ def test_the_engine_is_the_one_we_changed():
         # what our limits measure
         ".drain_writers(": {"server.py": 1},
         ".recv_buffer": {"layers/tls.py": 9},
+        # what our handler replaces or relies on
+        "mitmproxy has crashed!": {"server.py": 1},
+        ".read(65535)": {"server.py": 1},
+        "._server_event_lock": {"server.py": 2},
+        "assert command.connection.peername": {"server.py": 1},
     }
     for ours in (
         engine.ConnectionHandler,
         engine.Http1Server,
         engine.Http1Client,
         engine.WebsocketConnection,
+        engine.NextLayer,
         engine.ServerTls,
         engine.ClientTls,
     ):
@@ -1122,6 +1165,228 @@ def test_long_message_is_marked_as_cut(sites):
 # What one client must not be able to do to the others
 
 
+def broken_off(proxy: Proxy, sock: socket.socket) -> list[dict]:
+    """The events of a connection that the proxy has ended by itself. Whatever the client still sends has no effect."""
+    port = port_of(sock)
+    events = proxy.events(port)
+    with contextlib.suppress(ConnectionError):
+        for _ in range(3):
+            sock.sendall(b"x")
+    assert drain(sock) is not None
+    settled = len(proxy.records())
+    time.sleep(0.05)
+    assert len(proxy.records()) == settled
+    return events
+
+
+@pytest.mark.parametrize("mode", ["sites", "registry"])
+def test_request_that_mitmproxy_cannot_handle_is_not_handled_again_and_again(request, backends, mode):
+    """Its error comes while the protocol is being decided. mitmproxy keeps what it had received until then."""
+    proxy = request.getfixturevalue(mode)
+    sock, name = (proxy.connect(WEB), "x") if mode == "sites" else (proxy.connect_tls(INDEX, "localhost"), "localhost")
+    with sock:
+        head = f"POST /simple/six/?trailer HTTP/1.1\r\nHost: {name}\r\nTransfer-Encoding: chunked\r\n\r\n".encode()
+        sock.sendall(head + b"3\r\nabc\r\n0\r\nX-Sum: 1\r\n\r\n")
+        events = broken_off(proxy, sock)
+    assert names(events).count("http.request") == names(events).count("http.end") == 1
+    assert "mitmproxy cannot handle this: NotImplementedError" in data(events, "http.end")["error"]
+    if mode == "sites":
+        assert not any(b"?trailer" in peer.received for peer in backends[WEB].peers)
+
+
+def test_answer_that_mitmproxy_cannot_handle_ends_the_connection(sites):
+    with sites.connect(WEB) as sock:
+        sock.sendall(b"GET /trailer HTTP/1.1\r\nHost: x\r\n\r\n")
+        received = drain_until(sock, b"hello")
+        events = broken_off(sites, sock)
+    assert received.startswith(b"HTTP/1.1 200 OK\r\n")
+    end = data(events, "http.end")
+    assert "mitmproxy cannot handle this" in end["error"]
+    assert end["response_body"] == stored(sites, b"hello world", complete=False)  # the end came with the error
+
+
+def begin_message(sock: socket.socket, size: int) -> None:
+    open_websocket(sock)
+    sock.sendall(b"\x82\xff" + (size + 1).to_bytes(8, "big") + b"\0\0\0\0" + b"m" * size)
+
+
+def test_all_connections_together_have_one_limit(failing):
+    proxy = failing["little memory"]
+    with proxy.connect(WEB) as first, proxy.connect(WEB) as second:
+        begin_message(first, 2_000_000)
+        settle(proxy)
+        with contextlib.suppress(ConnectionError):
+            begin_message(second, 2_000_000)
+        events = broken_off(proxy, second)
+        messages = [e["data"]["message"] for e in events if e["event"] == "proxy.log"]
+        assert len(messages) == 1 and "are unfinished or wait for a slow receiver" in messages[0]
+        first.sendall(b"m")  # the end of the first message, which was not touched
+        proxy.events(port_of(first), "ws.message")
+        assert data(proxy.events(port_of(first), "ws.message"), "ws.message")["body"]["bytes"] == 2_000_001
+    until(lambda: names(proxy.records()).count("conn.close") == names(proxy.records()).count("conn.open"))
+    with proxy.connect(WEB) as third:  # there is room again
+        begin_message(third, 2_000_000)
+        third.sendall(b"m")
+        proxy.events(port_of(third), "ws.message")
+
+
+def test_slow_receivers_count_until_they_are_gone(failing):
+    proxy = failing["little memory"]  # each counts 1 MB and what waits for it
+    for _ in range(4):
+        with proxy.connect(WEB) as sock:
+            port = port_of(sock)
+            sock.sendall(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+            time.sleep(0.1)
+            sock.shutdown(socket.SHUT_WR)
+            proxy.events(port, "http.end")
+            drain(sock)
+        proxy.events(port)
+    with proxy.connect(WEB) as sock:
+        assert ask(sock, path="/big").status == 200
+    assert "broken off" not in proxy.log.read_text()
+    with contextlib.ExitStack() as stack:
+        for _ in range(4):  # together they are too many
+            sock = stack.enter_context(proxy.connect(WEB))
+            sock.sendall(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+        until(lambda: any("broken off" in str(e["data"].get("message")) for e in proxy.records()))
+
+
+def test_number_of_headers_is_limited(sites, backends):
+    with sites.connect(WEB) as sock:
+        port = port_of(sock)
+        answer_ = ask(sock, path="/x?too-many", headers=["a: 1"] * 1000)
+        assert (answer_.status, answer_.content) == (431, b"")
+        assert ask(sock, path="/x", headers=["a: 1"] * 900).status == 200
+    first = next(e["data"] for e in sites.events(port) if e["event"] == "http.request")
+    assert first["refused"] == "too_many_headers" and len(first["headers"]) == 1001
+    assert not any(b"too-many" in peer.received for peer in backends[WEB].peers)
+    with sites.connect(WEB) as sock:
+        port = port_of(sock)
+        sock.sendall(b"GET /many-headers HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert b"hello" not in drain(sock)
+    events = sites.events(port)
+    assert data(events, "http.end")["error"] == "more than 1000 headers in the answer"
+    assert len(data(events, "http.response")["headers"]) == 1002
+
+
+UPGRADE = b"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: YWJj\r\n\r\n"
+
+
+@pytest.mark.parametrize(
+    "begin,more",
+    [
+        (b"POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", TINY_CHUNKS * 10),
+        (b"GET /tiny-chunks HTTP/1.1\r\nHost: x\r\n\r\n", b""),
+        (b"GET /ws HTTP/1.1\r\nHost: x\r\n" + UPGRADE, b"\x02\x81\0\0\0\0x" + TINY_FRAGMENTS * 14),
+        (b"GET /ws HTTP/1.1\r\nHost: x\r\n" + UPGRADE, b"\x89\x80\0\0\0\0" * 100_000),
+        (b"GET /ws?pinging HTTP/1.1\r\nHost: x\r\n" + UPGRADE, b"\x81\x81\0\0\0\0x"),
+    ],
+    ids=["chunks", "chunks of a site", "fragments", "pings", "pings of a site"],
+)
+def test_tiny_pieces_do_not_hold_up_the_others(sites, begin, more):
+    """They came one by one to the disk and to the socket, and somebody else waited for 6 to 30 s."""
+    with sites.connect(WEB) as sock:
+        sock.sendall(begin)
+        if b"Upgrade" in begin:
+            drain_until(sock, b"\r\n\r\n")
+
+        def feed() -> None:
+            with contextlib.suppress(OSError):
+                sock.sendall(more)
+                while sock.recv(1 << 18):
+                    pass
+
+        threading.Thread(target=feed, daemon=True).start()
+        time.sleep(0.05)
+        slowest = 0
+        for _ in range(5):
+            began = time.monotonic()
+            settle(sites)
+            slowest = max(slowest, time.monotonic() - began)
+    assert slowest < 3
+
+
+@pytest.mark.parametrize("path", ["/ws", "/ws?pinging"])
+def test_pings_are_limited(sites, path):
+    with sites.connect(WEB) as sock:
+        port = port_of(sock)
+        open_websocket(sock, path)
+        sock.sendall(b"\x89\x80\0\0\0\0" * 1000 if path == "/ws" else b"\x81\x81\0\0\0\0x")
+        drain(sock)
+    events = sites.events(port)
+    end = data(events, "ws.end")
+    assert (end["code"], end["reason"]) == (1008, "more than 100 pings and pongs in one read")
+    assert names(events).count("proxy.log") <= 100
+
+
+def test_fragments_are_joined_and_arrive_unchanged(sites, backends):
+    text = ("é" * 3000 + "x" * 9000).encode()
+    cuts = [*range(0, 7001), 12_000, len(text)]  # in the middle of characters, too
+    pieces = [text[a:b] for a, b in zip(cuts, cuts[1:], strict=False)]
+    frames = b""
+    for n, piece in enumerate(pieces):
+        opcode = (0x80 if n == len(pieces) - 1 else 0) | (1 if n == 0 else 0)
+        size = bytes([0x80 | len(piece)]) if len(piece) < 126 else b"\xfe" + len(piece).to_bytes(2, "big")
+        frames += bytes([opcode]) + size + b"\0\0\0\0" + piece
+    with sites.connect(WEB) as sock:
+        port = port_of(sock)
+        connection = open_websocket(sock, "/ws?joined")
+        sock.sendall(frames)
+        back = ""
+        while len(back.encode()) < len(text):
+            connection.receive_data(sock.recv(65536))
+            back += "".join(event.data for event in connection.events())
+    assert back.encode() == text
+    message = next(e["data"] for e in sites.events(port) if e["event"] == "ws.message")
+    assert message["body"] == stored(sites, text)
+    assert len(backends[WEB].peer(b"/ws?joined").received) < len(text) + 1000  # few frames, although there were 7002
+
+
+def test_least_costly_read_goes_first():
+    async def scenario() -> list[str]:
+        turns, order = engine._Turns(), []
+        turns.spent = 1  # this turn of the loop is used up
+
+        async def read(name: str, cost: float) -> None:
+            await turns.take(cost)
+            order.append(name)
+            turns.spent += 1
+
+        tasks = [asyncio.create_task(read(name, cost)) for name, cost in (("a", 3), ("b", 1), ("c", 2), ("d", 0))]
+        await asyncio.sleep(0)
+        tasks[3].cancel()  # must not keep the others waiting
+        await asyncio.wait(tasks, timeout=SECONDS)
+        await asyncio.wait_for(turns.take(9), SECONDS)
+        return order
+
+    assert asyncio.run(scenario()) == ["b", "c", "a"]
+
+
+def test_deadline_does_not_count_the_time_in_which_we_were_busy():
+    async def scenario() -> tuple[list, list]:
+        fired = []
+        engine.Deadline(0.2, lambda: fired.append(1))
+        time.sleep(0.3)  # the loop stands still
+        await asyncio.sleep(0.02)
+        early = list(fired)
+        await asyncio.sleep(1)
+        return early, fired
+
+    assert asyncio.run(scenario()) == ([], [1])
+
+
+def test_site_that_sends_before_it_takes_anything(sites):
+    """Both send 10 MB at once, which works without a proxy. mitmproxy waited forever for the site to take more."""
+    with sites.connect(TALKING) as sock:
+        threading.Thread(target=sock.sendall, args=(b"\0" * TALK,), daemon=True).start()
+        received = bytearray()
+        while not received.endswith(b"all received"):
+            piece = sock.recv(1 << 18)
+            assert piece
+            received += piece
+    assert received == b"t" * TALK + b"all received"
+
+
 def reset(sock: socket.socket) -> None:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, RESET)
     sock.close()
@@ -1148,6 +1413,7 @@ def test_client_that_resets_is_noticed_although_the_site_is_silent(sites, backen
 
 def test_client_that_resets_during_the_first_lookup_is_recorded(failing, backends):
     proxy = failing["slow lookup, reset"]
+    settle(proxy)  # it is busy right after the start, and must have accepted the next connection when it is reset
     sock = proxy.connect(WEB)
     port = port_of(sock)
     time.sleep(0.1)  # until the proxy has accepted it. The lookup takes 0.4 s
@@ -1183,6 +1449,37 @@ def unanswered() -> Iterator[int]:
 
 
 IMPATIENT = "from eval_sandbox.proxy import engine\nengine.CONNECT_SECONDS = engine.BACKEND_TLS_SECONDS = 0.5"
+
+
+@pytest.mark.parametrize("destination", [CLOSING, RESETTING])
+def test_site_that_closes_without_a_word_closes_for_the_client_too(sites, destination):
+    with sites.connect(destination) as sock:
+        port = port_of(sock)
+        assert drain(sock) == b""  # as a client does that waits for a greeting
+        messages = [e["data"]["message"] for e in sites.events(port) if e["event"] == "proxy.log"]
+    assert messages == ["the backend closed the connection before the protocol was recognised"]
+
+
+@pytest.mark.parametrize("destination", [WEB, SECURE])
+def test_client_that_leaves_without_a_word_is_not_the_fault_of_the_site(sites, destination):
+    with (sites.connect if destination == WEB else sites.connect_tls)(destination) as sock:
+        port = port_of(sock)
+        sites.events(port, "conn.backend" if destination == WEB else "tls.client")
+    sites.events(port)
+    client = f"127.0.0.1:{port}"  # such a record can come after `conn.close`, and then it names no connection
+    assert not [e for e in sites.records() if e["event"] == "proxy.log" and e["data"]["client"] == client]
+
+
+def test_site_that_resets_at_once_looks_like_one_that_refuses(failing):
+    proxy = failing["address unknown"]
+    with proxy.connect(WEB) as sock:
+        port = port_of(sock)
+        assert drain(sock) == b""
+    events = proxy.events(port)
+    assert names(events) == ["conn.open", "conn.backend", "conn.close"]
+    assert data(events, "conn.backend")["error"] == "the backend has reset the connection"
+    assert proxy.stop() == 0
+    assert "Unhandled error" not in proxy.stderr()
 
 
 def test_site_that_does_not_answer_looks_like_one_that_refuses(tmp_path, ca, unanswered):
@@ -1257,7 +1554,7 @@ def test_bodies_in_progress_take_no_descriptors(failing):
     with contextlib.ExitStack() as stack:
         for _ in range(number):
             sock = stack.enter_context(proxy.connect(WEB))
-            sock.sendall(b"POST /unfinished HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nx")
+            sock.sendall(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nx")
         bodies = proxy.run_dir / "net-bodies"
         until(lambda: len(list(bodies.iterdir())) == number or proxy.process.poll() is not None)
         assert proxy.process.poll() is None, proxy.stderr()
@@ -1285,6 +1582,15 @@ def test_head_that_never_ends_is_refused_and_recorded(sites, backends, destinati
     message = next(e["data"] for e in events if e["event"] == "proxy.log")
     assert "more than 262144 bytes that are not a request: b'GET /endless" in message["message"]
     assert message["truncated"] and b"endless" not in backends[destination].peers[-1].received
+
+
+def test_blank_lines_before_a_request(sites):
+    get = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+    with sites.connect(WEB) as sock:
+        sock.sendall(b"\r\n\r\n" + get)
+        assert answer(sock).status == 200
+        sock.sendall(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nx\r\n" + get)
+        assert (answer(sock).status, answer(sock).status) == (200, 200)
 
 
 def test_large_head_passes(sites):
@@ -1320,8 +1626,12 @@ def test_answer_that_never_ends_is_refused_and_recorded(request, backends, regis
         )
         assert_shows_nothing(page, backend.port)
     reasons = str([e["data"].get("error") or e["data"].get("message") for e in events])
-    single = what in ("interim-answers", "data-after-the-answer") and not early  # mitmproxy itself refuses the rest
-    assert ("Unexpected data from server" if single else "more than 262144 bytes that are not an answer") in reasons
+    if early:  # mitmproxy fails at the second read
+        assert "mitmproxy cannot handle this" in reasons
+    elif what in ("interim-answers", "data-after-the-answer"):  # and refuses the rest here
+        assert "Unexpected data from server" in reasons
+    else:
+        assert "more than 262144 bytes that are not an answer" in reasons
     assert max(len(json.dumps(event)) for event in events) < 100_000
 
 
@@ -1635,7 +1945,6 @@ def send(sock: socket.socket, content: bytes, split: bool) -> None:
         (b"", None),
         (b"P", "b'P'"),
         (b"\r\n\r\n", r"b'\r\n\r\n'"),
-        (b"\r\n" + REQUEST, "GET /x"),
         (b"PUT /" + b"a" * 9000, "PUT /aaa"),
         (b"PUT /" + b"a" * 9000 + b" HTTP/1.1\r\nHost: x\r\n", "PUT /aaa"),
         (b"GET /\r\n", "GET /"),
@@ -1988,7 +2297,16 @@ entry.SandboxMaster = Master
     "slow lookup, flood": SLOW_LOOKUP,
     "slow lookup, reset": SLOW_LOOKUP,
     "limits": "addon.HANDSHAKE_SECONDS = 1\nfrom eval_sandbox.proxy import engine\nengine.MAX_MESSAGE = 100_000",
-    "three connections": "addon.AGENT_CONNECTION_CAP = 3",
+    "little memory": "from eval_sandbox.proxy import engine; engine._budget.limit = 3_000_000",
+    "address unknown": """
+real_open = asyncio.open_connection
+async def open_connection(*args, **kwargs):  # what Linux says of a socket that was reset at once
+    reader, writer = await real_open(*args, **kwargs)
+    writer.transport._extra["peername"] = None
+    return reader, writer
+asyncio.open_connection = open_connection
+""",
+    "three connections": "addon.MAX_CONNECTIONS = 3",
     "disconnects on a signal": "import signal\n"
     "signal.signal(signal.SIGUSR1, lambda *_: [addon.disconnect(client) for client in list(addon.client_reads)])",
     "110 descriptors": "import resource; resource.setrlimit(resource.RLIMIT_NOFILE, (110, 110))",
@@ -2211,6 +2529,20 @@ def test_request_in_a_lookup_is_recorded_before_the_end_of_its_connection(sandbo
         assert names(sandbox.events)[3:] == ["conn.close"]
 
     asyncio.run(leave())
+
+
+def test_connection_that_comes_and_goes_while_the_proxy_stops(sandbox):
+    client = tflow.tclient_conn()
+    client.sockname = WEB
+
+    async def late() -> None:
+        await sandbox.done()
+        await sandbox.client_connected(client)
+        await sandbox.client_disconnected(client)
+        sandbox.client_closed(client)
+
+    asyncio.run(late())
+    assert names(sandbox.events) == ["conn.open", "conn.close"]
 
 
 def test_hooks_after_the_end_of_a_connection(sandbox):

@@ -26,6 +26,7 @@ from aiohttp.web_protocol import ERROR, RequestHandler
 from yarl import URL
 
 from eval_sandbox import portowner, system
+from eval_sandbox.budget import Budget
 from eval_sandbox.events import EventWriter, format_ts
 from eval_sandbox.gateway import config, policy, stream
 from eval_sandbox.gateway.bodies import LARGE, BodyStore
@@ -86,22 +87,6 @@ class _Exchange:
     truncated: bool = False  # `raw` is not the whole body
     body: dict | None = None
     forwarded_body: dict | None = None
-
-
-class _Budget:
-    """Limits how much of what the agent has sent is in memory. A holder has the attribute `held`."""
-
-    def __init__(self, limit: int):
-        self.limit = limit
-        self.used = 0
-
-    def hold(self, holder: Any, size: int) -> bool:
-        """Count `size` bytes for the holder, instead of what it held before. False if that is too much for now."""
-        if size > holder.held and self.used + size - holder.held > self.limit:
-            return False
-        self.used += size - holder.held
-        holder.held = size
-        return True
 
 
 class _Protocol(RequestHandler):
@@ -284,8 +269,8 @@ class Gateway:
         self._on_fatal = on_fatal
         self._limits = {m: policy.Limits(e.thinking_budget, e.max_effort) for e in cfg.endpoints for m in e.models}
         self._conn_count = 0
-        self._bodies = _Budget(cfg.max_held)
-        self.headers = _Budget(cfg.max_held_headers)
+        self._bodies = Budget(cfg.max_held)
+        self.headers = Budget(cfg.max_held_headers)
         # In threads, because work on bodies would hold up every stream. One worker each for small and large bodies: a
         # check can take a second and, for a moment, 20 times the memory of the body.
         self._writers = ThreadPoolExecutor(4)

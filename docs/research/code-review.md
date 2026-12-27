@@ -86,13 +86,13 @@ Commit d14c7a9. **No way out was found**; the gateway, the DNS responder and the
 
 | # | Severity | Finding | Decision |
 |---|---|---|---|
-| 1 | high | A request with a chunked trailer crashes mitmproxy's layer, which then replays its events on every read: false requests in the log, 2 GiB of memory, 626 MB of log in 10 s | fix: a connection ends at once when mitmproxy crashes on it |
-| 2 | high | No limit for the work of one read: tiny chunks, WebSocket pings or fragments of one connection delay all others, and the log blames healthy sites | fix |
-| 3 | high | No memory limit across the connections of a proxy: 46 unfinished WebSocket messages reach 2 GiB | fix: one budget, 1,024 connections |
-| 4 | medium | A site that hangs up before it says anything leaves the agent waiting for up to an hour | fix |
-| 5 | medium | A site that resets right after accepting: no `conn.backend`, and the log says something wrong (Linux only) | fix |
-| 6 | medium | Clients that half-close after their request (`nc -N`, `socat`) get no answer | fix if it is small, else describe |
+| 1 | high | A request with a chunked trailer crashes mitmproxy's layer, which then replays its events on every read: false requests in the log, 2 GiB of memory, 626 MB of log in 10 s | fixed: a connection ends at once when mitmproxy fails on it |
+| 2 | high | No limit for the work of one read: tiny chunks, WebSocket pings or fragments of one connection delay all others, and the log blames healthy sites | fixed: small pieces are joined, connections take turns, and time limits do not count while we are busy |
+| 3 | high | No memory limit across the connections of a proxy: 46 unfinished WebSocket messages reach 2 GiB | fixed: 640 MB for all together, 1,024 connections |
+| 4 | medium | A site that hangs up before it says anything leaves the agent waiting for up to an hour | fixed |
+| 5 | medium | A site that resets right after accepting: no `conn.backend`, and the log says something wrong (Linux only) | fixed; to be shown on Linux |
+| 6 | medium | Clients that half-close after their request (`nc -N`, `socat`) get no answer | described (design.md, section 13): the proxy cannot tell such a client from one that has gone |
 | 7 | low | `log` shows the name in the request as if it were the destination | fixed: it also shows the site |
-| 8 | low | A connection while the proxy stops; blank lines before a request; odd length headers of a site become 502 | fix; fix; described |
+| 8 | low | A connection while the proxy stops; blank lines before a request; odd length headers of a site become 502 | fixed; fixed; described |
 | S1 | suspected | A DNS query is remembered for 30 s and counts towards the 4,096 connections, so 140 lookups per second would block the model gateway | fixed: 5 s; to be shown on the VM |
 | S2 | suspected | A process that parks its descriptor in a Unix socket's queue is not found by the port owner, so a request can be logged under another process that holds the same socket | described (design.md, section 13) |

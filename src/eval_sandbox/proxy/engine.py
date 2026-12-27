@@ -8,16 +8,24 @@ both, so ours have only the status and its standard reason. The full text is sti
 `ws.end` or `proxy.log`.
 
 What one connection must not do: fill the memory or keep the process busy. mitmproxy has no limit for the head of a
-request or an answer, a WebSocket message or a ClientHello, and none for the time a backend takes to answer at first.
+request or an answer, a WebSocket message or a ClientHello, for the time a backend takes to answer at first, or for what
+all connections hold together. It handles everything that came with one read without a pause, piece by piece.
+
+After an error of its own, mitmproxy carries on with the same connection, and may handle the same data again. Here such
+a connection ends at once.
 
 HTTP/2 is off, so mitmproxy's code for it is not changed here. `ClientTls` refuses clients that speak nothing else.
 """
 
 import asyncio
 import contextlib
-from collections.abc import Iterator
+import heapq
+import itertools
+import logging
+import sys
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from itertools import islice
 from weakref import WeakKeyDictionary
 
 from mitmproxy import ctx, http
@@ -28,20 +36,105 @@ from mitmproxy.proxy.layers import http as http_layers
 from mitmproxy.proxy.layers import tls, websocket
 from mitmproxy.proxy.layers.http import _http1
 from wsproto import ConnectionState as WebsocketState
-from wsproto.events import CloseConnection, Event, Message
+from wsproto.events import CloseConnection, Event, Message, Ping, Pong, TextMessage
 from wsproto.frame_protocol import CloseReason
 
+from eval_sandbox.budget import Budget
 from eval_sandbox.proxy.guard import guarded
 
 MAX_HEAD = 256 * 1024  # bytes that do not make sense as HTTP/1 yet. Web servers allow 8 to 64 kB, curl 300 kB
 MAX_HELLO, MAX_HELLO_RECORDS = 128 * 1024, 64  # real ones have 2 kB in one record
 MAX_MESSAGE = 16 * 1024 * 1024  # of a WebSocket. It is in memory until it is complete
+MIN_FRAGMENT = 4000  # of a WebSocket message. Smaller ones are joined
+MAX_CONTROL = 100  # pings and pongs of a WebSocket in one read
+MAX_HELD = 640 * 1024 * 1024  # by all connections together: what is not complete, or waits for a slow receiver
+STUCK = 1024 * 1024  # what a slow receiver costs besides, in buffers of asyncio and OpenSSL. Measured with TLS
+MAX_ANSWERS = 1024 * 1024  # of our own to a client that sends and does not read
+READ = 65535  # bytes taken from a socket at once, like mitmproxy takes them from asyncio. Its default is 256 kB
+TURN, SLICE = 0.005, 0.02  # seconds of the processor: see `_Turns`, and what one connection gets in a turn at most
+WORST = 3e-6  # seconds of the processor for a byte, in tiny fragments. An ordinary download needs a thousandth of it
 CONNECT_SECONDS = 10  # for a backend, with the search for its address. The kernel would try for two minutes
 BACKEND_TLS_SECONDS = 20  # less than HANDSHAKE_SECONDS in addon.py, so that the log names the side that is to blame
 _LOGGED = 9000  # of what is refused. The addon cuts and marks it
 
 # How often something has been read from a client. The addon asks who holds the connection once for each time.
 client_reads: WeakKeyDictionary[Client, int] = WeakKeyDictionary()
+# Bytes received on a connection that wait for the rest of a head, a line, a message or a ClientHello, or are the head
+# of a message in progress.
+_unfinished: WeakKeyDictionary[Connection, int] = WeakKeyDictionary()
+_budget = Budget(MAX_HELD)
+
+
+class Deadline:
+    """Calls `act` after some seconds in which the process was not held up.
+
+    Whoever is waited for could have answered long ago while we were busy with something else. So this counts short
+    steps, and between two of them the process looks at everything that has arrived.
+    """
+
+    def __init__(self, seconds: float, act: Callable[[], None]):
+        self._act, self._step, self._left = act, seconds / 40, 40
+        self._wait()
+
+    def _wait(self) -> None:
+        self._left -= 1
+        self._timer = asyncio.get_running_loop().call_later(self._step, self._wait if self._left else self._act)
+
+    def cancel(self) -> None:
+        self._timer.cancel()
+
+
+class _Turns:
+    """No turn of the event loop spends much more than TURN on what has arrived, however many connections keep us busy.
+    What is left waits for the next turns, one read in each. The least `cost` goes first."""
+
+    def __init__(self) -> None:
+        self.spent = 0.0  # in this turn, in seconds of the processor
+        self._waiting: list[tuple[float, int, asyncio.Future]] = []
+        self._numbers = itertools.count()
+        self._planned = False
+
+    async def take(self, cost: float) -> None:
+        self._plan()
+        if self._waiting or self.spent > TURN:
+            turn = asyncio.get_running_loop().create_future()
+            heapq.heappush(self._waiting, (cost, next(self._numbers), turn))
+            try:
+                await turn
+            finally:
+                self._plan()  # also if this was cancelled after it had got its turn
+
+    def _plan(self) -> None:
+        if not self._planned:
+            self._planned = True
+            asyncio.get_running_loop().call_soon(self._next)
+
+    def _next(self) -> None:
+        self._planned, self.spent = False, 0.0
+        while self._waiting:
+            turn = heapq.heappop(self._waiting)[2]
+            if not turn.done():
+                turn.set_result(None)
+                break
+
+
+_turns = _Turns()
+
+
+class _TimedLock(asyncio.Lock):
+    """mitmproxy holds this lock while it handles an event, and does not pause meanwhile."""
+
+    spent = 0.0  # seconds of the processor
+
+    async def __aenter__(self) -> None:
+        await super().__aenter__()
+        self._since = time.thread_time()
+
+    async def __aexit__(self, *args) -> None:
+        spent = time.thread_time() - self._since
+        self.spent += spent
+        _turns.spent += spent
+        await super().__aexit__(*args)
 
 
 @dataclass
@@ -64,8 +157,12 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
         self._open: dict[asyncio.Task, asyncio.StreamWriter] = {}  # each task ends when its connection has closed
         self._hooks = 0  # that run, or have run and left events to handle
         # To a backend, until it is connected, and again until the TLS handshake is done. The timer gives up.
-        self._opening: dict[Connection, asyncio.TimerHandle] = {}
+        self._opening: dict[Connection, Deadline] = {}
         self._progress = asyncio.Event()
+        self._server_event_lock = _TimedLock()
+        self.held = 0  # of the budget
+        self._used, self._used_at = 0.0, time.monotonic()  # seconds of the processor. Half is forgotten every second
+        self._per_byte = WORST  # of the last read
 
     async def handle_client(self) -> None:
         self._watch(self.transports[self.client].writer)
@@ -86,6 +183,7 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
             writer.transport.abort()
         if self._open:
             await asyncio.wait(list(self._open))
+        _budget.hold(self, 0)
         await self.handle_hook(ClientClosedHook(self.client))
 
     async def handle_hook(self, hook: commands.StartHook) -> None:
@@ -98,14 +196,25 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
             with contextlib.suppress(OSError):
                 await writer.wait_closed()
 
+        writer.transport.max_size = READ
+        writer.transport.set_write_buffer_limits(READ // 2)
         task = asyncio.create_task(closed())
         self._open[task] = writer
         task.add_done_callback(self._open.pop)
 
+    async def handle_connection(self, connection: Connection) -> None:
+        try:
+            await super().handle_connection(connection)
+        finally:
+            # The original forgets a connection whose task is cancelled while it waits for its turn.
+            if io := self.transports.pop(connection, None):
+                io.writer.close()
+
     async def server_event(self, event: events.Event) -> None:
-        if isinstance(event, events.DataReceived) and event.connection is self.client:
-            client_reads[self.client] = client_reads.get(self.client, 0) + 1
-        elif isinstance(event, events.ConnectionClosed) and event.connection is self.client and self._client_is_gone():
+        if isinstance(event, events.DataReceived):
+            await self._data(event.connection, event.data)
+            return
+        if isinstance(event, events.ConnectionClosed) and event.connection is self.client and self._client_is_gone():
             # Reset. The original treats it like a client that only has nothing more to send, and waits for the backend.
             if self.transports[self.client].handler is None:
                 # Tasks start at once here. If this one also ended at once, `handle_client`, which is about to store
@@ -114,8 +223,51 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
             self.client.state = ConnectionState.CLOSED
         elif isinstance(event, events.OpenConnectionCompleted):
             self._opened(event.command.connection)
+        await self._handle(event)
+
+    async def _data(self, connection: Connection, data: bytes) -> None:
+        """What came with one read. In slices, if it may cost much."""
+        if connection is self.client:
+            client_reads[self.client] = client_reads.get(self.client, 0) + 1
+        lock, rest = self._server_event_lock, memoryview(data)
+        while rest:
+            now = time.monotonic()
+            self._used = self._used * 0.5 ** (now - self._used_at) + lock.spent
+            self._used_at, lock.spent = now, 0
+            size = min(len(rest), max(1000, int(SLICE / self._per_byte)))
+            await _turns.take(self._used + size * self._per_byte)
+            await self._handle(events.DataReceived(connection, bytes(rest[:size])))
+            self._per_byte = max(lock.spent, 1e-6) / max(size, 1000)
+            rest = rest[size:]
+
+    async def _handle(self, event: events.Event) -> None:
         await super().server_event(event)
+        if not self._hold():
+            self._break_off(
+                f"more than {MAX_HELD} bytes are unfinished or wait for a slow receiver, on all connections"
+            )
         self._made_progress()
+
+    def _hold(self) -> bool:
+        waiting = [size for writer in self._open.values() if (size := writer.transport.get_write_buffer_size())]
+        unfinished = sum(_unfinished.get(connection, 0) for connection in self.transports)
+        return _budget.hold(self, unfinished + sum(waiting) + STUCK * len(waiting))
+
+    def log(self, message: str, level: int = logging.INFO, exc_info=None) -> None:
+        super().log(message, level, exc_info)
+        if message == "mitmproxy has crashed!":
+            self._break_off(f"mitmproxy cannot handle this: {sys.exc_info()[1]!r}")
+
+    def _break_off(self, reason: str) -> None:
+        """End everything at once. Nothing that has arrived or still arrives is looked at any more."""
+        if isinstance(self.layer, Refuse):
+            return
+        self.layer = Refuse(self.layer.context)
+        self.client.error = reason  # the addon takes it from here
+        super().log(f"connection broken off: {reason}")
+        for io in self.transports.values():
+            if io.writer:
+                io.writer.transport.abort()
 
     def _open_within(self, seconds: float, connection: Connection, wanted: str) -> None:
         def give_up() -> None:
@@ -125,15 +277,26 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
             if io := self.transports.get(connection):
                 io.handler.cancel(reason)
 
-        self._opening[connection] = asyncio.get_running_loop().call_later(seconds, give_up)
+        self._opening[connection] = Deadline(seconds, give_up)
 
     def _opened(self, connection: Connection) -> None:
         if timer := self._opening.pop(connection, None):
             timer.cancel()
 
     async def open_connection(self, command: commands.OpenConnection) -> None:
-        self._open_within(CONNECT_SECONDS, command.connection, "answer from")
-        await super().open_connection(command)
+        connection = command.connection
+        self._open_within(CONNECT_SECONDS, connection, "answer from")
+        try:
+            await super().open_connection(command)
+        except AssertionError:
+            if connection.peername:
+                raise
+            # The backend has reset at once. Linux does not know its address any more, and the original relies on it.
+            connection.state, connection.error = ConnectionState.CLOSED, "the backend has reset the connection"
+            self.transports.pop(connection).writer.close()
+            data = server_hooks.ServerConnectionHookData(server=connection, client=self.client)
+            await self.handle_hook(server_hooks.ServerConnectErrorHook(data))
+            await self.server_event(events.OpenConnectionCompleted(command, connection.error))
 
     async def hook_task(self, hook: commands.StartHook) -> None:
         self._hooks += 1
@@ -149,10 +312,20 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
 
     async def drain_writers(self) -> None:
         """Called after every read. The next one waits until this returns."""
-        await super().drain_writers()
         while self._is_ahead():
             with contextlib.suppress(TimeoutError):  # to notice a client that has gone
                 await asyncio.wait_for(self._progress.wait(), 1)
+        # The original waits until both sides have taken what was sent to them. With a backend that takes no more until
+        # it has got rid of its own data, that is forever.
+        task = asyncio.current_task()
+        for io in list(self.transports.values()):
+            if io.writer and (io.handler is not task or io.writer.transport.get_write_buffer_size() > MAX_ANSWERS):
+                try:
+                    await io.writer.drain()
+                except OSError as e:
+                    if io.handler:
+                        io.handler.cancel(f"Error sending data: {e}")
+        self._hold()  # less than before
 
     def _is_ahead(self) -> bool:
         if self._client_is_gone():
@@ -190,6 +363,16 @@ class Refuse(layer.Layer):
             yield commands.CloseConnection(self.context.client)
 
 
+class NextLayer(layer.NextLayer):
+    def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:
+        yield from super()._handle_event(event)
+        client_is_there = self.context.client.state & ConnectionState.CAN_READ  # if not, we have closed the backend
+        if isinstance(event, events.ConnectionClosed) and event.connection == self.context.server and client_is_there:
+            # The original waits for the client. That may be waiting for a greeting of the backend.
+            yield commands.Log("the backend closed the connection before the protocol was recognised")
+            yield commands.CloseConnection(self.context.client)
+
+
 class _TellsClose:
     """mitmproxy does not notice the end of a TLS connection if an alert came before it, which is how OpenSSL 3 answers
     an unclean end. The connection and its record would stay open until the timeout."""
@@ -216,10 +399,12 @@ class ClientTls(_TellsClose, layers.ClientTLSLayer):
         if not self.client_hello_parsed:
             hello = bytes(self.recv_buffer) + data
             with contextlib.suppress(ValueError):  # not TLS, which the original reports
-                records = sum(1 for _ in islice(tls.handshake_record_contents(hello), MAX_HELLO_RECORDS + 1))
+                records = sum(1 for _ in itertools.islice(tls.handshake_record_contents(hello), MAX_HELLO_RECORDS + 1))
                 if len(hello) > MAX_HELLO or records > MAX_HELLO_RECORDS:
                     return False, f"Cannot parse ClientHello: {len(hello)} bytes in {records} records or more"
-        return (yield from super().receive_handshake_data(data))
+        result = yield from super().receive_handshake_data(data)
+        _unfinished[self.conn] = len(self.recv_buffer)
+        return result
 
     # Without these two, mitmproxy would complete the handshake and leave it to the client to notice that there is no
     # HTTP/2. What it sent next would pass as raw TCP.
@@ -245,8 +430,11 @@ def _http1_error(status_code: int, message: str = "") -> bytes:
     return http1.assemble_response(http.Response.make(status_code, _page(status_code), headers))
 
 
-class _LimitsHead:
-    """mitmproxy waits for the end of a head, or of the line before a chunk, however long it takes."""
+class _Http1:
+    """What both sides need. mitmproxy waits for the end of a head, or of the line before a chunk, however long it
+    takes, and handles every chunk by itself, with one access to the disk each."""
+
+    _counted, _size = None, 0
 
     def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:
         # What the last event has left is an unfinished head or line, or was sent when nothing was expected. This comes
@@ -261,18 +449,55 @@ class _LimitsHead:
                 yield http_layers.ReceiveHttp(self.ReceiveProtocolError(self.stream_id, error, self.code))
         else:
             yield from super()._handle_event(event)
+        if self.state != self.passthrough:  # otherwise another layer counts
+            _unfinished[self.conn] = len(self.buf) + self._head_size()
+
+    def _head_size(self) -> int:
+        """Of the request or answer in progress, which stays in memory until its end."""
+        message = getattr(self, self.message)
+        if message is not self._counted:
+            self._counted = message
+            self._size = sum(len(name) + len(value) for name, value in message.headers.fields) if message else 0
+        return self._size
+
+    def read_body(self, event: events.Event) -> layer.CommandGenerator[None]:
+        chunks: list[bytes] = []
+
+        def joined() -> layer.CommandGenerator[None]:
+            if chunks:
+                yield http_layers.ReceiveHttp(self.ReceiveData(self.stream_id, b"".join(chunks)))
+                chunks.clear()
+
+        try:
+            for command in super().read_body(event):
+                if isinstance(command, http_layers.ReceiveHttp) and isinstance(command.event, self.ReceiveData):
+                    chunks.append(command.event.data)
+                else:
+                    yield from joined()
+                    yield command
+        except Exception:
+            yield from joined()  # it was received, so it is recorded
+            raise
+        yield from joined()
 
 
-class Http1Server(_LimitsHead, _http1.Http1Server):
-    expected, code = "a request", http_layers.ErrorCode.CLIENT_DISCONNECTED
+class Http1Server(_Http1, _http1.Http1Server):
+    expected, message, code = "a request", "request", http_layers.ErrorCode.CLIENT_DISCONNECTED
 
     def refuse(self) -> layer.CommandGenerator[None]:
         if self.request is None:
             yield commands.SendData(self.conn, _http1_error(431))
 
+    def read_headers(self, event: events.ConnectionEvent) -> layer.CommandGenerator[None]:
+        # The original takes one blank line before a request, and then waits for more, even if the request is there.
+        size = None
+        while size is None or (0 < len(self.buf) < size and self.state == self.read_headers):
+            size = len(self.buf)
+            yield from super().read_headers(event)
 
-class Http1Client(_LimitsHead, _http1.Http1Client):
-    expected, code = "an answer", http_layers.ErrorCode.GENERIC_SERVER_ERROR  # the agent gets status 502
+
+class Http1Client(_Http1, _http1.Http1Client):
+    expected, message, code = "an answer", "response", http_layers.ErrorCode.GENERIC_SERVER_ERROR  # for the agent: 502
 
     def refuse(self) -> layer.CommandGenerator[None]:
         yield from ()
@@ -283,22 +508,59 @@ class _Unreadable(CloseConnection):
 
 
 class WebsocketConnection(websocket.WebsocketConnection):
-    _size = 0  # of the message that is arriving
+    """The original handles every fragment by itself, and copies the whole message each time something arrives."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._start()
+
+    def _start(self) -> None:
+        self._fragments: list[list[bytes]] = [[]]  # of the message that is arriving, each in the pieces that came
+        self._length = 0  # of the last one
+        self._size = 0  # of all, and 100 for each piece
+
+    def _add(self, event: Message) -> None:
+        if self._length >= MIN_FRAGMENT and self._ended:
+            self._fragments.append([])
+            self._length = 0
+        piece = event.data.encode() if isinstance(event, TextMessage) else bytes(event.data)
+        self._fragments[-1].append(piece)
+        self._ended = event.frame_finished
+        self._length += len(piece)
+        self._size += len(piece) + 100
 
     def events(self) -> Iterator[Event]:
+        control = 0
         for event in super().events():
             if isinstance(event, Message):
-                self._size += len(event.data) + 100  # also a limit for the number of fragments
+                self._add(event)
                 if self._size > MAX_MESSAGE:
-                    yield _Unreadable(CloseReason.MESSAGE_TOO_BIG, f"message of more than {MAX_MESSAGE} bytes")
-                    return
-                if event.message_finished:
-                    self._size = 0
-            # wsproto has changed its state already if the close came from the other side.
-            made_up = self.state in (WebsocketState.OPEN, WebsocketState.LOCAL_CLOSING)
-            if isinstance(event, CloseConnection) and made_up:
+                    self._start()
+                    event = _Unreadable(CloseReason.MESSAGE_TOO_BIG, f"message of more than {MAX_MESSAGE} bytes")
+                elif event.message_finished:
+                    fragments = [b"".join(pieces) for pieces in self._fragments]
+                    self._start()
+                    for number, data in enumerate(fragments, 1):
+                        data = data.decode() if isinstance(event, TextMessage) else data
+                        yield type(event)(data, frame_finished=True, message_finished=number == len(fragments))
+                    continue
+                else:
+                    continue
+            elif isinstance(event, Ping | Pong):
+                control += 1
+                if control > MAX_CONTROL:
+                    error = f"more than {MAX_CONTROL} pings and pongs in one read"
+                    event = _Unreadable(CloseReason.POLICY_VIOLATION, error)
+            elif isinstance(event, CloseConnection) and self.state in (
+                WebsocketState.OPEN,
+                WebsocketState.LOCAL_CLOSING,
+            ):
+                # Made up by wsproto: it changes its state first if the close came from the other side.
                 event = _Unreadable(event.code, event.reason)
             yield event
+            if isinstance(event, _Unreadable):
+                break
+        _unfinished[self.conn] = self._size
 
     def send2(self, event: Event) -> commands.SendData:
         return super().send2(CloseConnection(event.code) if isinstance(event, _Unreadable) else event)
@@ -311,6 +573,7 @@ def _replace(module: object, name: str, new: object) -> None:
 
 
 _replace(mode_servers, "ProxyConnectionHandler", ConnectionHandler)
+_replace(layer, "NextLayer", NextLayer)
 _replace(_http1, "make_error_response", _http1_error)
 _replace(http_layers, "Http1Server", Http1Server)
 _replace(http_layers, "Http1Client", Http1Client)

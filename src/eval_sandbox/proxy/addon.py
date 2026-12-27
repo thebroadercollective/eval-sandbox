@@ -24,13 +24,20 @@ from mitmproxy.tcp import TCPFlow
 from mitmproxy.tls import ClientHelloData, TlsData
 
 from eval_sandbox import system
-from eval_sandbox.constants import AGENT_CONNECTION_CAP
 from eval_sandbox.events import EventWriter
 from eval_sandbox.portowner import NOBODY, Address, Owner, all_of, alookup
 from eval_sandbox.proxy.bodies import BodySink
 from eval_sandbox.proxy.config import ProxyConfig, Target
 from eval_sandbox.proxy.detect import classify
-from eval_sandbox.proxy.engine import ClientTls, Refuse, ServerTls, client_reads, disconnect, speaks_only_http2
+from eval_sandbox.proxy.engine import (
+    ClientTls,
+    Deadline,
+    Refuse,
+    ServerTls,
+    client_reads,
+    disconnect,
+    speaks_only_http2,
+)
 from eval_sandbox.proxy.guard import guard_class, guarded
 from eval_sandbox.proxy.registries import Decision, decide, upstream_headers
 
@@ -46,6 +53,9 @@ _ENGINE_LOG_SKIPPED = (  # what our own events say already
 )
 _MAX_TEXT = 8192  # characters
 HANDSHAKE_SECONDS = 30
+MAX_CONNECTIONS = 1024  # at a time. An idle one takes 0.2 MB with TLS. For the others there is MAX_HELD in engine.py
+# In a request or an answer. Tiny ones take 20 times their size in memory. Web servers allow about 100.
+MAX_HEADERS = 1000
 MAX_SEARCHES = 64  # at once. The port owner answers all that wait with one search
 
 
@@ -63,6 +73,7 @@ class Exchange:
     response_done: bool = False
     ended: bool = False
     decision: Decision | None = None  # registry only
+    refused: bool = False
 
 
 @dataclass
@@ -85,7 +96,7 @@ class Conn:
     owner: Owner = NOBODY  # every process found so far
     search: asyncio.Task[Owner] | None = None  # the last one
     searched_at: int = 0  # the value of `client_reads` when it began
-    handshake: asyncio.TimerHandle | None = None  # ends a TLS handshake that takes too long
+    handshake: Deadline | None = None  # ends a TLS handshake that takes too long
     exchanges: dict[str, Exchange] = field(default_factory=dict)  # these three by the id of mitmproxy's flow
     streams: dict[str, Stream] = field(default_factory=dict)
     websockets: dict[str, int] = field(default_factory=dict)  # the "flow" number of the request that opened it
@@ -146,8 +157,7 @@ class SandboxAddon:
         reason = None
         if target is None:
             reason = "unknown_destination"
-        elif self._held > AGENT_CONNECTION_CAP:
-            # The firewall has the same limit, but the kernel forgets connections that were reset.
+        elif self._held > MAX_CONNECTIONS:
             reason = "too_many_connections"
         if reason:
             client.error = reason  # mitmproxy then closes the connection before it reads from it
@@ -159,9 +169,9 @@ class SandboxAddon:
 
     async def client_disconnected(self, client: Client) -> None:
         conn = self._conns[client]
-        if not conn.search.done():
+        if conn.search and not conn.search.done():
             await asyncio.wait([conn.search])  # the hooks that wait for it record first what has arrived
-        self._end(conn, "client disconnected")
+        self._end(conn, client.error or "client disconnected")
 
     def client_closed(self, client: Client) -> None:
         """From our `ConnectionHandler`, when the last connection for this client has closed, also to the backend."""
@@ -244,8 +254,7 @@ class SandboxAddon:
             if self._registry:
                 context.server.address = conn.target.connect
                 context.server.sni = conn.target.connect[0]
-            loop = asyncio.get_running_loop()
-            conn.handshake = loop.call_later(HANDSHAKE_SECONDS, self._end_handshake, context.client)
+            conn.handshake = Deadline(HANDSHAKE_SECONDS, lambda: self._end_handshake(context.client))
             next_layer.layer = ServerTls(context)
             next_layer.layer.child_layer = ClientTls(context)
         elif self._registry:
@@ -285,6 +294,8 @@ class SandboxAddon:
                 headers=list(headers),
             )
         refused = exchange.decision.refused if exchange.decision else None
+        if len(headers) > MAX_HEADERS:
+            refused = "too_many_headers"
         scheme = request.scheme or (b"https" if flow.client_conn.tls else b"http")
         host = request.authority or next((value for name, value in headers if name.lower() == b"host"), b"")
         data = {
@@ -297,6 +308,7 @@ class SandboxAddon:
             "refused": refused,
         }
         self._emit(conn, "http.request", data, ts=request.timestamp_start, owner=owner)
+        exchange.refused = refused is not None
         if flow.error:
             return  # mitmproxy found the request invalid and calls `error` next
         if not conn.open:  # closed while we looked up the process
@@ -305,7 +317,8 @@ class SandboxAddon:
         elif refused and _has_body(flow.request):
             flow.kill()  # with an answer instead, mitmproxy would first collect the body in memory
         elif refused:
-            flow.response = http.Response.make(403, b"" if request.method == b"HEAD" else refused.encode())
+            status, text = (431, "") if refused == "too_many_headers" else (403, refused)
+            flow.response = http.Response.make(status, b"" if request.method == b"HEAD" else text.encode())
         else:
             if exchange.decision:
                 sent = upstream_headers(conn.target.connect[0], exchange.decision.kind, list(headers))
@@ -344,7 +357,10 @@ class SandboxAddon:
             flow.response.headers.pop("Sec-WebSocket-Extensions", None)  # see `requestheaders`
         if self._registry and response.status_code == 101:
             flow.kill()
-        elif not (exchange.decision and exchange.decision.refused):
+        elif len(response.headers.fields) > MAX_HEADERS:
+            self._finish(conn, exchange, f"more than {MAX_HEADERS} headers in the answer")
+            flow.kill()
+        elif not exchange.refused:
             flow.response.stream = _recorder(exchange, exchange.response)
 
     def response(self, flow: http.HTTPFlow) -> None:
