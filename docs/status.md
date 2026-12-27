@@ -26,6 +26,9 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 
 - **Wrong paths under heavy load (R9).** In load tests with about 500,000 file events, 26 had a wrong path and about 8 % had none; in a second recording it was 3 and about 2 %. The kernel writes some audit records up to half a second late. A wrong path is
   worse than none: the fix must give 0 wrong paths, and `null` where the log leaves it open. (`hostlog/dirindex.py`, `hostlog/converter.py`)
+- **One connection can disturb or end a run through the site or registry proxy (R6, R10).** Found by the last review (`research/code-review.md`): a crash inside mitmproxy that is replayed, no limit for the work of
+  one read, no memory limit across connections. It is no way out of the sandbox, but the log can then contain requests that never happened, or blame a healthy site. Being fixed. (`proxy/engine.py`)
+
 ### Still to do
 
 1. Finish the fix of the wrong paths: speed, memory, a last large simulation, then `churn` on the VM.
