@@ -1,0 +1,20 @@
+Type=notify
+Restart=no
+TimeoutStartSec=30
+LimitCORE=0
+LimitNOFILE=16384
+OOMPolicy=stop
+OOMScoreAdjust=-900
+CPUWeight=500
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# Do not add ProtectProc=, ProcSubset=, PrivateUsers= or PrivatePIDs=: some of these services read /proc.

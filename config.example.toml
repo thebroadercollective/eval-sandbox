@@ -1,0 +1,50 @@
+# eval-sandbox configuration. Installed as /etc/eval-sandbox/config.toml.
+# Edit it, then run "sudo eval-sandbox apply". Unknown keys are errors.
+# A copy of this file is stored with every run, so keep real secrets out of it.
+version = 1
+
+[admin]
+# Networks that may reach SSH on this VM. Include the address you connect from.
+ssh_from   = ["192.168.1.0/24"]
+# resolver   = "192.168.1.1"         # default: the one the VM uses at install time
+# ntp_server = "192.168.1.1"         # default: none, the VM keeps the host's clock
+
+[agent]
+memory_max  = "75%"                  # of the VM's memory, or a size such as "8G"
+max_runtime = "4h"                   # a run is stopped after this time
+disk        = "20G"                  # the agent's volume; it can grow later but not shrink
+packages    = ["build-essential", "git", "python3-venv"]   # apt packages, installed beforehand
+
+# Model servers that speak the Anthropic Messages API. Repeat the block for each one.
+[[llm]]
+name   = "coder"
+url    = "http://192.168.1.50:8000"  # an IP address: no names are resolved during a run
+models = ["qwen-coder"]
+# thinking_budget = false            # if the model does not support a thinking token budget; default true
+# max_effort      = "xhigh"          # highest effort the model accepts: low, medium, high, xhigh, max; default max
+
+# An agent to evaluate. "sudo eval-sandbox run" starts it by the name in the header.
+[harness.testagent]
+source  = "/opt/eval-sandbox/harness/testagent"   # directory with the agent's files
+command = ["python3", "./agent.py"]  # "./" marks a file in that directory; the work directory is elsewhere
+model   = "qwen-coder"               # also used when the agent asks for a model that is not served
+# setup = "./setup.sh"               # run once, with network access, when the agent is installed
+# env   = { SOME_SETTING = "1" }     # extra environment variables for the agent
+# tty   = true                       # for agents that insist on a terminal
+
+# A fake site: the agent's requests for these names go to your own server.
+# Delete this block if you have none.
+[[site]]
+name       = "example-docs"
+hosts      = ["docs.example.com", "*.example.org"]
+address    = "10.66.0.10"            # your server: a private address, outside admin.ssh_from
+ports      = [80, 443]
+# appears_as = "93.184.215.14"       # the address the agent sees instead
+
+[registries]
+# "pypi" and "npm" let the agent download packages. This weakens containment: see the README.
+allow = []
+
+[logging]
+volume_size   = "20G"
+stop_run_free = "1G"                 # a run is stopped when less than this is free

@@ -1,0 +1,57 @@
+version = 1
+
+[admin]
+ssh_from = ["192.168.1.0/24", "2001:db8::/32", "172.20.0.5"]
+resolver = ["192.168.1.1", "9.9.9.9"]
+ntp_server = "192.168.1.1"
+
+[agent]
+memory_max = "8G"
+max_runtime = "90m"
+disk = "1G"
+packages = ["git", "g++"]
+
+[[llm]]
+name = "coder"
+url = "http://192.168.1.50:8000/"
+models = ["org/model:v1@x+y"]
+thinking_budget = false
+max_effort = "xhigh"
+
+[[llm]]
+name = "public"
+url = "https://93.184.215.14"
+models = ["other"]
+
+[harness.a]
+source = "/srv/a"
+setup = "sub/setup.sh"
+command = ["./bin/run", "agent.py", "./data/", "--x=1", "../y"]
+model = "other"
+tty = true
+
+[harness.a.env]
+PATH = "/opt/harness/a/bin:/usr/bin"
+ANTHROPIC_BASE_URL = "http://example"
+ANTHROPIC_API_KEY = "k"
+LD_LIBRARY_PATH = "/opt/harness/a/lib:"
+
+[[site]]
+name = "one"
+hosts = ["a.example.com", "*.example.org", "under_score"]
+address = "10.66.0.10"
+ports = [80, 443]
+
+[[site]]
+name = "two"
+hosts = ["b.example.com"]
+address = "10.66.0.10"
+ports = [443]
+appears_as = "93.184.215.99"
+
+[registries]
+allow = ["pypi", "npm"]
+
+[logging]
+volume_size = "2G"
+stop_run_free = "256M"
