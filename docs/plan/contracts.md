@@ -175,8 +175,9 @@ with these decisions:
   the site nothing; the end-to-end tests cover them.
 - **The one exception to "no public addresses":** `verify` tries 1.1.1.1, its IPv6 counterpart and 8.8.8.8 (DNS) from inside the sandbox, because only an address that would answer proves that the
   internet is blocked. Unit tests never do.
-- **Real downloads:** the owner allows a few small packages from PyPI and npm, on the test VM only: through the registry proxy, and for the setup of
-  test harnesses in the online window. Never on the development machine: `tests/e2e/harness/tools/setup.sh` runs only on the VM. Commits go to the local branch `build`; nothing is pushed.
+- **Real downloads:** the owner has allowed a few small packages from PyPI and npm on the test VM, through the registry proxy. Test harnesses whose setup scripts download directly, in
+  the online window (`tests/vm/harness-*`, `tests/e2e/harness/tools`), run only once the owner has allowed that too. Only PyPI and npm, no other site. The checks of the online window
+  use the servers that the installer itself uses: pypi.org, the VM's Ubuntu mirror and its DNS servers. Never on the development machine: `tests/e2e/harness/tools/setup.sh` runs only on the VM. Commits go to the local branch `build`; nothing is pushed.
 
 - **Sessions, as built:** claims never give more than `medium`; a final text under 20 characters gives at most `medium`; where a link or an attachment is `ambiguous`, the files say
   `null` and list every candidate, and only the summary and the program itself use a best guess for the order of the tree.

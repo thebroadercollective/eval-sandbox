@@ -471,6 +471,7 @@ chain, the agent unit's properties together, gap-free audit serials, and accepta
 15. An agent that looks for a proxy can find one: by the sandbox's own CA, by mitmproxy's TLS and HTTP/2 habits, and by the refusals of the registry proxy,
     which give their reason. Error pages name neither mitmproxy nor a private address.
 16. An agent can slow the model server for its other users, with many or expensive requests. Use a server of its own for evaluations if that matters.
+17. A harness's setup script runs without root, but it can reach services on the VM itself, such as SSH, and the internet while the online window is open.
 
 ## 14. Review outcome
 

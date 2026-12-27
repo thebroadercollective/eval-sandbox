@@ -204,6 +204,7 @@ def setup_command(h: Harness, build: str) -> list[str]:
         "RestrictSUIDSGID=yes",
         "RemoveIPC=yes",  # also what it left in /dev/shm, which is the host's even with PrivateDevices
         "KillMode=control-group",
+        "TimeoutStopSec=10",  # a process that ignores SIGTERM would otherwise delay every installation by 90 s
         f"RuntimeMaxSec={SETUP_SECONDS}",
         "UMask=0022",
         "LimitCORE=0",
