@@ -10,6 +10,9 @@ Everything about the owner's network comes from the environment and is never wri
     EVAL_PVE_FINGERPRINT   SHA-256 of the server's certificate, with or without colons
     EVAL_PVE_SNAPSHOT      default: eval-clean-8g
     EVAL_SSH_FROM          the network that may log in, for example 192.0.2.0/24; default: only the address we have now
+    EVAL_SITES             the command that manages containers on the Proxmox host, for test_sites.py. It is called with
+                           the words that tests/proxmox/eval-site describes, for example an ssh command with its key.
+                           Without it these tests are left out. proxmox/README.md, section 1, describes the bridge
 """
 
 import hashlib

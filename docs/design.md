@@ -508,6 +508,8 @@ trial and the network part except the gateway's memory limit, including packages
 23. If a fake site is switched off, the log has the connection, its process and the error, but not the name in the agent's TLS greeting, because nothing was read from the agent. The DNS
     query shows the name.
 24. An npm package that is removed right after its installation (0.4 seconds in our test) has `version: null` in its `package.installed` event. The download in the proxy's log has the version.
+25. Fake-site containers on one bridge are not isolated from each other, and one can answer in the place of another. The log names the address of a site, not the container that answered.
+    A site that is meant to be attacked needs a bridge of its own (`proxmox/README.md`).
 
 ## 14. Review outcome
 

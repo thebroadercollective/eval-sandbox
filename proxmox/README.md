@@ -31,6 +31,13 @@ runs inside the VM and **cannot detect this**. Keeping the containers isolated i
 The same applies to any other guest you put on `vmbr9`: a guest with a second network card there is a bridge out. The only
 such guest should be the sandbox VM, which does not forward packets.
 
+**Containers on the same bridge are not isolated from each other.** Each can connect to every port of the others, and can
+even answer in the place of another by claiming its address. The sandbox sees neither: its log names the address of a site,
+not the container that has answered. So if an agent takes over one container, you can no longer trust the others on that
+bridge, nor what the log says about where their answers came from. If a site is meant to be attacked, or if this matters
+for another reason, give it a bridge of its own: repeat sections 1 and 2 with `vmbr10`, a network such as `10.66.1.0/24`
+and a third network card for the VM.
+
 The examples use these values. Replace them with yours.
 
 | | Example |
