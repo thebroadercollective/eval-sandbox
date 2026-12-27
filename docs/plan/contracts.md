@@ -175,6 +175,9 @@ with these decisions:
 - **Real downloads:** the owner allows a few small packages from PyPI and npm, on the test VM only: through the registry proxy, and for the setup of
   test harnesses in the online window. Never on the development machine: `tests/e2e/harness/tools/setup.sh` runs only on the VM. Commits go to the local branch `build`; nothing is pushed.
 
+- **Sessions, as built:** claims never give more than `medium`; a final text under 20 characters gives at most `medium`; where a link or an attachment is `ambiguous`, the files say
+  `null` and list every candidate, and only the summary and the program itself use a best guess for the order of the tree.
+
 ## Style
 
 Python 3.12, standard library only outside `proxy/` (mitmproxy) and `gateway/server.py` (aiohttp). Dataclasses, type hints, `pytest`,
