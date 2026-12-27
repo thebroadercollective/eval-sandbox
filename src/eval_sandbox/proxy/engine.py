@@ -82,6 +82,7 @@ class Deadline:
 
     def cancel(self) -> None:
         self._timer.cancel()
+        self._act = None  # it can refer to whoever keeps this object, and neither would ever be freed
 
 
 class _Turns:

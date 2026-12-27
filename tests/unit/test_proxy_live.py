@@ -1448,6 +1448,40 @@ def unanswered() -> Iterator[int]:
         yield listener.getsockname()[1]
 
 
+COUNTS_CLIENTS = """
+import gc, signal
+from mitmproxy.connection import Client
+def count(*_):
+    gc.collect()
+    print("clients:", sum(type(o) is Client for o in gc.get_objects()), file=sys.stderr, flush=True)
+signal.signal(signal.SIGUSR1, count)
+"""
+
+
+def test_nothing_of_an_ended_connection_stays_in_memory(tmp_path, ca, backends):
+    """An agent can open any number of them, and each one that stays costs 0.15 MB."""
+    targets = {d: ("127.0.0.1", backends[d].port, None) for d in (WEB, SECURE, ECHO)}
+    proxy, ports = Proxy(tmp_path, ca, "sites", targets, sabotage=COUNTS_CLIENTS), []
+    for _ in range(3):
+        for connect, destination in ((proxy.connect, WEB), (proxy.connect_tls, SECURE), (proxy.connect, ECHO)):
+            with connect(destination) as sock:
+                ports.append(port_of(sock))
+                if destination == ECHO:
+                    sock.sendall(b"\x00\x01\n")
+                    assert sock.recv(3) == b"\x00\x01\n"
+                else:
+                    assert ask(sock).status == 200
+        with proxy.connect(SECURE) as sock:  # ends in the middle of the handshake
+            ports.append(port_of(sock))
+            sock.sendall(HELLO[:50])
+    for port in ports:
+        proxy.events(port)
+    proxy.process.send_signal(signal.SIGUSR1)
+    count = until(lambda: re.search(r"clients: (\d+)\n", proxy.stderr()))
+    assert int(count[1]) <= 1  # the last one can still be in use for a moment
+    assert proxy.stop() == 0
+
+
 IMPATIENT = "from eval_sandbox.proxy import engine\nengine.CONNECT_SECONDS = engine.BACKEND_TLS_SECONDS = 0.5"
 
 
@@ -1456,8 +1490,12 @@ def test_site_that_closes_without_a_word_closes_for_the_client_too(sites, destin
     with sites.connect(destination) as sock:
         port = port_of(sock)
         assert drain(sock) == b""  # as a client does that waits for a greeting
-        messages = [e["data"]["message"] for e in sites.events(port) if e["event"] == "proxy.log"]
-    assert messages == ["the backend closed the connection before the protocol was recognised"]
+        events = sites.events(port)
+    messages = [e["data"]["message"] for e in events if e["event"] == "proxy.log"]
+    if data(events, "conn.backend")["error"]:  # the reset came before we were done with connecting
+        assert (destination, messages) == (RESETTING, [])
+    else:
+        assert messages == ["the backend closed the connection before the protocol was recognised"]
 
 
 @pytest.mark.parametrize("destination", [WEB, SECURE])
