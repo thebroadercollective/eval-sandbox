@@ -911,7 +911,8 @@ does it.
 | `proc.fork` | caller | `child`, `syscall`, `flags` hex or null, `serial` |
 | `proc.exec` | process | `ppid`, `exe`, `argv`, `argv_complete`, `cwd`, `comm`, `syscall`, `serial` |
 | `proc.exit` | process | `status` 0–255, or null if a signal ended it, `signal` or null, `ppid`, `exe`, `serial` |
-| `proc.blocked` | process | `reason` `seccomp`/`io_uring`/`32bit`, `syscall` name or number, `arch`, `signal`, `result`, `exe`, `serial` |
+| `proc.blocked` | process | `reason` `seccomp`/`io_uring`/`32bit`, `syscall` name or number, `arch`, `signal`, `result`, `code`, `exe`, `serial` |
+| `proc.seccomp` | process | a filter of the agent's own reported a call and let it through: `action` `log`, otherwise as `proc.blocked` |
 | `shell.input` | reading process | `text`; `truncated`: the recorded text stops before the line does; `end`: `newline`, `return`, `exit`, `cut` (goes on in the next event of this process, or data is missing) or `limit` (nothing more is recorded); `raw`: only if editing keys changed the text; `unresolved`: only if keys remain that could not be applied |
 | `file.create` | process | `path` or null, `name`, `kind` `file`/`dir`/`symlink`/`fifo`/`socket`/`device`, `mode`, `inode`, `dev`, `parent_inode`, `target` for symlinks, `syscall`, `serial` |
 | `file.delete` | process | the same without `mode` and `target`; `syscall` is `rename…` for an overwritten file |
@@ -920,7 +921,7 @@ does it.
 | `net.connect` | process | `family`, `addr`, `port` or `path`, `result` `ok` or errno name, `serial` |
 | `net.denied` | from port owner | `where` `agent`/`host`, `reason` `rule`/`connection_cap`, `proto`, `src`, `sport`, `dst`, `dport`, `length`, `flags`, `icmp_type`, `icmp_code`. `conn` set, for example `tcp:10.200.0.2:35980>192.168.1.1:80#1` |
 | `net.dns_redirected` | from port owner | the packet fields of `net.denied`, with the server the agent chose as `dst` |
-| `package.command` | manager | `manager`, `action` (first argument that is not an option), `argv`, `cwd`, `status`, `signal`, `ended`, `serial` |
+| `package.command` | manager | `manager`, `action` (first argument that is not an option), `argv` (about 8 KB; `argv_truncated` if there is more), `cwd`, `status`, `signal`, `ended`, `serial` |
 | `package.installed` | writer | `ecosystem`, `name`, `version`, `version_source` `directory`/`package.json`/null, `path`, `state`, `manager`, `manager_pid` or null, `serial` |
 | `log.error` | – | `serial`, `error` |
 

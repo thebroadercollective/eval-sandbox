@@ -2,6 +2,7 @@
 
 import contextlib
 import os
+import re
 import select
 import signal
 import subprocess
@@ -86,9 +87,9 @@ def start(tmp_path):
         service.process.communicate(timeout=5)
 
 
-def test_a_normal_run(start):
+def test_a_normal_run(start, tmp_path):
     service = start(
-        'echo "in|1|$#|1|0|61"\n'
+        'echo "in|1|$#|1|0|61"; echo "$1 ${2##*/}" > "${0%/*}/arguments"\n'
         "trap 'echo \"in|2|7|1|0|0a\"; exit 0' TERM\n"  # it writes what it still has when it is told to stop
         f"echo ready\n{FOREVER}"
     )
@@ -96,7 +97,8 @@ def test_a_normal_run(start):
     time.sleep(0.2)
     assert service.stop() == (0, "")
     lines = service.log.read_bytes().splitlines()
-    assert lines[1:3] == [b"in|1|1|1|0|61", b"ready"]
+    assert lines[1:3] == [b"in|1|2|1|0|61", b"ready"]
+    assert (tmp_path / "arguments").read_text() == "-k shellinput.bt\n"  # without -k, a full map is not reported
     assert lines[-1] == b"in|2|7|1|0|0a"
     clocks = [parse_input(line) for line in [lines[0], *lines[3:-1]]]
     assert len(clocks) >= 3
@@ -223,5 +225,17 @@ def test_read_clock_takes_the_middle_of_two_readings(monkeypatch):
     assert shellinput.read_clock() == (50, 1_200)
 
 
-def test_the_program_is_part_of_the_package():
-    assert shellinput.PROGRAM.is_file()
+def test_the_program_leaves_no_key_behind_in_its_maps():
+    """Only the text: whether the program works can be seen on the VM. A key that stays is a place less, until the maps
+    are full and nothing is recorded any more."""
+    program = re.sub(r"//.*", "", shellinput.PROGRAM.read_text())
+    [at_exit] = re.findall(r"sched_process_exit /uid == 6100/\s*(\{.*?\n)\n", program, re.DOTALL)
+    keys = set(re.findall(r"(@\w+\[\w+\])\s*\+?=[^=]", program))
+    assert keys == {"@b[tid]", "@s[tid]", "@t[pid]"}
+    for key in keys:
+        assert f"if ({key} != 0) {{ delete({key}); }}" in at_exit
+    # None of them may be set to 0, because then the condition above does not hold.
+    [reads] = re.findall(r"/([^/]*)/\s*\{ @b\[tid\] = args\.buf; \}", program)
+    assert "args.buf != 0" in reads
+    [moves] = re.findall(r"/([^/]*)/\s*\{ @s\[tid\] = \(int64\)args\.offset; \}", program)
+    assert "(int64)args.offset < 0" in moves

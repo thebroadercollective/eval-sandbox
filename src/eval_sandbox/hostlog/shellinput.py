@@ -31,7 +31,7 @@ STOP_SECONDS = 10.0  # with the wait before it, less than the TimeoutStopSec= of
 
 def main() -> int:
     try:
-        return record(Path(os.environ["RUN_DIR"]) / "shellinput.log", [BPFTRACE, str(PROGRAM)])
+        return record(Path(os.environ["RUN_DIR"]) / "shellinput.log", [BPFTRACE, "-k", str(PROGRAM)])
     except OSError as e:
         return _failed(str(e))
 

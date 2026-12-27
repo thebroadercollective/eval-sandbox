@@ -4,6 +4,7 @@ import base64
 import copy
 import json
 import os
+import time
 from collections import Counter, deque
 from collections.abc import Callable
 from functools import partial
@@ -501,7 +502,7 @@ def pause(machine: Machine) -> None:
 
 INPUT = b"".join([
     b"clock|0|%d\nready\n" % (T0 * 1e9),
-    *(b"in|%d|7|1|0|%x\n" % (n * 1_000_000, byte) for n, byte in enumerate(b"cd work\nnpm ci\n" * 3)),
+    *(b"in|%d|7|1|0|%02x\n" % (n * 1_000_000, byte) for n, byte in enumerate(b"cd work\nnpm ci\n" * 3)),
 ])  # fmt: skip
 
 
@@ -556,6 +557,76 @@ def test_killed_at_any_point(machine, monkeypatch, kill, close_files):
             assert (directory / "audit.log").read_bytes() == (whole / "audit.log").read_bytes()
             close_files()
         assert n > 30
+
+
+def test_after_30_seconds_of_looking_things_up_the_answer_is_null(machine, monkeypatch, kill, close_files):
+    """Each look costs the agent far less than us. `rebuild` neither repeats one nor does those that were left out."""
+    monkeypatch.setattr(service, "LOOKUP_SECONDS", 0.02, raising=False)
+    monkeypatch.setattr(system, "notify_ready", lambda: kill(None))
+    real, slow = os.scandir, []
+
+    def scandir(path):
+        if isinstance(path, int):  # not the scan at the start
+            slow.append(path)
+            time.sleep(0.03)
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    whole, stats = undisturbed_run(machine, monkeypatch)
+    assert len(slow) == 1
+    # That one was for `node_modules`. Not looked at: the version, and `a` twice. `a` is told by a later rename.
+    assert stats.files_not_read == 3
+    assert [e["data"]["version"] for e in of(whole, "package.installed")] == [None]
+    made = [e["data"] for e in of(whole, "file.create")]
+    assert [(e["path"], e["name"]) for e in made if e["path"] is None] == [(None, None), (None, "f"), (None, "g")]
+
+    expected = content(whole)
+    rebuild(whole, machine.audit_dir)
+    assert (content(whole), len(slow)) == (expected, 1)
+    for n in count(step=4):
+        directory = new_run(machine)
+        monkeypatch.setattr(system, "notify_ready", lambda n=n: kill(n))
+        try:
+            machine.service(directory).run()
+            break
+        except Killed:
+            pass
+        finally:
+            kill(None)
+        before = len(slow)
+        again = rebuild(directory, machine.audit_dir)
+        assert content(directory) == expected, n
+        assert again.files_not_read in (3, 4)  # whether `b` was asked for depends on when the rename was read
+        assert len(slow) - before <= 1
+        close_files()
+
+
+def test_a_deep_directory_does_not_make_the_log_large(machine, monkeypatch):
+    """Without a limit, each file in 4,000 directories with long names cost 2 MB."""
+    top = machine.home.lstat()
+    dev = [os.major(top.st_dev), os.minor(top.st_dev)]
+    rows = [[*dev, top.st_ino, None, "/home/agent"]]
+    rows += [[*dev, 10**12 + n, 10**12 + n - 1 if n else top.st_ino, "d" * 255] for n in range(4000)]
+    then = DirIndex.load(rows)
+    monkeypatch.setattr(
+        DirIndex, "scan", lambda index, _roots: vars(index).update(_roots=then._roots, _dirs=then._dirs)
+    )
+    parent = f"PATH item=0 name=(null) inode={10**12 + 3999} dev={dev[0]:02x}:{dev[1]:02x} mode=040755 nametype=PARENT"
+    created = f'PATH item=1 name="f" inode=77 dev={dev[0]:02x}:{dev[1]:02x} mode=0100644 nametype=CREATE'
+    machine.marker("start")
+    for _ in range(50):
+        machine.syscall(257, 'CWD cwd="<too_long>"', parent, created)
+    machine.marker("end")
+    stats = machine.service(directory := machine.run_dir()).run()
+    files = of(directory, "file.create")
+    assert len(files) == stats.unresolved_paths == 50
+    assert [files[0]["data"][key] for key in ("path", "name", "inode", "parent_inode")] == [
+        None,
+        "f",
+        77,
+        10**12 + 3999,
+    ]
+    assert (directory / "host.jsonl").stat().st_size < 50 * 1000
 
 
 def test_the_file_system_is_not_needed_for_what_was_looked_up(machine, monkeypatch):

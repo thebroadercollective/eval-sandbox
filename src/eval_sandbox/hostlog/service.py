@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from eval_sandbox import constants, portowner, system
 from eval_sandbox.events import EventWriter
@@ -38,9 +38,13 @@ END_QUIET_SECONDS = 1.0
 END_SECONDS = 5.0
 FRESH_SECONDS = 2.0  # a kernel line older than this says nothing about the sockets that exist now
 
+# The agent decides how often its directories are searched for a name, or a package.json is read for its version, and
+# each time costs us much more than the agent. An ordinary run needs well under a second.
+LOOKUP_SECONDS = 30.0
 MAX_ENTRIES = 10_000  # of a directory that is searched for a name
 MAX_PACKAGE_JSON = 1 << 20
 
+_NOT_READ = "unread "  # begins the kind of a row in lookups.log
 _BOOT = re.compile(rb"type=DAEMON_START msg=audit\(")
 _FROM_KERNEL_LOG = re.compile(
     rb'\{"v":1,"ts":"[^"]*","run":"[^"]*","src":"host","event":"net\.(?:denied|dns_redirected)"'
@@ -68,18 +72,25 @@ class Stats:
     input_truncated: int = 0
     input_lost: int = 0  # with the unreadable records
     kmsg_lost: int | None = 0
-    lookups: int | None = 0
+    lookups: int | None = 0  # of the process that sent a refused packet
     lookups_failed: int | None = 0
+    files_not_read: int = 0  # questions about the agent's directories after the time for them was used up
 
 
 # --- the agent's directories, seen from the host ----------------------------------------------------------------------
 
 
 class Lookups:
-    """Answers questions about the agent's directories, and saves every answer. A saved one is given again."""
+    """Answers questions about the agent's directories, and saves every answer. A saved one is given again.
+
+    All together may take LOOKUP_SECONDS. After that every answer is None, and `not_read` counts them.
+    """
 
     def __init__(self, path: Path, roots: Sequence[Root]) -> None:
+        self.not_read = 0
         self._roots = roots
+        self._left = LOOKUP_SECONDS
+        self._refused = False  # the latest question
         self.names: list[list] = []  # for `DirIndex.load`
         self._versions: dict[int, str | None] = {}
         self._fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
@@ -89,18 +100,35 @@ class Lookups:
                 kind, *row = json.loads(line)
             except ValueError:
                 continue  # the last one, if the service was killed while it wrote
-            if kind == "name":
+            self.not_read += kind.startswith(_NOT_READ)
+            if kind.endswith("name"):
                 self.names.append(row)
             else:
                 self._versions[row[0]] = row[1]
         if content and not content.endswith(b"\n"):
             _write(self._fd, b"\n")
+        if self.not_read:
+            self._left = 0.0  # it was used up before the service ended
+
+    def _limited(self, look: Callable, *args) -> Any:
+        self._refused = self._left <= 0
+        if self._refused:
+            self.not_read += 1
+            return None
+        began = time.monotonic()
+        try:
+            return look(*args)
+        finally:
+            self._left -= time.monotonic() - began
 
     def save_name(self, row: list) -> None:
-        self._save(["name", *row])
+        self._save("name", row)
 
     def find_name(self, path: bytes, parent: Key, key: Key) -> bytes | None:
         """See `DirIndex`: the name of the directory `key` in the directory `path`, which must be `parent`."""
+        return self._limited(self._search, path, parent, key)
+
+    def _search(self, path: bytes, parent: Key, key: Key) -> bytes | None:
         directory = self._open(path)
         if directory is None:
             return None
@@ -149,8 +177,8 @@ class Lookups:
     def find_version(self, serial: int, path: str, key: Key) -> str | None:
         """The version in a package.json, if the file at `path` still is `key`."""
         if serial not in self._versions:
-            self._versions[serial] = self._read_version(os.fsencode(path), key)
-            self._save(["version", serial, self._versions[serial]])
+            self._versions[serial] = self._limited(self._read_version, os.fsencode(path), key)
+            self._save("version", [serial, self._versions[serial]])
         return self._versions[serial]
 
     def _read_version(self, path: bytes, key: Key) -> str | None:
@@ -164,8 +192,9 @@ class Lookups:
         except (system.UntrustedFileError, OSError):
             return None
 
-    def _save(self, row: list) -> None:
-        _write(self._fd, json.dumps(row).encode() + b"\n")
+    def _save(self, kind: str, row: list) -> None:
+        kind = _NOT_READ + kind if self._refused else kind
+        _write(self._fd, json.dumps([kind, *row]).encode() + b"\n")
 
     def close(self) -> None:
         os.fsync(self._fd)
@@ -377,6 +406,7 @@ class Service:
             pipeline.shell_input(lines)
         pipeline.shell_input(typed.rest())
         stats = pipeline.close()
+        stats.files_not_read = lookups.not_read
         writer.close()
         lookups.close()
         os.fsync(copy)
@@ -542,6 +572,7 @@ def rebuild(run_dir: Path, audit_dir: Path = tail.AUDIT_DIR) -> Stats:
             pipeline.shell_input(line.rstrip(b"\n") for line in file)
     stats = pipeline.close()
     stats.kmsg_lost = stats.lookups = stats.lookups_failed = None
+    stats.files_not_read = lookups.not_read
     writer.close()
     lookups.close()
     os.fsync(copy)

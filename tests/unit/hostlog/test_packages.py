@@ -1,4 +1,5 @@
 import json
+import tracemalloc
 from dataclasses import dataclass, field
 
 import pytest
@@ -87,7 +88,7 @@ class World:
 
     def exec(self, pid, line, ts, ppid=1, cwd=APP):
         self.serial += 1
-        self.detector.on_exec(self.tree.exec(pid, ppid, ts, line.encode().split(), None), cwd, self.serial)
+        self.detector.on_exec(self.tree.exec(pid, ppid, ts), line.encode().split(), cwd, self.serial)
 
     def exit(self, pid, status, ts, signal=None):
         proc = self.tree.touch(pid, 1, ts)
@@ -146,6 +147,48 @@ def test_command_without_an_exit_record(world):
     assert world.out == []
     world.detector.close()
     assert [(d["status"], d["ended"]) for d in world.of("package.command")] == [(None, None)]
+
+
+def test_long_arguments_are_not_kept(world):
+    many = [b"install", *(b"p%d" % n for n in range(50_000))]
+    world.detector.on_exec(world.tree.exec(10, 1, 100), [b"pip", *many], APP, 7)
+    world.detector.on_exec(world.tree.exec(11, 1, 100), [b"npm", b"--x=" + b"y" * 100_000, b"ci"], APP, 8)
+    world.exec(12, "npm ci", 100)
+    for pid in (10, 11, 12):
+        world.exit(pid, 0, 200)
+    pip, npm, short = world.of("package.command")
+    assert pip["argv"] == [b"pip", *many][: len(pip["argv"])]
+    assert 100 < len(pip["argv"]) < 1_000
+    assert (pip["action"], pip["argv_truncated"], pip["serial"]) == (b"install", True, 7)
+    assert (npm["argv"], npm["action"], npm["argv_truncated"]) == ([b"npm"], None, True)
+    assert "argv_truncated" not in short
+
+
+@pytest.mark.parametrize("program", [b"/home/agent/t", b"/usr/bin/pip"])
+def test_memory_of_killed_processes_with_many_arguments(world, program):
+    # SIGKILL, and the exit call of a single thread, leave no record: nothing tells that these have ended.
+    tracemalloc.start()
+    try:
+        for n in range(50):
+            world.tree.fork(1, 100 + n, 100 + n)
+            argv = [program, b"install", *(b"%d" % arg for arg in range(20_000))]
+            world.detector.on_exec(world.tree.exec(100 + n, 1, 100 + n), argv, APP, n)
+        del argv
+        size, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert size < 2_000_000  # the arguments of a single one take almost as much
+
+
+def test_commands_without_an_exit_record_are_reported_when_there_are_too_many(world, monkeypatch):
+    monkeypatch.setattr("eval_sandbox.hostlog.packages._MAX_RUNNING", 3)
+    for pid in range(10, 15):
+        world.exec(pid, f"npm {pid}", pid)
+    assert world.commands == [("npm", b"10", None), ("npm", b"11", None)]
+    for pid in range(10, 15):
+        world.exit(pid, 0, 100)
+    world.detector.close()
+    assert world.commands[2:] == [("npm", b"%d" % pid, 0) for pid in (12, 13, 14)]
 
 
 def test_wrappers_in_the_same_process_give_one_command(world):

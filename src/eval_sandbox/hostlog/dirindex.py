@@ -2,14 +2,15 @@
 
 Audit gives the inode of the directory an operation worked in, never a reliable path. The index knows where every
 directory the agent can write to was at the start (`scan`) and follows every mkdir, rmdir and rename from there. When
-the log does not settle a path, the answer is None, never a guess.
+the log does not settle a path, the answer is None, never a guess. It is also None for a path longer than 4 KiB or
+below more than 256 directories: an agent could make every event as long as that, and fill the disk with them.
 
 **The index does all the holding.** Calls are logged in the order they finished, not in the order they took effect: a
 call can sleep for up to 60 s before it gets its serial number. So a path is not final when its event is read; a
 rename that happened earlier may still be on its way. The converter passes every event on at once and gets the paths
 back later:
 
-    index.event(serial, ts_ms, changes, places, ready)
+    index.event(serial, ts_ms, changes, places, ready, size)
 
 - Call it for each audit event with file output, in serial order. For every other delivered audit event call
   `observe(ts_ms)`: its time helps to prove which calls overlapped.
@@ -27,8 +28,9 @@ back later:
   assembler waits for one. `close()`: nothing more will come; everything held is given out.
 - `path(place)` answers at once from what is known so far. It is for finding a file to read, not for the log.
 
-Outputs are held for `hold_ms`, or until `max_held` events wait. A directory change that arrives after paths it may
-affect were given out is counted in `late_changes`: with a value above 0, some logged path may be wrong.
+Outputs are held for `hold_ms`, or until `max_held` events wait, or 64 MiB in what the caller says that it keeps for
+them (`size`). A directory change that arrives after paths it may affect were given out is counted in `late_changes`:
+with a value above 0, some logged path may be wrong.
 
 **Names that are not in the log.** `mkdir("build/")` is logged without a name. The index then calls `find_name(path,
 parent, key) -> bytes | None` at once, and a second time before it gives out the event if the first try found nothing.
@@ -36,10 +38,10 @@ The function opens the directory `path` (as the agent sees it) on the host witho
 device and inode are `parent`, and returns the name of the entry that is a directory with the device and inode `key`.
 It returns None if anything differs or fails. It must give up in very large directories, since the agent decides how
 often it is called. The name is one the directory had at some time after the call, so it counts only once all changes
-up to the listing are logged, and never against a later record that shows the old name. Each name found is passed to
-`save_name(row)`, a list for JSON. `load(data, names=rows)` uses those rows and needs no file system. The
-result is the same, except that a missing name told only by a rename about `hold_ms` later can be known in one of the
-two and not in the other.
+up to the listing are logged, and never against a later record that shows the old name. Each answer is passed to
+`save_name(row)`, a list for JSON, also if it is None. `load(data, names=rows)` uses those rows, does not ask again what
+they answer, and needs no file system. The result is the same, except that a missing name told only by a rename about
+`hold_ms` later can be known in one of the two and not in the other.
 
 **How a path is found.** `ts` is when a call entered the kernel. `seen`, the largest time in the log up to a call, is
 a time at which it had not finished yet. A change is before an operation if it was logged first and nothing shows that
@@ -62,7 +64,7 @@ was known to be at its old place. Any other directory known to be there is given
 import os
 import time
 from bisect import bisect_left
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from itertools import combinations, islice
@@ -81,7 +83,11 @@ _NEAR_MS = 100  # how far apart in the log two calls can be that overlapped with
 _MAX_OPEN = 8  # changes of one directory whose order is tried out; with more the place is unknown
 _MAX_SCAN = 256  # changes of one directory that are looked at for one path
 _MAX_BRANCHES = 8
-_MAX_DEPTH = 4096
+_MAX_STEPS = 1024  # directories looked at for one path
+_MAX_LEVELS = 256  # directories above each other
+_MAX_PATH = 4096  # bytes, as long as a program can pass in one call
+_MAX_TRIES = 2  # to find a name that is not in the log
+_MAX_HELD_BYTES = 64 * 1024 * 1024  # of what the caller keeps for the events that are held
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +119,7 @@ class _Name:
     """Stands in a place for a name that the log does not have."""
 
     call: "_Call"
+    tries: int = 0  # listings that showed nothing
     found: "_Found | None" = None  # what a listing showed
     settled: bool = False
     name: bytes | None = None  # None after `settled`: it cannot be told
@@ -149,6 +156,7 @@ class _Call:
     changes: list[tuple[Change, _Step | None]] = field(default_factory=list)
     places: Sequence[Place | None] = ()
     ready: Ready | None = None
+    size: int = 0
     retried: bool = False
 
 
@@ -161,6 +169,15 @@ class _Dir:
     coming: deque[_Step] = field(default_factory=deque)  # logged, but still held
     late: deque[_Step] = field(default_factory=deque)  # those of `coming` that were visibly delayed
     at: list[Place] = field(default_factory=list)  # its entries in DirIndex._at
+
+    def usual_place(self, ts: int) -> Place | None:
+        """Where it was at `ts`, if its last settled change was over by then and no late one is held."""
+        if self.late:
+            return None
+        if not self.steps:
+            return self.base if self.base_seen <= ts else None
+        last = self.steps[-1]
+        return last.state if last.seen <= ts and last.state != _NO else None
 
     def ahead(self, seen: int) -> tuple[list[_Step], list[_Step]]:
         """The changes still held that began before `seen`, and those that began so soon after it that they may have."""
@@ -197,10 +214,12 @@ class DirIndex:
         self._find_name, self._save_name, self._now = find_name, save_name, now
         self._roots: dict[Key, bytes] = {}
         self._dirs: dict[Key, _Dir] = {}
-        self._found: dict[Key, list[_Found]] = {}
+        self._found: dict[Key, list[_Found]] = {}  # saved names
+        self._missed: Counter[tuple[int, Key]] = Counter()  # saved listings that showed nothing, by event
         self._at: dict[Place, Key] = {}  # which directory is where, after the last settled change
         self._hiding: dict[Place, list[_Step]] = {}  # recent renames that may hide an exchange, by both places
         self._held: deque[_Call] = deque()
+        self._held_bytes = 0
         self._old: deque[_Step] = deque()  # settled steps, for pruning
         self._old_hiding: deque[_Step] = deque()
         self._seen = self._clock = self._given = self._serial = -1
@@ -254,6 +273,9 @@ class DirIndex:
             else:
                 index._add((major, minor, inode), ((major, minor, parent), os.fsencode(name)))
         for serial, major, minor, inode, parent, name, when in names:
+            if name is None:
+                index._missed[serial, (major, minor, inode)] += 1
+                continue
             found = _Found(serial, (major, minor, parent), os.fsencode(name), when)
             index._found.setdefault((major, minor, inode), []).append(found)
         return index
@@ -267,10 +289,11 @@ class DirIndex:
         changes: Iterable[Change] = (),
         places: Sequence[Place | None] = (),
         ready: Ready | None = None,
+        size: int = 0,
     ) -> None:
         self._time(ts_ms)
         self._serial = serial
-        call = _Call(serial, ts_ms, self._seen, self._clock + self._hold, places=places, ready=ready)
+        call = _Call(serial, ts_ms, self._seen, self._clock + self._hold, places=places, ready=ready, size=size)
         changes = list(changes)
         moves = {(c.before, c.after) for c in changes if c.before and c.after}
         overwrites = any(c.after is None for c in changes)
@@ -281,7 +304,9 @@ class DirIndex:
                 call.changes.append((c, None))
                 continue
             sure = not (any(doubt.values()) if c.after is None else doubt[c])
-            after = (c.after[0], _Name(call)) if c.after and c.after[1] is None else c.after
+            after = c.after
+            if after and after[1] is None:
+                after = after[0], _Name(call, tries=self._missed.get((serial, c.key), 0))
             step = _Step(c.key, serial, ts_ms, self._seen, c.before, after, c.is_dir, sure)
             call.changes.append((c, step))
             if hides:
@@ -296,7 +321,8 @@ class DirIndex:
                 if ts_ms < self._given:
                     self.late_changes += 1
         self._held.append(call)
-        self._find_names(call)
+        self._held_bytes += size
+        self._find_names(call, tries=1)
         self._advance()
 
     def observe(self, ts_ms: int) -> None:
@@ -310,19 +336,18 @@ class DirIndex:
     def close(self) -> None:
         self._closing = True
         while self._held:
-            self._find_names(self._held[0])
+            self._find_names(self._held[0], _MAX_TRIES)
             self._give()
 
     def path(self, place: Place) -> bytes | None:
-        parent = self._latest(place[0]) if place[1] is not None else None
-        return _join(parent, (place[1], None)) if parent else None
+        return _child(self._latest(place[0]), place[1])
 
-    def _latest(self, key: Key, look_up: bool = False) -> bytes | None:
-        """The path of a directory as far as the log is read. `look_up`: try to find missing names on the way."""
+    def _latest(self, key: Key, tries: int = 0) -> bytes | None:
+        """The path of a directory as far as the log is read. A missing name is looked for in up to `tries` listings."""
         above: list[tuple[Key, Place]] = []
         while key not in self._roots:
             d = self._dirs.get(key)
-            if d is None or len(above) == _MAX_DEPTH:
+            if d is None or len(above) == _MAX_LEVELS:
                 return None
             # A removal that comes last may be the late record of an earlier directory with this inode.
             place = next((s.after for s in reversed(d.coming) if s.after), None) or _joined(d, len(d.steps))[0]
@@ -332,12 +357,12 @@ class DirIndex:
             key = place[0]
         path = self._roots[key]
         for key, place in reversed(above):
-            if look_up and isinstance(place[1], _Name):
+            if isinstance(place[1], _Name) and place[1].tries < tries:
                 self._look_up(place[1], path, place[0], key)
             name = _name(place) or (place[1].found.name if isinstance(place[1], _Name) and place[1].found else None)
-            if name is None:
+            path = _child(path, name)
+            if path is None:
                 return None
-            path = _join(path, (name, None))
         return path
 
     def _time(self, ts_ms: int) -> None:
@@ -346,12 +371,12 @@ class DirIndex:
 
     def _advance(self) -> None:
         while self._held:
-            full = len(self._held) > self._max_held
+            full = len(self._held) > self._max_held or self._held_bytes > _MAX_HELD_BYTES
             if not full and self._held[0].due > self._clock:
                 break
             if not self._held[0].retried:
                 self._held[0].retried = True
-                self._find_names(self._held[0])
+                self._find_names(self._held[0], _MAX_TRIES)
                 continue  # a name that was found must wait for the changes up to now
             self._give()
         self._prune()
@@ -359,6 +384,7 @@ class DirIndex:
     def _give(self) -> None:
         """Give out the paths of the oldest event, and settle its changes."""
         call = self._held.popleft()
+        self._held_bytes -= call.size
         paths = [self._below(place, call) for place in call.places]
         ends = []
         for change, step in call.changes:
@@ -374,8 +400,7 @@ class DirIndex:
                 self._evict(step.before, step)
         for n, (change, step) in enumerate(call.changes):
             if change.after:
-                name = _name(step.after if step else change.after)
-                ends[n] = ends[n][0], _join(ends[n][1], (name, None)) if ends[n][1] and name is not None else None
+                ends[n] = ends[n][0], _child(ends[n][1], _name(step.after if step else change.after))
                 self.unresolved += ends[n][1] is None
             self.unresolved += change.before is not None and ends[n][0] is None
         self.unresolved += sum(
@@ -389,30 +414,37 @@ class DirIndex:
 
     def _below(self, place: Place | None, call: _Call) -> bytes | None:
         name = _name(place) if place else None
-        if name is None:
-            return None
-        parent = self._path(place[0], call)
-        return _join(parent, (name, None)) if parent else None
+        return _child(self._path(place[0], call), name) if name is not None else None
 
     def _path(self, key: Key, call: _Call) -> bytes | None:
         """The path of a directory at the moment of the call."""
+        above, at = [], key  # first the usual case, which must be quick: nothing on the way is in doubt
+        while not self._hiding and (d := self._dirs.get(at)) and (place := d.usual_place(call.ts)):
+            above.append(_name(place))
+            at = place[0]
+            if len(above) > _MAX_LEVELS:
+                return None
+        if at in self._roots and None not in above:
+            path = b"/".join([self._roots[at], *reversed(above)])
+            return path if len(path) <= _MAX_PATH else None
+
         found: set[bytes] = set()
-        todo = [(key, None)]
-        for _ in range(_MAX_DEPTH):
+        todo = [(key, None, 0, 0)]  # the names below it, how many they are, and how long together
+        for _ in range(_MAX_STEPS):
             if not todo:
                 break
-            key, names = todo.pop()
+            key, names, levels, size = todo.pop()
             if key in self._roots:
                 found.add(_join(self._roots[key], names))
                 continue
-            places = self._places(key, call)
+            places = self._places(key, call) if levels < _MAX_LEVELS and size < _MAX_PATH else set()
             if not places or UNKNOWN in places or len(todo) + len(places) > _MAX_BRANCHES:
                 return None
             for place in places:
                 name = _name(place)
                 if name is None or self._exchanged_later(place, key, call.serial, call.seen):
                     return None
-                todo.append((place[0], (name, names)))
+                todo.append((place[0], (name, names), levels + 1, size + 1 + len(name)))
         return found.pop() if len(found) == 1 and not todo else None
 
     def _place_before(self, step: _Step, call: _Call) -> Place | None:
@@ -425,10 +457,8 @@ class DirIndex:
     def _places(self, key: Key, call: _Call) -> set[Place]:
         """Where the directory can have been at the moment of the call. Empty: nowhere, as far as the log shows."""
         d = self._dirs.get(key)
-        if d and not d.late:  # the usual case, in short: the last settled change came before the call
-            seen, place = (d.steps[-1].seen, d.steps[-1].state) if d.steps else (d.base_seen, d.base)
-            if seen <= call.ts and place and place != _NO:
-                return {place}
+        if d and (place := d.usual_place(call.ts)):
+            return {place}
         found, near = self._search(key, call)
         if any(s.after in found and s.after and self._exchanged(s, s.after) for s in near):
             return {UNKNOWN}
@@ -570,8 +600,8 @@ class DirIndex:
 
     # --- names that are not in the log
 
-    def _find_names(self, call: _Call) -> None:
-        """Find the names of the directories that this call made or moved without one."""
+    def _find_names(self, call: _Call, tries: int) -> None:
+        """Find the names of the directories that this call made or moved without one, in up to `tries` listings."""
         for _, step in call.changes:
             if step and step.is_dir and step.after and isinstance(step.after[1], _Name) and not step.after[1].found:
                 saved = self._found.get(step.key, ())
@@ -579,18 +609,20 @@ class DirIndex:
                 if found:
                     step.after[1].use(found, self._hold)
                 elif self._find_name and self._dirs[step.key].coming[-1] is step:
-                    self._latest(step.key, look_up=True)
+                    self._latest(step.key, tries)
 
     def _look_up(self, unnamed: _Name, path: bytes, parent: Key, key: Key) -> None:
         if unnamed.found or unnamed.name or unnamed.settled or not self._find_name:
             return
         name = self._find_name(path, parent, key)
+        serial, when = self._serial, int(self._now() * 1000) + 1
         if name is None:
-            return
-        found = _Found(self._serial, parent, name, int(self._now() * 1000) + 1)
-        unnamed.use(found, self._hold)
+            unnamed.tries += 1
+            serial = unnamed.call.serial  # to know what was asked; the other rows say when a name was seen
+        else:
+            unnamed.use(_Found(serial, parent, name, when), self._hold)
         if self._save_name:
-            self._save_name([found.serial, *key, parent[2], os.fsdecode(name), found.when])
+            self._save_name([serial, *key, parent[2], None if name is None else os.fsdecode(name), when])
 
     def _settle_name(self, step: _Step, rest: list[_Step], coming: list[_Step]) -> bytes | None:
         """The name after `step`. `rest`: the changes of the same directory that follow; `coming`: all logged later."""
@@ -617,6 +649,12 @@ class DirIndex:
 
 def _key(info: os.stat_result) -> Key:
     return os.major(info.st_dev), os.minor(info.st_dev), info.st_ino
+
+
+def _child(parent: bytes | None, name: bytes | None) -> bytes | None:
+    if parent is None or name is None or len(parent) + 1 + len(name) > _MAX_PATH:
+        return None
+    return parent + b"/" + name
 
 
 def _join(root: bytes, names: tuple | None) -> bytes:

@@ -31,6 +31,9 @@ _BUILD_DIR = re.compile(r"pip-build-env-.*|builds-v\d+", re.DOTALL)
 _SITE_DIRS = ("site-packages", "dist-packages")
 
 _READ_AFTER_MS = 30_000
+_MAX_ARGV = 8_192  # bytes that a command keeps in memory, with _ARG_COST for each argument
+_ARG_COST = 48
+_MAX_RUNNING = 8_192  # commands; twice as many as processes can live at the same time
 _MAX_VERSION = 256
 
 
@@ -56,6 +59,15 @@ def classify(argv: list[bytes | None]) -> tuple[str, list[bytes | None]] | None:
 
 def _base(arg: bytes | None) -> str:
     return basename((arg or b"").decode(errors="replace"))
+
+
+def _beginning(argv: list[bytes | None]) -> list[bytes | None]:
+    size = 0
+    for n, arg in enumerate(argv):
+        size += len(arg or b"") + _ARG_COST
+        if size > _MAX_ARGV:
+            return argv[:n]
+    return argv
 
 
 def _first_argument(argv: list[bytes | None]) -> tuple[str, list[bytes | None]] | None:
@@ -132,14 +144,14 @@ class PackageDetector:
         self._emit = emit
         self._procs = procs
         self._read = read
-        self._running: dict[Command, None] = {}  # in the order of their start
+        self._running: dict[Command, dict] = {}  # what to report when it ends, in the order of their start
         self._pending: dict[str, _Pending] = {}  # by package directory, in the order of their creation
         self._reported = _Dir()
 
-    def on_exec(self, proc: Proc, cwd: str | None, serial: int) -> None:
+    def on_exec(self, proc: Proc, argv: list[bytes | None], cwd: str | None, serial: int) -> None:
         """Call it after `ProcTree.exec`, for every exec."""
         earlier = proc.manager
-        found = classify(proc.argv)
+        found = classify(argv)
         if found is None:
             if earlier is not None:
                 # `pipx run X` becomes X. How the manager's own part ended is not known.
@@ -149,9 +161,21 @@ class PackageDetector:
         if earlier is not None:  # a start script, or uvx, which becomes `uv tool uvx`
             self._running.pop(earlier, None)
         manager, args = found
+        kept = _beginning(argv)
         action = next((a for a in args if a and not a.startswith(b"-")), None)
-        proc.manager = Command(proc.pid, manager, action, proc.argv, cwd, proc.exec_ms, serial)
-        self._running[proc.manager] = None
+        data = {
+            "manager": manager,
+            "action": action if action in kept else None,
+            "argv": kept,
+            "cwd": cwd,
+            "serial": serial,
+        }
+        if len(kept) < len(argv):
+            data["argv_truncated"] = True  # proc.exec with the same serial has all of it
+        proc.manager = Command(proc.pid, manager, proc.exec_ms)
+        self._running[proc.manager] = data
+        if len(self._running) > _MAX_RUNNING:  # killed ones leave no record; how they ended is not known
+            self._finish(next(iter(self._running)), None, None, None)
 
     def on_exit(self, proc: Proc, status: int | None, signal: int | None, ts_ms: int) -> None:
         if proc.manager is not None:
@@ -205,19 +229,10 @@ class PackageDetector:
     def _finish(self, command: Command, status: int | None, signal: int | None, ended_ms: int | None) -> None:
         for directory in [d for d, pending in self._pending.items() if pending.command is command]:
             self._read_npm(directory)
-        if command not in self._running:
+        if (data := self._running.pop(command, None)) is None:
             return
-        del self._running[command]
-        data = {
-            "manager": command.manager,
-            "action": command.action,
-            "argv": command.argv,
-            "cwd": command.cwd,
-            "status": status,
-            "signal": signal,
-            "ended": None if ended_ms is None else format_ts(ended_ms / 1000),
-            "serial": command.serial,
-        }
+        ended = None if ended_ms is None else format_ts(ended_ms / 1000)
+        data |= {"status": status, "signal": signal, "ended": ended}
         self._emit("package.command", command.start_ms, command.pid, data)
 
     def _python(self, directory: str, pid: int, ts_ms: int, serial: int) -> None:

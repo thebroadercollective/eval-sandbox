@@ -10,7 +10,7 @@ import json
 import posixpath
 import stat
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from eval_sandbox.constants import UIDS
 from eval_sandbox.hostlog.dirindex import UNKNOWN, Change, DirIndex, Ends, Key, Place
@@ -37,7 +37,10 @@ O_PATH = 0x200000
 O_TMPFILE = 0x400000
 AT_FDCWD = 0xFFFFFF9C  # the lower 32 bits of -100
 CLONE_THREAD = 0x10000
+NAME_MAX = 255
 ARCH_I386 = 0x40000003
+SECCOMP_ACTION = 0xFFFF0000
+SECCOMP_LOG = 0x7FFC0000  # the only one of the logged actions after which the call is made
 ERRNO = (
     "EPERM ENOENT ESRCH EINTR EIO ENXIO E2BIG ENOEXEC EBADF ECHILD EAGAIN ENOMEM EACCES EFAULT ENOTBLK EBUSY "
     "EEXIST EXDEV ENODEV ENOTDIR EISDIR EINVAL ENFILE EMFILE ENOTTY ETXTBSY EFBIG ENOSPC ESPIPE EROFS EMLINK EPIPE "
@@ -123,6 +126,7 @@ class _Question:
     changes: list[Change]
     places: list[Place | None]
     answer: Callable[[list[Ends], list[bytes | None]], None]
+    size: int = 0  # of the text that `answer` keeps, apart from names
 
 
 @dataclass(slots=True)
@@ -245,7 +249,7 @@ class Converter:
         for rec in ev.records:
             records.setdefault(rec.type, []).append(rec)
         for rec in records.get("SECCOMP", ()):
-            self._refused(ev, fields(rec.body))
+            self._filtered(ev, fields(rec.body))
         for rec in records.get("ANOM_ABEND", ()):
             self._crash(ev, fields(rec.body))
         if "SYSCALL" not in records:
@@ -305,8 +309,8 @@ class Converter:
             "serial": call.serial,
         }
         self._out("proc.exec", call.ts_ms, call.pid, data)
-        proc = self._procs.exec(call.pid, call.ppid, call.ts_ms, argv, exe)
-        self._packages.on_exec(proc, None if cwd is None else _text(cwd), call.serial)
+        proc = self._procs.exec(call.pid, call.ppid, call.ts_ms)
+        self._packages.on_exec(proc, argv, None if cwd is None else _text(cwd), call.serial)
 
     def _fork(self, call: _Call) -> None:
         flags = call.values["a0"] if call.name == "clone" else None
@@ -351,12 +355,25 @@ class Converter:
         self._packages.on_exit(proc, status, signal, ts_ms)
         self._procs.exit(pid, ts_ms)
 
-    def _refused(self, ev: AuditEvent, values: dict[str, bytes]) -> None:
-        if int(values["uid"]) == self._uid:
-            pid, number = int(values["pid"]), int(values["syscall"])
-            self._procs.touch(pid, 0, ev.ts_ms)
-            name = syscall_name(int(values["arch"], 16), number) or number
+    def _filtered(self, ev: AuditEvent, values: dict[str, bytes]) -> None:
+        """A decision of a seccomp filter: ours, or one that a program has given itself."""
+        if int(values["uid"]) != self._uid:
+            return
+        pid, number = int(values["pid"]), int(values["syscall"])
+        self._procs.touch(pid, 0, ev.ts_ms)
+        name = syscall_name(int(values["arch"], 16), number) or number
+        if int(values["code"], 16) & SECCOMP_ACTION != SECCOMP_LOG:
             self._blocked(ev, pid, values, "seccomp", name)
+            return
+        data = {
+            "action": "log",
+            "syscall": name,
+            "arch": values["arch"],
+            "code": values["code"],
+            "exe": decode(values.get("exe")),
+            "serial": ev.serial,
+        }
+        self._out("proc.seccomp", ev.ts_ms, pid, data)
 
     def _blocked(
         self, ev: AuditEvent | _Call, pid: int, values: dict[str, bytes], reason: str, syscall: str | int
@@ -365,6 +382,7 @@ class Converter:
             "reason": reason,
             "syscall": syscall,
             "arch": values["arch"],
+            "code": values.get("code"),
             "signal": int(values["sig"]) if "sig" in values else None,
             "result": _result(int(values["exit"])) if "exit" in values else None,
             "exe": decode(values.get("exe")),
@@ -431,7 +449,8 @@ class Converter:
             else:
                 target = created[0].name
                 names = [_name_of_merged_link(call, items, target)]
-        parents = [_parent_of(item, items) for item in created]
+        parents = [_bare(_parent_of(item, items)) for item in created]
+        created = [_bare(item) for item in created]
         command = self._procs.manager_of(call.pid)
         for item, parent, name in zip(created, parents, names, strict=True):
             self._note_new_file(call, item, _place(parent, name), command)
@@ -460,18 +479,15 @@ class Converter:
             Change(item.key, None, _place(parent, name), stat.S_ISDIR(item.mode))
             for item, parent, name in zip(created, parents, names, strict=True)
         ]
-        return _Question(changes, [], answer)
+        return _Question(changes, [], answer, len(target or b""))
 
     def _delete(self, call: _Call, items: list[PathItem], deleted: list[PathItem]) -> _Question:
-        parents = [_parent_of(item, items) for item in deleted]
-        changes = [
-            Change(item.key, _place(parent, _last(item.name)), None, stat.S_ISDIR(item.mode))
-            for item, parent in zip(deleted, parents, strict=True)
-        ]
+        gone = [(_bare(item), _last(item.name), _bare(_parent_of(item, items))) for item in deleted]
+        changes = [Change(item.key, _place(parent, name), None, stat.S_ISDIR(item.mode)) for item, name, parent in gone]
 
         def answer(ends: list[Ends], _paths: list[bytes | None]) -> None:
-            for item, parent, (path, _) in zip(deleted, parents, ends, strict=True):
-                self._deleted(call, item, _last(item.name), parent, path)
+            for (item, name, parent), (path, _) in zip(gone, ends, strict=True):
+                self._deleted(call, item, name, parent, path)
 
         return _Question(changes, [], answer)
 
@@ -514,7 +530,8 @@ class Converter:
         elif moved.key != deleted[0].key:  # merged DELETE records
             over = deleted[0]
         old_parent, new_parent = _rename_parents(items, deleted[0].name, created[0].name, call.cwd())
-        old, new = (old_parent, old_name), (new_parent, new_name)
+        old, new = (_bare(old_parent), old_name), (_bare(new_parent), new_name)
+        moved, over, other = _bare(moved), _bare(over), _bare(other)
 
         moves = [(moved, old, new)] if other is None else [(moved, old, new), (other, new, old)]
         changes = [Change(item.key, _place(*a), _place(*b), stat.S_ISDIR(item.mode)) for item, a, b in moves]
@@ -526,11 +543,11 @@ class Converter:
 
         def answer(ends: list[Ends], _paths: list[bytes | None]) -> None:
             if over:
-                self._deleted(call, over, new_name, new_parent, ends[0][0])
+                self._deleted(call, over, new[1], new[0], ends[0][0])
                 ends = ends[1:]
             # Of an exchange of equal names the log shows only the second object, as if it had moved the wrong way. For
             # directories the index notices.
-            unclear = self._contradicted and call.name == "renameat2" and old_name == new_name and not (over or other)
+            unclear = self._contradicted and call.name == "renameat2" and old[1] == new[1] and not (over or other)
             if unclear:
                 ends = [(None, None)]
             for before, _ in ends:
@@ -560,9 +577,8 @@ class Converter:
         found = [i for i in items if i.nametype == "NORMAL" and stat.S_ISREG(i.mode) and i.key]
         if not found:
             return None  # for example /dev/null
-        item = found[0]
-        name = _last(item.name)
-        text = _as_passed(item.name, call.cwd() if at_cwd else None)
+        item, name = _bare(found[0]), _last(found[0].name)
+        text = _as_passed(found[0].name, call.cwd() if at_cwd else None)
         parent = next((i for i in items if i.nametype == "PARENT"), None)
 
         def answer(_ends: list[Ends], paths: list[bytes | None]) -> None:
@@ -588,7 +604,7 @@ class Converter:
         if parent is None or parent.key is None or name is None:
             write(text, "text")
             return None
-        return _Question([], [(parent.key, name)], answer)
+        return _Question([], [(parent.key, name)], answer, len(text or b""))
 
     # --- waiting for paths
 
@@ -602,7 +618,7 @@ class Converter:
                 self._answer(serial, ts_ms, question, ends, paths)
 
         self._asked[ready] = serial, ts_ms, question
-        self._index.event(serial, ts_ms, question.changes, question.places, ready)
+        self._index.event(serial, ts_ms, question.changes, question.places, ready, question.size)
 
     def _answer(
         self, serial: int, ts_ms: int, question: _Question, ends: list[Ends], paths: list[bytes | None]
@@ -678,6 +694,11 @@ def _some(items: list[PathItem], kind: str) -> list[PathItem]:
     return items
 
 
+def _bare(item: PathItem | None) -> PathItem | None:
+    """A record without its name, to be kept until the path is known: an agent can use names of 4,095 bytes."""
+    return None if item is None else replace(item, name=None)
+
+
 def _last(name: bytes | None) -> bytes | None:
     """The last component of a path; None if there is none."""
     return None if name is None else name[name.rfind(b"/") + 1 :] or None
@@ -737,7 +758,7 @@ def _name_of_merged_link(call: _Call, items: list[PathItem], record: bytes | Non
     if call.cwd() == b"/":  # then the directory part can also be empty
         lengths.add(0)
     names = {record, *(record[length:] for length in lengths)}
-    names = {name for name in names if name and b"/" not in name}
+    names = {name for name in names if name and b"/" not in name and len(name) <= NAME_MAX}
     return names.pop() if len(names) == 1 else None
 
 

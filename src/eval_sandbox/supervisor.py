@@ -751,7 +751,11 @@ class _Run:
                 "last_serial": stats.get("last_serial"),
                 "raw_log": self.raw_log,
             },
-            "paths": {"unresolved": stats.get("unresolved_paths"), "index_conflicts": stats.get("index_conflicts")},
+            "paths": {
+                "unresolved": stats.get("unresolved_paths"),
+                "index_conflicts": stats.get("index_conflicts"),
+                "not_looked_up": stats.get("files_not_read"),
+            },
             "shell_input": {
                 "lines": stats.get("input_lines"),
                 "truncated": stats.get("input_truncated"),

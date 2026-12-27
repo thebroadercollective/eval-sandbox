@@ -16,12 +16,12 @@ def tree():
 
 
 def npm(proc):
-    proc.manager = Command(proc.pid, "npm", b"ci", [b"npm", b"ci"], "/", proc.start_ms, 1)
+    proc.manager = Command(proc.pid, "npm", proc.start_ms)
     return proc.manager
 
 
 def test_manager_of_a_process_itself_and_of_its_descendants(tree):
-    command = npm(tree.exec(10, 1, 100, [b"npm", b"ci"], b"/usr/bin/node"))
+    command = npm(tree.exec(10, 1, 100))
     tree.fork(10, 11, 110)
     tree.fork(11, 12, 120)
     assert [tree.manager_of(pid) for pid in (10, 11, 12)] == [command] * 3
@@ -30,16 +30,16 @@ def test_manager_of_a_process_itself_and_of_its_descendants(tree):
 
 
 def test_the_nearest_manager_counts(tree):
-    npm(tree.exec(10, 1, 100, [b"npm"], None))
+    npm(tree.exec(10, 1, 100))
     tree.fork(10, 11, 110)
-    inner = npm(tree.exec(11, 10, 111, [b"npm"], None))
+    inner = npm(tree.exec(11, 10, 111))
     tree.fork(11, 12, 120)
     assert tree.manager_of(12) is inner
 
 
 def test_exec_logged_before_the_vfork_that_made_the_process(tree):
     tree.touch(10, 1, 50)
-    child = tree.exec(11, 10, 101, [b"npm"], b"/usr/bin/node")
+    child = tree.exec(11, 10, 101)
     command = npm(child)
     tree.exit(11, 103)
     tree.fork(10, 11, 100)
@@ -50,13 +50,13 @@ def test_exec_logged_before_the_vfork_that_made_the_process(tree):
 
 
 def test_fork_in_the_same_millisecond_as_the_exec(tree):
-    child = tree.exec(11, 10, 100, [b"npm"], None)
+    child = tree.exec(11, 10, 100)
     tree.fork(10, 11, 100)
     assert tree.touch(11, 10, 100) is child
 
 
 def test_a_reused_id_is_a_new_process(tree):
-    npm(tree.exec(11, 10, 100, [b"npm"], None))
+    npm(tree.exec(11, 10, 100))
     tree.fork(11, 12, 110)
     tree.exit(11, 200)
     tree.fork(20, 11, 5_000)
@@ -66,24 +66,24 @@ def test_a_reused_id_is_a_new_process(tree):
 
 def test_a_reused_id_of_a_process_that_was_killed(tree):
     # SIGKILL leaves no exit record.
-    npm(tree.exec(11, 10, 100, [b"npm"], None))
+    npm(tree.exec(11, 10, 100))
     tree.fork(20, 11, 5_000)
     assert tree.manager_of(11) is None
 
 
 def test_exec_before_fork_when_the_id_was_used_by_a_killed_process(tree):
-    npm(tree.exec(9, 1, 50, [b"npm"], None))
+    npm(tree.exec(9, 1, 50))
     tree.fork(9, 11, 100)  # killed later
     tree.touch(20, 1, 4_000)
-    tree.exec(11, 20, 5_001, [b"true"], None)
+    tree.exec(11, 20, 5_001)
     tree.fork(20, 11, 5_000)
     proc = tree.touch(11, 20, 5_002)
-    assert (proc.argv, proc.parent.pid) == ([b"true"], 20)
+    assert (proc.exec_ms, proc.parent.pid) == (5_001, 20)
     assert tree.manager_of(11) is None
 
 
 def test_a_reused_id_is_noticed_without_a_fork_record(tree):
-    npm(tree.exec(11, 10, 100, [b"npm"], None))
+    npm(tree.exec(11, 10, 100))
     tree.exit(11, 200)
     tree.touch(11, 30, 60_000)
     assert tree.manager_of(11) is None
@@ -91,14 +91,14 @@ def test_a_reused_id_is_noticed_without_a_fork_record(tree):
 
 def test_late_records_belong_to_the_process_that_has_just_ended(tree):
     # Another thread's file can be logged after exit_group.
-    proc = tree.exec(11, 10, 100, [b"npm"], None)
+    proc = tree.exec(11, 10, 100)
     npm(proc)
     tree.exit(11, 200)
     assert tree.touch(11, 10, 201) is proc
 
 
 def test_a_new_parent_does_not_change_the_ancestry(tree):
-    npm(tree.exec(10, 1, 100, [b"npm"], None))
+    npm(tree.exec(10, 1, 100))
     tree.fork(10, 11, 110)
     tree.exit(10, 120)
     tree.touch(11, 1, 130)
@@ -106,7 +106,7 @@ def test_a_new_parent_does_not_change_the_ancestry(tree):
 
 
 def test_ancestry_survives_after_ended_processes_are_forgotten(tree):
-    npm(tree.exec(10, 1, 100, [b"npm"], None))
+    npm(tree.exec(10, 1, 100))
     tree.fork(10, 11, 110)
     tree.exit(10, 120)
     tree.fork(1, 50, 500_000)
@@ -122,8 +122,39 @@ def test_memory_does_not_grow_with_the_number_of_processes(tree):
     assert len(tree._procs) < 2_000
 
 
+def test_memory_does_not_grow_with_processes_that_leave_no_exit_record(tree, monkeypatch):
+    monkeypatch.setattr("eval_sandbox.hostlog.proctree._MAX_PROCS", 500)
+    for n in range(5_000):
+        tree.touch(1, 0, n)
+        tree.fork(1, 100 + n, n)
+        tree.exec(100 + n, 1, n)
+    assert len(tree._procs) == 500
+
+
+def test_a_forgotten_process_is_not_given_the_manager_of_its_parent(tree, monkeypatch):
+    monkeypatch.setattr("eval_sandbox.hostlog.proctree._MAX_PROCS", 10)
+    outer = npm(tree.exec(10, 1, 100))
+    tree.fork(10, 11, 110)
+    npm(tree.exec(11, 10, 111))
+    tree.fork(11, 12, 120)
+    for n in range(20):  # killed, all of them
+        tree.touch(10, 1, 200 + n)
+        tree.fork(10, 100 + n, 200 + n)
+    tree.touch(11, 10, 300)
+    tree.fork(11, 13, 301)
+    assert tree.manager_of(11) is None  # not `outer`, although that is its parent
+    assert tree.manager_of(12) is None
+    assert tree.manager_of(13) is None
+    # What is known to be new is still found.
+    tree.exec(14, 10, 400)
+    assert tree.manager_of(14) is None
+    tree.fork(10, 14, 400)
+    tree.fork(14, 15, 401)
+    assert tree.manager_of(14) is tree.manager_of(15) is outer
+
+
 def test_an_endless_chain_of_daemons_stays_cheap(tree):
-    npm(tree.exec(1, 0, 0, [b"npm"], None))
+    npm(tree.exec(1, 0, 0))
     for n in range(1, 10_000):
         tree.fork(n, n + 1, n)
     assert tree.manager_of(100) is not None
@@ -147,7 +178,7 @@ def test_a_recorded_run():
         if call in FORKS and not int(f["a0"], 16) & CLONE_THREAD:
             tree.fork(pid, int(f["exit"]), record.ts_ms)
         elif call in EXECS:
-            tree.exec(pid, ppid, record.ts_ms, [f["comm"]], f["exe"])
+            tree.exec(pid, ppid, record.ts_ms)
         elif call == EXIT:
             tree.exit(pid, record.ts_ms)
     main = next(iter(seen.values()))

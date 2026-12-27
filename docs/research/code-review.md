@@ -48,7 +48,7 @@ file and process calls without a record, apart from finding 11; ending hostlog w
 | 2 | high | After one backwards seek, commands that a shell reads are skipped as already reported | Fix: only identical bytes are skipped |
 | 3 | high, unproven | 65,536 short threads switch the shell recorder off without a trace | Fix in the recorder, and failed map updates count as lost input |
 | 4 | medium | Shells that read a script from another descriptor or a variable are not recorded | Documented: the programs, files and connections are logged |
-| 5 | high | Files in a very deep directory fill the log volume with long paths | Fix: no path above 256 levels or 16 KiB |
+| 5 | high | Files in a very deep directory fill the log volume with long paths | Fix: no path above 256 levels or 4 KiB; name and inodes stay |
 | 6 | high | Cheap calls cost hostlog 50 to 150 times more, and `rebuild` has no time limit | Fix: one time budget per run, negative answers are saved, a limit for `rebuild` |
 | 7 | high | hostlog keeps the arguments of killed processes for ever | Fix: arguments are not kept |
 | 8 | high | If hostlog and `rebuild` run out of space, the next run deletes the only copy of the raw log | Fix: the space guard counts the backlog; the raw files stay with the run |

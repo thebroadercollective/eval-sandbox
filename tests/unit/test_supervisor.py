@@ -590,7 +590,7 @@ def test_the_summary_of_a_good_run(machine: Machine) -> None:
         "last_serial": 9,
         "raw_log": None,
     }
-    assert summary["paths"] == {"unresolved": 2, "index_conflicts": 0}
+    assert summary["paths"] == {"unresolved": 2, "index_conflicts": 0, "not_looked_up": 0}
     assert summary["shell_input"] == {"lines": 14, "truncated": 0, "lost_events": 0}
     assert summary["events"]["host"] == {"net.denied": 1, "proc.exec": 1} and "run" not in summary["events"]
     assert summary["packets"] == {"agent_denied": 12, "agent_on_host": 0, "service_denied": 0}

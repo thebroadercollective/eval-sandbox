@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import stat
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -58,7 +59,7 @@ def judge(name: str, find_name=None) -> tuple[dict[int, list[dict]], set[int]]:
         assert len(found) == len(step["events"]), (step["note"], found)
         for event, expected in zip(found, step["events"], strict=True):
             assert event["pid"] == step["pid"]
-            may_be_null = expected.pop("may_be_null", False)
+            may_be_null = expected.pop("may_be_null", False) or len(expected.get("path") or "") > 4096  # see dirindex
             if expected["event"] == "file.truncate":
                 expected.setdefault("path_basis", "index")
                 del expected["parent_inode"], expected["kind"]  # not in the log, and not in the event
@@ -81,11 +82,11 @@ def test_everything_the_program_did(name):
     _, nulls = judge(name, lambda path, parent, key: NAMES.get(key[2]))
     # What the log does not have: a file opened by descriptor (360, 1668), one made through a dangling symlink (374),
     # two names at one address (437), and what is in two directories after an exchange of equal names (457, 458).
-    assert nulls == {"files": {360, 374}, "renames": {437, 457, 458}, "nofilter": {1668}}.get(name, set())
+    assert nulls == {"files": {360, 374, 389}, "renames": {437, 457, 458}, "nofilter": {1668}}.get(name, set())
 
 
 def test_without_a_look_at_the_directories():
-    assert judge("files")[1] == {360, 374, 364, 365, 366, 393}
+    assert judge("files")[1] == {360, 374, 364, 365, 366, 389, 393}
     assert judge("renames")[1] == {437, 457, 458}  # a later rename shows the name
 
 
@@ -243,6 +244,30 @@ def test_the_parents_of_a_rename_are_checked_by_their_text():
     assert pick(neither, "event", "from", "to", "from_name") == ["file.rename", None, None, "a"]
 
 
+def seccomp(serial: int, code: str, signal: int = 0) -> list[bytes]:
+    task = "auid=4294967295 uid=6100 gid=6100 ses=4294967295 subj=unconfined pid=500"
+    call = f'comm="bash" exe="/usr/bin/bash" sig={signal} arch=c000003e syscall=59 compat=0 ip=0x7f0000001000'
+    return lines(serial, f"SECCOMP {task} {call} code={code}")
+
+
+def test_a_call_that_the_agents_own_filter_only_logs_is_not_blocked():
+    """Any program can give itself a filter. SECCOMP_RET_LOG lets the call through."""
+    logged, ran = run(seccomp(1, "0x7ffc0000"), program(2, 500, "curl", "http://x/"))
+    assert (logged["event"], ran["event"]) == ("proc.seccomp", "proc.exec")
+    assert pick(logged, "action", "syscall", "code", "exe") == ["log", "execve", "0x7ffc0000", "/usr/bin/bash"]
+
+
+@pytest.mark.parametrize(
+    ("code", "signal"),
+    [("0x80000000", 31), ("0x0", 31), ("0x30000", 0), ("0x50000", 0), ("0x7fc00000", 0), ("0x7ff00000", 0)],
+    ids=["kill process", "kill thread", "trap", "errno", "notify", "trace"],
+)
+def test_seccomp_actions_after_which_the_call_is_not_made(code, signal):
+    """The last two are logged only if the tracer or supervisor did not let the call through (Linux 6.8, seccomp.c)."""
+    [event] = run(seccomp(1, code, signal))
+    assert pick(event, "event", "reason", "code", "signal") == ["proc.blocked", "seccomp", code, signal]
+
+
 def test_a_connect_during_which_the_process_was_killed():
     address = "SOCKADDR saddr=02000050C0A801010000000000000000"
     [event] = run(syscall(1, "connect", address, success=None, exit=None, key="es-net"))
@@ -309,6 +334,25 @@ def test_an_error_while_a_version_is_read_costs_only_the_version():
     events = run(package_json(1, 40, ms=0), tree=MODULES, find_version=broken)
     assert [e["event"] for e in events] == ["log.error", "file.create", "package.installed"]
     assert pick(events[2], "name", "version") == ["left-pad", None]
+
+
+def test_events_that_wait_for_their_paths_are_small():
+    """An agent can use names of 4,095 bytes for everything. Up to 100,000 events wait."""
+    long = "/home/agent/" + "./" * 2000
+    parents = [folder(0, "PARENT", long, 13), folder(1, "PARENT", long, 16)]
+    renamed = [CWD, *parents, path(2, "DELETE", long + "x", 40), path(3, "CREATE", long + "y", 40)]
+    created = [CWD, folder(0, "PARENT", long, 13), path(1, "CREATE", long + "x", 40)]
+    deleted = [CWD, folder(0, "PARENT", long, 13), path(1, "DELETE", long + "x", 40)]
+    converter = Converter(lambda out: None, DirIndex.load(TREE))
+    tracemalloc.start()
+    try:
+        for n in range(1, 301, 3):
+            calls = [syscall(n, "rename", *renamed), syscall(n + 1, "openat", *created, a2=241)]
+            feed(converter, *calls, syscall(n + 2, "unlink", *deleted))
+        used, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert used / 300 < 6_000
 
 
 def test_a_directory_that_comes_too_late_is_an_error():

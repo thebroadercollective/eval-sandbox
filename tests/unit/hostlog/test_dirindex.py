@@ -4,6 +4,7 @@ import heapq
 import json
 import os
 import random
+import time
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ from itertools import combinations
 
 import pytest
 
+from eval_sandbox.hostlog import dirindex
 from eval_sandbox.hostlog.dirindex import ROOTS, UNKNOWN, Change, DirIndex, Root
 
 SEEDS = int(os.environ.get("DIRINDEX_SEEDS", "200"))
@@ -638,16 +640,44 @@ def test_removed_directories_are_forgotten():
     assert len(log.index._dirs) + len(log.index._old) + len(log.index._at) < 200
 
 
-def test_very_deep_directories():
-    log = Log(hold_ms=1)
-    parent = TMP
-    for n in range(1200):  # more than Python's recursion limit
-        key = (7, 3, 100 + n)
-        log.make(n, key, parent, b"d")
-        parent = key
-    serial = log.file(4000, parent)
+def chain(levels: int, name: str) -> list:
+    """Directories in each other, below /tmp."""
+    return [[7, 3, 100 + n, 99 + n if n else TMP[2], name] for n in range(levels)]
+
+
+def test_a_path_has_at_most_256_levels_and_4_kib():
+    """An agent can make every event as long as the path of its working directory, and there is no limit for that."""
+    log = Log(rows=chain(300, "d"))
+    inside, below = log.file(1, (7, 3, 100 + 255)), log.file(1, (7, 3, 100 + 256))
+    assert log.index.path(((7, 3, 100 + 255), b"f")) == b"/tmp" + b"/d" * 256 + b"/f"
+    assert log.index.path(((7, 3, 100 + 256), b"f")) is None
     log.index.close()
-    assert log.after(serial) == b"/tmp" + b"/d" * 1200 + b"/f"
+    assert log.after(inside) == b"/tmp" + b"/d" * 256 + b"/f"
+    assert log.after(below) is None
+    assert log.index.unresolved == 1
+
+    log = Log(rows=chain(100, "d" * 255))  # 256 bytes for each level
+    shorter = b"x" * (4096 - len("/tmp") - 15 * 256 - 1)
+    fits = log.call(1, Change(F, None, ((7, 3, 100 + 14), shorter), False))
+    longer = log.call(1, Change(F, None, ((7, 3, 100 + 14), shorter + b"x"), False))
+    moved = log.move(1, E, (TMP, b"e"), ((7, 3, 100 + 20), b"e"))
+    log.index.close()
+    assert len(log.after(fits)) == 4096
+    assert log.after(longer) is None
+    assert (log.before(moved), log.after(moved)) == (b"/tmp/e", None)
+
+
+@pytest.mark.parametrize("overlaps", [False, True], ids=["", "renamed at the same time"])
+def test_a_directory_that_is_too_deep_costs_little(overlaps):
+    log = Log(rows=chain(4000, "d"), hold_ms=100_000)
+    if overlaps:  # then the short way of finding a path does not do
+        log.index.observe(3)
+        log.move(1, (7, 3, 100 + 3999), ((7, 3, 100 + 3998), b"d"), ((7, 3, 100 + 3998), b"e"))
+    serials = [log.file(2, (7, 3, 100 + 3999)) for _ in range(500)]
+    before = time.process_time()
+    log.index.close()
+    assert time.process_time() - before < 0.5  # it took 2 s to go up all the way each time
+    assert {log.after(serial) for serial in serials} == {None}
 
 
 # --- names that are not in the log
@@ -723,6 +753,43 @@ def test_name_from_a_listing_is_not_used_if_the_event_is_given_out_too_early():
     serial = log.make(100, D, TMP, None)
     log.file(110, D)
     assert log.after(serial) is None
+
+
+def test_a_listing_that_showed_nothing_is_not_repeated():
+    log = Log(listing={})
+    gone = log.make(100, D, TMP, None)
+    log.remove(101, D, TMP, None)
+    never = log.make(110, E, TMP, None)
+    for n in range(20):  # each of these would like to know the name of the directory above it
+        log.make(111 + n, (7, 3, 50 + n), E, None)
+    log.index.close()
+    assert log.asked == [(b"/tmp", TMP, D), (b"/tmp", TMP, E), (b"/tmp", TMP, E)]
+    assert log.saved == [[gone, *D, 3, None, 1], [never, *E, 3, None, 1], [never, *E, 3, None, 1]]
+
+    again = Log(listing={(b"/tmp", E): b"other"}, names=json.loads(json.dumps(log.saved)))
+    again.make(100, D, TMP, None)
+    again.remove(101, D, TMP, None)
+    again.make(110, E, TMP, None)
+    again.index.close()
+    assert again.asked == []
+
+    # Killed after the first of the two tries: the second is made now.
+    once = Log(listing={(b"/tmp", E): b"e"}, names=[[2, *E, 3, None, 1]])
+    once.file(100, TMP)
+    serial = once.make(110, E, TMP, None)
+    assert once.asked == []
+    once.index.close()
+    assert once.after(serial) == b"/tmp/e"
+
+
+def test_what_the_caller_keeps_is_limited_too(monkeypatch):
+    monkeypatch.setattr(dirindex, "_MAX_HELD_BYTES", 1_000)
+    given = []
+    index = DirIndex.load(TREE)
+    for serial in range(1, 5):
+        change = Change((7, 3, 30 + serial), None, (TMP, b"f"), False)
+        index.event(serial, 1, [change], (), lambda ends, _paths: given.append(ends), 400)
+    assert len(given) == 2
 
 
 def test_saved_names_replace_the_file_system():
