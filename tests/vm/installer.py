@@ -112,7 +112,7 @@ def render_config(ssh_from: str, *, downloads: bool = False, grown: bool = False
     def harness(name: str, command: Sequence[str], *more: str) -> str:
         source = f'source = "{HERE}/harness-{name}"\nsetup = "./setup.sh"'
         if name in ("probe", "shipped"):  # without a setup script: these are copied as they are
-            source = f'source = "{constants.HARNESS_SOURCE_ROOT}/testagent"'
+            source = f'source = "{constants.INSTALL_ROOT}/harness/testagent"'
         lines = [f"[harness.{name}]", source, f"command = {json.dumps(command)}", 'model = "stub-a"', *more]
         return "\n".join(lines) + "\n"
 

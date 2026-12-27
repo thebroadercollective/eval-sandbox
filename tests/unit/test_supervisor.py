@@ -2,6 +2,7 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import mmap
 import os
 import shlex
 import shutil
@@ -104,6 +105,7 @@ class Machine:
         (root / "var/spool").mkdir()
         self.audit_log = Path(constants.LOG_ROOT, "audit/audit.log")
         self.audit_log.touch()
+        self.raw: tuple[object, str] = (None, "")  # what `raw_log` has read, and what the files were like then
         Path(constants.CONFIG_PATH).write_text("version = 1\n")
         Path(constants.STATE, "last-update").write_text("2026-12-20T10:00:00Z\n")
         Path(constants.STATE, "verified.json").write_text('{"coder": "0.36.0"}')
@@ -311,8 +313,12 @@ class Machine:
         return sorted(self.audit_log.parent.glob("audit.log.*"), key=lambda path: -int(path.suffix[1:]))
 
     def raw_log(self) -> str:
-        files = [path for path in self.rotated() if path.stat().st_size < MIB]  # the others are only big
-        return "".join(path.read_text() for path in [*files, self.audit_log])
+        with os.scandir(self.audit_log.parent) as entries:
+            found = {(entry.name, (info := entry.stat()).st_ino, info.st_size, info.st_mtime_ns) for entry in entries}
+        if found != self.raw[0]:  # only to save time: this is asked at every step
+            files = [path for path in self.rotated() if path.stat().st_size < MIB]  # the others are only big
+            self.raw = found, "".join(path.read_text() for path in [*files, self.audit_log])
+        return self.raw[1]
 
     def rotate(self) -> None:
         for path in self.rotated():
@@ -379,6 +385,16 @@ class Agent:
         return self.returncode
 
 
+class Mapped(bytes):
+    """The content of a small file. To map one takes macOS milliseconds; test_tail.py does it."""
+
+    def __enter__(self) -> "Mapped":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        pass
+
+
 @pytest.fixture
 def new_machine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Machine]:
     """Makes a machine and puts it in the place of the real one. A new one removes everything the last one had."""
@@ -410,6 +426,11 @@ def new_machine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Mac
     ):
         before(owner, name, label)
 
+    def mapped(fd: int, length: int, *, access: int) -> Mapped | mmap.mmap:
+        size = os.fstat(fd).st_size
+        return Mapped(os.pread(fd, size, 0)) if size < MIB else mmap.mmap(fd, length, access=access)
+
+    monkeypatch.setattr(tail, "mmap", types.SimpleNamespace(mmap=mapped, ACCESS_READ=mmap.ACCESS_READ))
     chmod = os.chmod
     # Root may always write.
     monkeypatch.setattr(os, "chmod", lambda path, mode, **options: chmod(path, mode | 0o200, **options))
@@ -1270,7 +1291,7 @@ def test_a_loss_right_at_the_end_counts_too(machine: Machine, lost: int) -> None
         ({"bad_lines": 1}, ["audit_damaged"], []),
         ({"convert_errors": 1}, ["audit_damaged"], []),
         ({"auditd_restarted": True}, ["auditd_restarted"], []),
-        ({"input_lost": 3}, [], ["shell_input_lost"]),
+        ({"input_lost": 3}, ["shell_input_lost"], []),
         ({"unresolved_paths": 9, "index_conflicts": 9, "input_truncated": 9}, [], []),
     ],
 )

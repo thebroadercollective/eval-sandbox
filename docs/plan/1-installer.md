@@ -564,7 +564,7 @@ NOT_PUBLIC = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.25
               "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3")
 LOG_DENY = "es-deny "; LOG_DNS_REDIRECT = "es-dns-redirect "; LOG_CAP = "es-cap "; LOG_HOST_AGENT = "es-host-agent "
 INSTALL_ROOT = "/opt/eval-sandbox"; VENV_PYTHON = "/opt/eval-sandbox/venv/bin/python"
-HARNESS_SOURCE_ROOT = "/opt/eval-sandbox/harness"; HARNESS_ROOT = "/opt/harness"
+HARNESS_ROOT = "/opt/harness"
 ETC = "/etc/eval-sandbox"; CONFIG_PATH = ETC + "/config.toml"; GENERATED = ETC + "/generated"; CA_DIR = ETC + "/ca"
 STATE = "/var/lib/eval-sandbox"; LOG_ROOT = "/var/log/eval-sandbox"; AGENT_DATA = STATE + "/agent"; RUNTIME = "/run/eval-sandbox"
 LOCK_FILE = "/run/eval-sandbox.lock"; CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
@@ -738,7 +738,7 @@ it needs is already invalid. `bool` is not accepted where an integer is expected
 @dataclass(frozen=True)
 class GeneratedFile:
     path: str; text: str; mode: int = 0o644; group: str = "root"; action: str = "none"
-ACTIONS = ("none", "firewall", "sysctl", "tmpfiles", "auditd", "audit-rules", "resolved", "timesyncd", "volume", "daemon-reload")
+# action: none, firewall, sysctl, tmpfiles, auditd, audit-rules, resolved, timesyncd, volume or daemon-reload
 
 def render_all(cfg: Config, facts: Facts) -> tuple[GeneratedFile, ...]     # the table in 2.1, in that order
 def render_nftables(cfg: Config, facts: Facts) -> str

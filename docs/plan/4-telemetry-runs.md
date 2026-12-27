@@ -550,10 +550,11 @@ def parse_packet(text: str) -> tuple[str, dict] | None  # event name, data
 | event without its last record, unreadable line, converter bug | stats | `audit_damaged` |
 | gap in `seq` in any file | `rundir.count_events` | `seq_gap:<file>` |
 | hostlog ended without stats | supervisor | `host_log_rebuilt` |
-| bpftrace prints `Lost N events` | `InputLines` | **warning** `shell_input_lost`, with the number |
+| bpftrace prints `Lost N events`, or a record cannot be read | `InputLines` | `shell_input_lost`; the number is in `shell_input.lost_events` |
 
-All of these except the last make the run `incomplete`. Shell input is additional evidence; auditd stays the ground truth for what ran. An unresolved path
-is only counted.
+All of these make the run `incomplete`. auditd stays the ground truth for what ran, but an agent that floods its own standard input could hide typed lines
+from the recorder. No ordinary program does that: 80,000 rapid reads lose nothing, and the recorder stops after 64 KB for what is not a shell. An unresolved
+path is only counted.
 
 ### 6.6 Shell input: `eval-shellinput`
 
@@ -971,7 +972,7 @@ does it.
 | Field | Content |
 |---|---|
 | `reasons` | codes from 6.5 and 7.3; `proxy_fatal` if a `proxy.fatal` event exists; `dns_dropped` if `dns.stop` has `dropped` above 0 or is missing |
-| `warnings` | `shell_input_lost`, `endpoint_version`, `old_update`, `workdir_skipped`, `agent_on_host` |
+| `warnings` | `endpoint_version`, `old_update`, `workdir_skipped`, `agent_on_host` |
 | `audit.raw_log` | where the raw audit log was kept and why, if `host.jsonl` could not be completed |
 | `paths.not_looked_up` | questions about the agent's directories that were not answered, because their 30 seconds for each run were used up |
 | `packets` | differences of **all** counters from `firewall.counters()`; four are shown |

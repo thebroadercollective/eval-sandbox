@@ -21,7 +21,6 @@ from typing import IO
 
 from eval_sandbox import config, constants, firewall, harness, provision, render, rundir, sshguard, system
 from eval_sandbox.config import Config, ConfigError, Facts, Harness
-from eval_sandbox.hostlog import rules
 from eval_sandbox.render import GeneratedFile
 from eval_sandbox.system import SandboxError
 
@@ -336,13 +335,16 @@ def _write_files(goal: _Goal, interrupted: bool) -> list[str]:
 
 
 def load_audit_rules(force: bool = False) -> list[str]:
-    """Make our rules the only ones, on disk and in the kernel."""
+    """Make our rules the only ones, on disk and in the kernel, and switch auditing on. `harden` has started auditd."""
+    from eval_sandbox import supervisor
+
     others = _other_audit_rules()
     for path in others:
         os.unlink(path)
-    if not others and not force and _audit_rules_are_live():
+    if not others and not force and not supervisor.audit_problems():
         return []
     system.run(["augenrules", "--load"])
+    system.run(["auditctl", "-e", "1"])  # only a start of auditd does it otherwise
     return [*(f"removed {path}" for path in others), "loaded the audit rules"]
 
 
@@ -350,15 +352,6 @@ def _other_audit_rules() -> list[str]:
     """augenrules joins every file in the directory, and the settings of the last one win."""
     ours = Path(render.AUDIT_RULES)
     return [str(path) for path in sorted(ours.parent.glob("*.rules")) if path != ours]
-
-
-def _audit_rules_are_live() -> bool:
-    from eval_sandbox import supervisor
-
-    status = supervisor.audit_status()
-    return (status.get("backlog_limit"), status.get("failure")) == (rules.BACKLOG_LIMIT, 1) and (
-        system.run(["auditctl", "-l"]).stdout.splitlines() == rules.rule_lines(constants.UIDS["agent"])
-    )
 
 
 def install_harness(h: Harness, log: Log) -> None:
@@ -399,20 +392,13 @@ def _differences(applied: dict) -> list[str]:
         problems.append('the active firewall is not the generated one: run "eval-sandbox apply"')
     if firewall.window_open():
         problems.append('an online window is open: run "eval-sandbox apply", which closes it')
-    for name, expected in _kernel_settings().items():
-        actual = _text(f"{system.PROC}/sys/{name.replace('.', '/')}")
-        if actual is None or actual.strip() != expected:
-            state = "missing" if actual is None else actual.strip()
-            problems.append(f'{name} is {state}, expected {expected}: run "eval-sandbox apply"')
+    for name, expected, actual in provision.wrong_kernel_settings():
+        state = "missing" if actual is None else actual
+        problems.append(f'{name} is {state}, expected {expected}: run "eval-sandbox apply"')
     for path in (constants.LOG_ROOT, constants.AGENT_DATA):
         if not os.path.ismount(path):
             problems.append(f'{path} is not mounted: run "eval-sandbox apply"')
     return problems
-
-
-def _kernel_settings() -> dict[str, str]:
-    lines = [line.partition("=") for line in render.fill("sysctl.conf").splitlines() if not line.startswith("#")]
-    return {name.strip(): value.strip() for name, _, value in lines}
 
 
 def _harness_problems(cfg: Config) -> list[str]:

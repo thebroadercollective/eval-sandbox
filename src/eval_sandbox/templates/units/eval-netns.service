@@ -12,21 +12,21 @@ Type=oneshot
 RemainAfterExit=yes
 # Without our rules the agent could reach every service of this VM.
 ExecStartPre=/usr/sbin/nft list chain inet eval_sandbox agent_filter
-ExecStartPre=-/usr/sbin/ip link del agt0
+ExecStartPre=-/usr/sbin/ip link del @@{host_if}
 ExecStartPre=-/usr/sbin/ip netns del eval-agent
 # The kernel remembers a closed connection for two minutes, and the cap in our rules does not count it. The agent could
 # fill the whole connection table that way, and nobody could log in any more. Only here, because this setting does not
 # exist before the rules are loaded.
 ExecStart=/usr/sbin/sysctl -q -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=10
 ExecStart=/usr/sbin/ip netns add eval-agent
-ExecStart=/usr/sbin/ip link add agt0 type veth peer name eth0 netns eval-agent
-ExecStart=/usr/sbin/sysctl -qe -w net.ipv6.conf.agt0.disable_ipv6=1
+ExecStart=/usr/sbin/ip link add @@{host_if} type veth peer name @@{agent_if} netns eval-agent
+ExecStart=/usr/sbin/sysctl -qe -w net.ipv6.conf.@@{host_if}.disable_ipv6=1
 ExecStart=/usr/sbin/ip netns exec eval-agent /usr/sbin/sysctl -qe -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
-ExecStart=/usr/sbin/ip addr add 10.200.0.1/30 dev agt0
-ExecStart=/usr/sbin/ip link set agt0 up
+ExecStart=/usr/sbin/ip addr add @@{host_ip}/30 dev @@{host_if}
+ExecStart=/usr/sbin/ip link set @@{host_if} up
 ExecStart=/usr/sbin/ip -n eval-agent link set lo up
-ExecStart=/usr/sbin/ip -n eval-agent addr add 10.200.0.2/30 dev eth0
-ExecStart=/usr/sbin/ip -n eval-agent link set eth0 up
-ExecStart=/usr/sbin/ip -n eval-agent route add default via 10.200.0.1
-ExecStop=-/usr/sbin/ip link del agt0
+ExecStart=/usr/sbin/ip -n eval-agent addr add @@{agent_ip}/30 dev @@{agent_if}
+ExecStart=/usr/sbin/ip -n eval-agent link set @@{agent_if} up
+ExecStart=/usr/sbin/ip -n eval-agent route add default via @@{host_ip}
+ExecStop=-/usr/sbin/ip link del @@{host_if}
 ExecStop=-/usr/sbin/ip netns del eval-agent

@@ -249,7 +249,7 @@ def check(cfg: Config, harness: Harness, workdir: str | None = None) -> tuple[li
     problems: list[str] = []
     for find in (
         lambda: apply.live_problems(cfg),
-        _audit_problems,
+        audit_problems,
         _leftover_problems,
         lambda: _space_problems(cfg),
         lambda: _harness_problems(harness, workdir),
@@ -262,7 +262,8 @@ def check(cfg: Config, harness: Harness, workdir: str | None = None) -> tuple[li
     return problems, [old] if old else []
 
 
-def _audit_problems() -> list[str]:
+def audit_problems() -> list[str]:
+    """What is wrong with auditing in the kernel. `run` refuses then, and `apply` repairs it."""
     problems = []
     if system.run(["auditctl", "-l"]).stdout.splitlines() != rules.rule_lines(constants.UIDS["agent"]):
         problems.append('the active audit rules are not the generated ones: run "eval-sandbox apply"')
@@ -705,8 +706,8 @@ class _Run:
             self.because("auditd_restarted")
         if not stats["end_seen"]:
             self.because("end_marker_missing")
-        if stats["input_lost"]:
-            self.warn("shell_input_lost", f"the shell input recorder lost {stats['input_lost']} events")
+        if stats["input_lost"]:  # no ordinary program causes it, and an agent could hide typed lines that way
+            self.because("shell_input_lost")
 
     def _judge_events(self) -> None:
         self.counted = rundir.count_events(self.directory)

@@ -542,29 +542,30 @@ def _disable(unit: str) -> list[str]:
 
 def _apply_sysctl(files: Sequence[GeneratedFile]) -> list[str]:
     changes = write_generated(files)
-    expected = {}
-    for file in files:
-        for line in file.text.splitlines():
-            name, assigned, value = line.partition("=")
-            if assigned and not line.startswith(("#", ";")):
-                expected[name.strip()] = value.strip()
-    if changes or any(_kernel_setting(name) != value for name, value in expected.items()):
+    if changes or wrong_kernel_settings():
         for file in files:
             system.run(["sysctl", "-p", file.path], check=False)  # the check below says more than its exit code
         changes.append("loaded the kernel settings")
-    for name, value in expected.items():
-        actual = _kernel_setting(name)
-        if actual != value:
-            state = "does not exist" if actual is None else f"is {actual} instead of {value}"
-            raise system.SandboxError(f"kernel setting {name} could not be set: it {state}: {_CLEAN_VM}")
+    for name, expected, actual in wrong_kernel_settings():
+        state = "does not exist" if actual is None else f"is {actual} instead of {expected}"
+        raise system.SandboxError(f"kernel setting {name} could not be set: it {state}: {_CLEAN_VM}")
     return changes
 
 
-def _kernel_setting(name: str) -> str | None:
-    try:
-        return Path(system.PROC, "sys", *name.split(".")).read_text(encoding="ascii").strip()
-    except FileNotFoundError:
-        return None
+def wrong_kernel_settings() -> list[tuple[str, str, str | None]]:
+    """Name, expected and actual value of each setting in our `sysctl.conf` that is not in force. None: no such one."""
+    wrong = []
+    for line in render.fill("sysctl.conf").splitlines():
+        if line.startswith("#"):
+            continue
+        name, _, expected = (part.strip() for part in line.partition("="))
+        try:
+            actual = Path(system.PROC, "sys", *name.split(".")).read_text(errors="replace").strip()
+        except FileNotFoundError:
+            actual = None
+        if actual != expected:
+            wrong.append((name, expected, actual))
+    return wrong
 
 
 def _apply_tmpfiles(files: Sequence[GeneratedFile]) -> list[str]:

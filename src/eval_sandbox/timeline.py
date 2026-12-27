@@ -19,12 +19,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from eval_sandbox import constants, rundir, system
+from eval_sandbox.events import HEAD
 
-# The start of a line as `EventWriter` writes it, so that no line has to be parsed as JSON before it is printed.
-_HEAD = re.compile(
-    rb'\{"v":1,"ts":"([0-9T:.Z-]+)","run":"[^"]*","src":"([a-z]+)","event":"([a-z0-9_.]+)","seq":([0-9]{1,18}),'
-    rb'"pid":(?:([0-9]+)|null)(?:,"pids":\[([0-9,]*)\])?,"conn":'
-)
 # Which file, where in it, and how long. Big-endian, so that lines with equal times stay in file order.
 _PLACE = struct.Struct(">QBQI")
 
@@ -52,7 +48,7 @@ def merged(run_dir: Path, keep: Callable[[Head], bool]) -> Iterator[bytes]:
         ts, src, seq, offset = b"", path.stem.encode(), 0, 0
         with open(path, "rb") as file:
             for line in file:
-                found = _HEAD.match(line)
+                found = HEAD.match(line)
                 if found:
                     ts, src, seq = found[1], found[2], int(found[4])
                     pids = tuple(int(p) for p in found[6].split(b",") if p) if found[6] else ()

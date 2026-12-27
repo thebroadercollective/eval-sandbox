@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from eval_sandbox import constants, system
+from eval_sandbox.events import HEAD
 
 SUMS = "SHA256SUMS"
 SUMMARY = "summary.json"
@@ -38,10 +39,6 @@ _FILES = (
     ("es-llm", "llm.jsonl"),
 )
 _BODIES = (("es-sites", "net-bodies"), ("es-llm", "llm-bodies"))
-# The start of a line as `EventWriter` writes it: event, seq, pid, and whether several processes match.
-_HEAD = re.compile(
-    rb'\{"v":1,"ts":"[^"]*","run":"[^"]*","src":"[^"]*","event":"([^"]*)","seq":([0-9]+),"pid":([0-9]+|null),("pids":)?'
-)
 
 
 def is_run_id(name: str) -> bool:
@@ -210,15 +207,15 @@ def count_events(run_dir: Path) -> dict:
         last, whole = 0, True
         with open(path, "rb") as file:
             for line in file:
-                head = _HEAD.match(line)
+                head = HEAD.match(line)
                 if head is None or not line.endswith(b"}}\n"):
                     whole = False
                     continue
-                event, seq = head[1].decode(), int(head[2])
+                event, seq = head[3].decode(), int(head[4])
                 whole = whole and seq == last + 1
                 last = seq
                 counts[event] += 1
-                if event in without_pid and head[3] == b"null" and head[4] is None:
+                if event in without_pid and head[5] is None and head[6] is None:
                     without_pid[event] += 1
                 if event == "dns.stop":
                     dns = json.loads(line)["data"]

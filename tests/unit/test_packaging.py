@@ -84,7 +84,6 @@ def test_paths_that_install_sh_derives() -> None:
     assert "venv=$INSTALL_ROOT/venv\n" in INSTALL and "#!$venv/bin/python -I\n" in INSTALL
     assert constants.VENV_PYTHON == f"{constants.INSTALL_ROOT}/venv/bin/python"
     assert 'replace_tree "$here/harness" "$INSTALL_ROOT/harness"\n' in INSTALL
-    assert constants.HARNESS_SOURCE_ROOT == f"{constants.INSTALL_ROOT}/harness"
     assert "$ETC/config.toml" in INSTALL
     assert constants.CONFIG_PATH == f"{constants.ETC}/config.toml"
 

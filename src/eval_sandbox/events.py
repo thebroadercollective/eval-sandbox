@@ -3,10 +3,18 @@
 import base64
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
+
+# The beginning of every line that `EventWriter` writes: a reader can sort, filter and count without parsing JSON.
+# The groups: ts, src, event, seq, pid (None for null), and the numbers in pids (None if the field is missing).
+HEAD = re.compile(
+    rb'\{"v":1,"ts":"([0-9T:.Z-]+)","run":"[^"]*","src":"([a-z]+)","event":"([a-z0-9_.]+)","seq":([0-9]{1,18}),'
+    rb'"pid":(?:([0-9]+)|null)(?:,"pids":\[([0-9,]*)\])?,"conn":'
+)
 
 
 class LogWriteError(Exception):

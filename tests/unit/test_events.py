@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from eval_sandbox.events import EventWriter, LogWriteError, format_ts
+from eval_sandbox.events import HEAD, EventWriter, LogWriteError, format_ts
 
 
 def read(path: Path) -> list[dict]:
@@ -44,6 +44,21 @@ def test_pids_only_when_several_processes_match(path: Path) -> None:
     assert one["pid"] == 7 and "pids" not in one
     assert none["pid"] is None and "pids" not in none
     assert list(two)[6:9] == ["pid", "pids", "conn"] and (two["pid"], two["pids"]) == (None, [7, 8])
+
+
+def test_the_beginning_of_every_line_can_be_read_without_json(path: Path) -> None:
+    writer = EventWriter(path, "host", "20261226t120000z-ab12")
+    writer.emit("shell.input", {"text": '","seq":9,"pid":9,"conn":'}, ts=1.5, pid=42)
+    writer.emit("net.dns_redirected", {}, ts=1.5, conn="udp:10.200.0.2:4000>*:53#1")
+    writer.emit("x", {}, ts=1.5, pid=None, pids=(7, 8))
+    found = [HEAD.match(line).groups() for line in path.read_bytes().splitlines()]
+    ts = b"1970-01-01T00:00:01.500000Z"
+    assert found == [
+        (ts, b"host", b"shell.input", b"1", b"42", None),
+        (ts, b"host", b"net.dns_redirected", b"2", None, None),
+        (ts, b"host", b"x", b"3", None, b"7,8"),
+    ]
+    assert HEAD.match(path.read_bytes()[:100]) is None  # torn before it is complete
 
 
 def test_seq_counts_from_first_seq_and_appends(path: Path) -> None:

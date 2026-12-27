@@ -656,9 +656,9 @@ def test_limits_hold_and_the_vm_still_answers(live_run, record_property) -> None
     lost = run.summary["shell_input"]["lost_events"]
     record_property("lost_input_events", lost)
     assert lost > 0, "the recorder kept up with the flood, so nothing shows that a loss is reported: make it larger"
-    assert "shell_input_lost" in run.summary["warnings"]
-    problems = assertions.every_run(run, ended_by="stop", status="0")
-    none_of(only(problems, f"summary.json: shell_input.lost_events is {lost}, expected 0"))
+    # An agent could hide typed lines in such a flood. Everything else is still there.
+    assert run.summary["reasons"] == ["shell_input_lost"]
+    none_of(assertions.every_run(run, result="incomplete", ended_by="stop", status="0"))
     assert run.summary["output"] == {"bytes": OUTPUT_LIMIT, "truncated": True}
     assert len(run.events("host", "proc.fork")) > TASKS_MAX
     for path in (run.logs / "output.log", run.dir / "output.txt"):  # the same line 134 million times

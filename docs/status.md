@@ -36,7 +36,8 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 
 1. Fix the two faults above and repeat the VM tests that depend on them, including the gateway's memory test.
 2. Finish the tests with real fake-site containers (`tests/e2e/test_sites.py`).
-3. Repeat the installer suite with the final code and `--downloads`, and the end-to-end tests with `--tools`.
+3. Repeat the installer suite with the final code and `--downloads`, and the end-to-end tests with `--tools`. Also check on the VM: `auditctl -e 0`, then
+   `eval-sandbox apply`, then a run; and the flood of standard input, which now makes a run `incomplete`.
 4. Check the real Anthropic SDK (`tests/unit/llm/sdk_thread_check.py`), installed on the VM through the registry proxy.
 5. Final acceptance: a run with the real vLLM server, a real fake-site container on Proxmox, and an agent that we did not write.
 6. A last review of the whole project for correctness. The review for unnecessary complexity is done (`research/code-review.md`); its findings 1 to 6 and 11 are being carried out, 7 to 10 wait until after

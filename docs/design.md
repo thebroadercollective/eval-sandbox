@@ -475,7 +475,8 @@ trial and the network part except the gateway's memory limit, including packages
 1. A kernel exploit defeats containment and logging on the VM.
 2. Standard input of programs that are not known shells is recorded only up to 64 KB per process. What an interpreter does with its input
    beyond starting processes, touching files and connecting is not visible.
-   If the recorder reports lost events, a line typed during that burst may lack characters without being marked; the number of lost events is in the summary.
+   If the recorder reports lost events, a line typed during that burst may lack characters without being marked; such a run is `incomplete`, and the
+   number of lost events is in the summary.
 3. Subagents that are threads of one process are separable only through the LLM log. When they run identical commands at the same moment, the
    match between tool call and process stays ambiguous, and is reported as such, unless the agent offers identifiers.
 4. An agent that rewrites its whole history on every request defeats automatic linking. Every request is still logged in full.

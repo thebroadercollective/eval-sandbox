@@ -18,20 +18,6 @@ from eval_sandbox.config import Config, Facts
 from eval_sandbox.hostlog.rules import render_rules
 from eval_sandbox.proxy.registries import HOSTS, RegistryHost
 
-# What `apply` has to do when a file has changed.
-ACTIONS = (
-    "none",
-    "firewall",
-    "sysctl",
-    "tmpfiles",
-    "auditd",
-    "audit-rules",
-    "resolved",
-    "timesyncd",
-    "volume",
-    "daemon-reload",
-)
-
 # Must be the only *.rules file in its directory: augenrules joins them all, and the settings of the last one win.
 AUDIT_RULES = "/etc/audit/rules.d/50-eval-sandbox.rules"
 
@@ -67,7 +53,7 @@ class GeneratedFile:
     text: str
     mode: int = 0o644
     group: str = "root"  # the owner is always root
-    action: str = "none"
+    action: str = "none"  # what `apply` has to do when the file has changed
 
 
 def render_all(cfg: Config, facts: Facts) -> tuple[GeneratedFile, ...]:
@@ -111,7 +97,11 @@ def render_all(cfg: Config, facts: Facts) -> tuple[GeneratedFile, ...]:
 
 
 def _unit(name: str, parts: Iterable[str]) -> GeneratedFile:
-    text = fill(f"units/{name}.service", **{part: fill(f"units/{part}.inc") for part in parts})
+    values = {part: fill(f"units/{part}.inc") for part in parts}
+    if name == "eval-netns":
+        ends = ("HOST_IF", "HOST_IP", "AGENT_IF", "AGENT_IP")
+        values = {end.lower(): getattr(constants, end) for end in ends}
+    text = fill(f"units/{name}.service", **values)
     return GeneratedFile(f"{_SYSTEMD}/{name}.service", text, action="daemon-reload")
 
 
@@ -167,6 +157,7 @@ def render_nftables(cfg: Config, facts: Facts) -> str:
     text = fill(
         "nftables.nft",
         hash=_NO_HASH,
+        host_if=constants.HOST_IF,
         ssh4=_elements(_networks(net for net in cfg.admin.ssh_from if net.version == 4)),
         ssh6=_elements(_networks(net for net in cfg.admin.ssh_from if net.version == 6)),
         resolvers=_elements(str(address) for address in sorted(set(facts.resolvers))),

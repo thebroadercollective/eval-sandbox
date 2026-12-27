@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -66,6 +67,7 @@ class Machine(FakeVM):
         self.timer = False  # the one that undoes the SSH test
         self.login = True  # the owner opens a new SSH session when asked
         self.audit_rules = "-b 64\n"  # in the kernel
+        self.audit_enabled = 1
         self.failing: set[str] = set()  # commands that fail, by their beginning
         self.during_setup = lambda build: None
         self.during_upgrade = lambda: None
@@ -75,6 +77,7 @@ class Machine(FakeVM):
         self.stop_on: list[str] | None = None  # or the change itself
         self.error: type[BaseException] = Killed
         self.dead = False
+        self.after_change = lambda: None
         running = {"LoadState": "loaded", "UnitFileState": "enabled", "ActiveState": "active"}
         self.units |= {"ssh.service": dict(running), "nftables.service": running | {"UnitFileState": "disabled"}}
         self.answers = [
@@ -101,6 +104,7 @@ class Machine(FakeVM):
         return answer
 
     def stop_here(self) -> None:
+        self.after_change()
         if len(self.changes) == self.stop_after or self.changes[-1] == self.stop_on:
             self.stop_after = self.stop_on = None
             self.dead = self.error is Killed
@@ -171,6 +175,7 @@ class Machine(FakeVM):
                 return "", 0 if "*" in unit else 5
             case ["restart", "auditd.service"]:
                 assert constants.LOG_ROOT in self.mounted
+                self.audit_enabled = 1
                 return super().do_systemctl(argv)
             case _:
                 return super().do_systemctl(argv)
@@ -239,8 +244,12 @@ class Machine(FakeVM):
         lines = self.audit_rules.splitlines()
         if argv[1] == "-l":
             return "".join(f"{line}\n" for line in lines if line.startswith("-a")) or "No rules\n", 0
+        if argv[1] == "-e":
+            self.audit_enabled = int(argv[2])
+            return "", 0
         limit = [line.split()[1] for line in lines if line.startswith("-b ")][-1]
-        return f"enabled 1\nfailure 1\npid 500\nbacklog_limit {limit}\n", 0
+        pid = 500 if self.units["auditd.service"]["ActiveState"] == "active" else 0
+        return f"enabled {self.audit_enabled}\nfailure 1\npid {pid}\nbacklog_limit {limit}\n", 0
 
     def do_apt_get(self, argv):
         words = [word for word in argv[1:] if not word.startswith("-") and "::" not in word]
@@ -370,20 +379,64 @@ def logs(name: str) -> list[str]:
     return [path.read_text() for path in sorted(Path(constants.LOG_ROOT, "system").glob(f"{name}-*.log"))]
 
 
+type Tree = dict[str, tuple[int, bytes | str | int | None]]
+
+
+def read_tree(root: Path) -> Tree:
+    """Mode and content of everything below: bytes of a file, target of a link, size of a volume's image (gigabytes of
+    nothing), None for a directory. Directories come before what is in them."""
+    tree: Tree = {}
+    for directory, directories, names in os.walk(root):
+        for name in directories + names:
+            path = os.path.join(directory, name)
+            info = os.lstat(path)
+            if stat.S_ISDIR(info.st_mode):
+                content = None
+            elif stat.S_ISLNK(info.st_mode):
+                content = os.readlink(path)
+            elif name.endswith((".img", ".img.new")):
+                content = info.st_size
+            else:
+                with open(path, "rb") as file:
+                    content = file.read()
+            tree[os.path.relpath(path, root)] = (stat.S_IMODE(info.st_mode), content)
+    return tree
+
+
+def write_tree(root: Path, tree: Tree) -> None:
+    """Makes everything below as it was. What is the same is not touched, because creating files is slow."""
+    present = read_tree(root)
+    different = [name for name in present if present[name] != tree.get(name)]
+    for name in reversed(different):
+        if present[name][1] is not None:
+            os.unlink(root / name)
+        elif name not in tree or tree[name][1] is not None:
+            os.rmdir(root / name)
+    for name, (permissions, content) in tree.items():
+        if present.get(name) == (permissions, content):
+            continue
+        path = root / name
+        if isinstance(content, str):
+            path.symlink_to(content)
+            continue
+        if content is None:
+            path.mkdir(exist_ok=True)
+        elif isinstance(content, int):
+            path.touch()
+            os.truncate(path, content)
+        else:
+            path.write_bytes(content)
+        path.chmod(permissions)
+
+
 def snapshot(vm: Machine) -> dict:
     """Everything that is in force, and every file. Without logs, times, and the content of the volumes' images."""
     files = {}
-    for directory, directories, names in os.walk(vm.root):
-        for name in directories + names:
-            path = Path(directory, name)
-            if path.suffix == ".log":
-                continue
-            content = None
-            if path.suffix == ".img":
-                content = path.stat().st_size
-            elif path.is_file():
-                content = re.sub(rb'"(installed|time)": "[^"]*"', b"", path.read_bytes())
-            files[str(path.relative_to(vm.root))] = (mode(path), content)
+    for name, (permissions, content) in read_tree(vm.root).items():
+        if isinstance(content, bytes):
+            content = re.sub(rb'"(installed|time)": "[^"]*"', b"", content)
+        if not name.endswith(".log"):
+            files[name] = (permissions, content)
     return {
         "files": files,
         "units": {n: {k: v for k, v in u.items() if "Timestamp" not in k} for n, u in vm.units.items()},
@@ -475,12 +528,17 @@ def test_second_apply_changes_nothing(vm, capsys):
     assert capsys.readouterr().out == "No changes.\nNext: eval-sandbox verify\n"
 
 
-def copy_file(source: str, target: str) -> None:
-    if source.endswith(".img"):  # gigabytes of nothing
-        Path(target).touch()
-        os.truncate(target, os.stat(source).st_size)
-    else:
-        shutil.copy2(source, target)
+def keep(new_machine):
+    """Remembers the present state of the VM. Returns a function that brings it back, any number of times."""
+    state, tree = copy.deepcopy(new_machine.current[-1]), read_tree(new_machine.current[-1].root)
+    state.after_change = lambda: None
+
+    def again() -> Machine:
+        write_tree(state.root, tree)
+        new_machine.current.append(copy.deepcopy(state))
+        return new_machine.current[-1]
+
+    return again
 
 
 @pytest.fixture
@@ -498,18 +556,8 @@ def scenario(request, new_machine, sources):
             generated("gateway.json").write_text("old")
             Path(sshguard.NFTABLES_DROPIN).parent.with_name("eval-dns.service").write_text("old")
         (sources / "built/agent").write_text("#!/bin/sh\n# new\n")
-    start, root = new_machine.current[-1], new_machine.current[-1].root
-    start.changes.clear()
-    kept = root.with_name("kept")
-    shutil.copytree(root, kept, symlinks=True, copy_function=copy_file)
-
-    def again() -> Machine:
-        shutil.rmtree(root)
-        shutil.copytree(kept, root, symlinks=True, copy_function=copy_file)
-        new_machine.current.append(copy.deepcopy(start))
-        return new_machine.current[-1]
-
-    return again
+    new_machine.current[-1].changes.clear()
+    return keep(new_machine)
 
 
 def interruptions(vm: Machine) -> list[int]:
@@ -530,24 +578,36 @@ def interruptions(vm: Machine) -> list[int]:
 
 
 @pytest.mark.parametrize("scenario", ["first", "everything different", "same configuration"], indirect=True)
-def test_interrupted_anywhere_no_run_can_start_and_the_next_apply_completes(scenario):
+def test_interrupted_anywhere_no_run_can_start_and_the_next_apply_completes(scenario, new_machine):
     vm = scenario()
     apply.command(check=False)
     expected, places = snapshot(vm), interruptions(vm)
     assert len(places) >= 12
+    assert apply.live_problems(cfg()) == []  # and so for every VM that is the same as this one
+    # A kill leaves what is there at that moment, so one `apply` shows the state for all of them.
+    killed = {}
+    vm = scenario()
+
+    def after_change():
+        if (number := len(vm.changes)) in places and number % 2 == 0:
+            killed[number] = keep(new_machine)
+
+    vm.after_change = after_change
+    apply.command(check=False)
+    assert list(killed) == [number for number in places if number % 2 == 0]
     for number in places:
-        vm = scenario()
-        vm.stop_after, vm.error = number, (Killed, KeyboardInterrupt)[number % 2]
-        with pytest.raises((Killed, SandboxError)):
-            apply.command(check=False)
+        if number in killed:
+            vm = killed[number]()
+        else:
+            vm = scenario()
+            vm.stop_after, vm.error = number, KeyboardInterrupt
+            with pytest.raises(SandboxError):
+                apply.command(check=False)
+            assert (vm.window, vm.timer) == (False, False), vm.changes[number - 1]
         where = f"interrupted after {vm.changes[number - 1]}"
-        vm.dead = False
         assert apply.live_problems(cfg())[0] == NOT_SET_UP, where
-        if vm.error is KeyboardInterrupt:
-            assert (vm.window, vm.timer) == (False, False), where
         apply.command(check=False)
         assert snapshot(vm) == expected, where
-        assert apply.live_problems(cfg()) == [], where
 
 
 # --- `--check` --------------------------------------------------------------------------------------------------------
@@ -888,6 +948,22 @@ def test_audit_rules_changed_by_hand_are_loaded_again(vm, interfere):
     assert vm.audit_rules == ours
 
 
+@pytest.mark.parametrize(
+    ("damage", "problem"),
+    [
+        (lambda vm: setattr(vm, "audit_enabled", 0), 'audit setting "enabled" is 0, expected 1'),
+        # The kernel keeps the rules and the settings without it.
+        (lambda vm: vm.units["auditd.service"].update(ActiveState="failed"), "auditd is not running"),
+    ],
+    ids=["auditctl -e 0", "auditd has crashed"],
+)
+def test_what_run_refuses_about_audit_is_repaired_by_apply(vm, damage, problem):
+    damage(vm)
+    assert supervisor.check(cfg(), cfg().harness["built"])[0] == [problem]
+    apply.command(check=False)
+    assert supervisor.check(cfg(), cfg().harness["built"])[0] == []
+
+
 # --- what the owner sees ----------------------------------------------------------------------------------------------
 
 
@@ -1082,10 +1158,13 @@ def test_update_installs_a_harness_that_is_missing(vm):
 
 
 def test_interrupted_update_prevents_runs_until_it_is_repeated(new_machine):
+    new_machine()
+    apply.command(check=False)
+    new_machine.current[-1].changes.clear()
+    applied = keep(new_machine)
+
     def ready() -> Machine:
-        vm = new_machine()
-        apply.command(check=False)
-        vm.changes.clear()
+        vm = applied()
         vm.during_upgrade = lambda: upgrade(vm)
         return vm
 

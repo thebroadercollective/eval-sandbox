@@ -371,7 +371,6 @@ def test_paths_modes_groups_and_actions():
     assert [(f.path, f.mode, f.group, f.action) for f in render.render_all(FULL, FACTS)] == expected
     in_example = [row for row in expected if row[0] not in only_full]
     assert [(f.path, f.mode, f.group, f.action) for f in render.render_all(EXAMPLE, FACTS)] == in_example
-    assert {row[3] for row in expected} == set(render.ACTIONS)
 
 
 def test_each_optional_file_depends_on_its_own_setting():

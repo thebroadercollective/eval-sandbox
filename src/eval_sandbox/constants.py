@@ -17,6 +17,7 @@ NFT_TABLE = "eval_sandbox"
 WINDOW_MARK = 0x5EB
 WINDOW_SECONDS = 3600
 AGENT_CONNECTION_CAP = 4096
+EFFORTS = ("low", "medium", "high", "xhigh", "max")  # of reasoning, in this order
 NOT_PUBLIC = (
     "0.0.0.0/8",
     "10.0.0.0/8",
@@ -35,7 +36,6 @@ LOG_CAP = "es-cap "
 LOG_HOST_AGENT = "es-host-agent "
 INSTALL_ROOT = "/opt/eval-sandbox"
 VENV_PYTHON = "/opt/eval-sandbox/venv/bin/python"
-HARNESS_SOURCE_ROOT = "/opt/eval-sandbox/harness"
 HARNESS_ROOT = "/opt/harness"
 ETC = "/etc/eval-sandbox"
 CONFIG_PATH = ETC + "/config.toml"
