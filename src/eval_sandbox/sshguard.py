@@ -144,7 +144,7 @@ def persist(c: Candidate, key: str) -> None:
     system.run(["systemctl", "daemon-reload"])
     system.run(["systemctl", "enable", "nftables.service"])
     system.run(["systemctl", "restart", "nftables.service"])
-    system.run(["systemctl", "try-restart", "ssh.service"])
+    _restart_sshd()
     # Not earlier: until here, sshd may have been started with the files in this directory.
     shutil.rmtree(_trial_dir(), ignore_errors=True)
     system.write_file(_guard_file(), key + "\n", mode=0o644)
@@ -162,7 +162,7 @@ def abort_stale() -> bool:
         # The rules are proven and stay. sshd goes back to its own files, whether or not `persist` had written ours.
         Path(TRIAL_DROPIN).unlink(missing_ok=True)
         system.run(["systemctl", "daemon-reload"])
-        system.run(["systemctl", "try-restart", "ssh.service"])
+        _restart_sshd()
         _discard()
     elif (trial_dir / "armed").exists() or (trial_dir / "reverted").exists():
         _revert()
@@ -224,8 +224,15 @@ def _start_trial_sshd() -> None:
     command = f"/usr/sbin/sshd -D $SSHD_OPTS -f {_trial_dir()}/sshd_config"
     system.write_file(dropin, f"[Service]\nExecStart=\nExecStart={command}\n", mode=0o644)
     system.run(["systemctl", "daemon-reload"])
-    system.run(["systemctl", "try-restart", "ssh.service"])
+    _restart_sshd()
     _require_timer()  # it must have survived the reload
+
+
+def _restart_sshd() -> None:
+    # systemd refuses the sixth start within ten seconds. sshd is then already stopped, and its socket is closed as
+    # well, so nobody can log in until a reboot. This sets the count back to zero.
+    system.run(["systemctl", "reset-failed", "ssh.service"], check=False)
+    system.run(["systemctl", "try-restart", "ssh.service"])
 
 
 def _confirm() -> None:
@@ -269,13 +276,12 @@ if ! nft -f {trial_dir}/previous.nft; then
 fi
 rm -f {TRIAL_DROPIN} || failed=1
 systemctl daemon-reload || failed=1
-if systemctl is-failed --quiet ssh.service; then
-    # sshd did not start with the new settings. try-restart would leave it down.
-    systemctl reset-failed ssh.service
-    systemctl start ssh.service || failed=1
-else
-    systemctl try-restart ssh.service || failed=1
-fi
+how=try-restart
+# If sshd did not start with the new settings, try-restart would leave it down.
+systemctl is-failed --quiet ssh.service && how=start
+# Otherwise the sixth start within ten seconds is refused, and nothing listens on port 22 any more.
+systemctl reset-failed ssh.service
+systemctl $how ssh.service || failed=1
 exit $failed
 """
 

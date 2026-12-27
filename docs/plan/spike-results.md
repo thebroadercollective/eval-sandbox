@@ -117,5 +117,13 @@ Run with the exact audit rules, agent unit and recorder program of `4-telemetry-
 
 ## Not tested yet
 
-The directory index under parallel `npm install` and `rm -rf`, the SSH revert timer, boot order, and anything against real vLLM or a real LXC.
+The directory index under parallel `npm install` and `rm -rf`, boot order, and anything against real vLLM or a real LXC.
 Delivery timing of streamed chunks at the client was not measured, because curl buffered its output.
+
+## SSH safety trial (finished code, 2026-12-27)
+
+`tests/vm/sshguard.py` runs all 24 checks of the trial on a clean VM in about 21 minutes: no login, Ctrl-C once and twice, a closed session, `kill -9` at every stage, reboots, logins that must
+not count, IPv6. All pass.
+
+- **Found there:** systemd refuses the sixth start of `ssh.service` within ten seconds. sshd is then already stopped and `ssh.socket` fails with it, so nothing listens on port 22
+  until a reboot, while `try-restart` still returns 0. Whatever restarts sshd must call `systemctl reset-failed ssh.service` first.

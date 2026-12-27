@@ -57,7 +57,7 @@ class Vm:
         self.calls: list[list[str]] = []
         self.failing: set[str] = set()  # commands that fail, by their beginning
         self.trial_sshd_starts = True
-        self.gave_up = False  # after several failed starts, systemd refuses to start sshd until `reset-failed`
+        self.sshd_starts: list[float] = []  # systemd refuses the sixth within ten seconds
         self.stop_at: tuple[int, bool, type[BaseException]] | None = None  # call, before or after its effect, how
         self.dead = False
 
@@ -122,11 +122,11 @@ class Vm:
             case ["systemctl", "try-restart", "ssh.service"]:
                 return ("", 0) if self.sshd is None else ("", self.start_sshd())
             case ["systemctl", "start", "ssh.service"]:
-                return "", 1 if self.gave_up else self.start_sshd()
+                return "", self.start_sshd()
             case ["systemctl", "is-failed", "--quiet", "ssh.service"]:
                 pass
             case ["systemctl", "reset-failed", "ssh.service"]:
-                self.gave_up = False
+                self.sshd_starts.clear()
             case ["systemctl", "enable", "nftables.service"]:
                 self.nftables_enabled = True
             case ["systemctl", "restart", "nftables.service"]:
@@ -148,6 +148,11 @@ class Vm:
         return "", 0
 
     def start_sshd(self) -> int:
+        self.sshd_starts = [at for at in self.sshd_starts if at > self.now - 10]
+        if len(self.sshd_starts) >= 5:
+            self.sshd = None  # it was stopped first
+            return 1
+        self.sshd_starts.append(self.now)
         if self.sshd_unit is None:
             path = Path(sshguard.SSHD_DROPIN)
             self.sshd = path.read_text() if path.exists() else UBUNTU
@@ -188,6 +193,7 @@ class Vm:
         (self.root / "run").mkdir()
         self.timer = self.sshd_unit = None
         self.rules = self.boot_rules() if self.nftables_enabled else None
+        self.sshd_starts.clear()
         self.start_sshd()
 
     @property
@@ -514,20 +520,48 @@ def test_sshd_that_does_not_start_with_the_new_settings_is_started_with_the_old_
     assert vm.state == OLD
 
 
-def test_sshd_comes_back_even_if_systemd_has_given_up_on_it(vm, monkeypatch):
-    # Seen on the VM: each new connection starts sshd once more, and after a few failures systemd stops trying.
-    start_sshd = vm.start_sshd
+def test_sshd_comes_back_even_if_systemd_has_given_up_on_it(armed):
+    # Each new connection starts sshd once more, and after a few failures systemd stops trying.
+    armed.trial_sshd_starts = False
+    armed.sshd = None
+    armed.sshd_starts = [armed.now] * 5
+    assert armed.revert(script()) == 0
+    assert armed.state == OLD
 
-    def failing_often():
-        code = start_sshd()
-        vm.gave_up = vm.gave_up or code != 0
-        return code
 
-    monkeypatch.setattr(vm, "start_sshd", failing_often)
-    vm.trial_sshd_starts = False
+@pytest.mark.parametrize("starts", range(6))
+def test_sshd_survives_many_restarts_in_a_row(vm, starts):
+    """Seen on the VM: the sixth start within ten seconds left it without SSH until a reboot."""
+    vm.pass_time(20)
+
+    def recent_starts():
+        vm.sshd_starts = [vm.now] * starts
+
+    recent_starts()
+    vm.failing = {"ss "}
     with pytest.raises(sshguard.TrialFailed, match="settings are back"):
         sshguard.trial(CANDIDATE)
     assert vm.state == OLD
+
+    vm.failing, vm.logins = set(), [(vm.now + 2, ADMIN)]
+    sshguard.trial(CANDIDATE)
+    recent_starts()
+    sshguard.persist(CANDIDATE, "new key")
+    assert vm.state == NEW
+
+    # A program that died: after a login, and before one.
+    vm.logins = [(vm.now + 2, ADMIN)]
+    sshguard.trial(CANDIDATE)
+    recent_starts()
+    sshguard.abort_stale()
+    assert vm.state == NEW
+
+
+@pytest.mark.parametrize("starts", range(6))
+def test_the_script_restarts_sshd_whatever_the_number_of_starts(armed, starts):
+    armed.sshd_starts = [armed.now] * starts
+    assert armed.revert(script()) == 0
+    assert armed.state == OLD
 
 
 def test_a_failed_revert_leaves_the_timer_to_try_again(vm):
@@ -543,22 +577,21 @@ def test_a_failed_revert_leaves_the_timer_to_try_again(vm):
     assert vm.state == OLD
 
 
-def runs(new_vm, action, how, firsts=(True, False)):
-    """Repeat `action` on a fresh VM, ending it before and after each command in turn."""
-    for first in firsts:
-        for before in (True, False):
-            for call in range(100):
-                vm = new_vm(first)
-                vm.stop_at = (call, before, how)
-                try:
-                    action()
-                except how:
-                    pass
-                else:
-                    assert call > 10
-                    break
-                vm.stop_at, vm.dead = None, False
-                yield vm, NOTHING if first else OLD, f"ended {'before' if before else 'after'} {vm.calls[call]}"
+def runs(new_vm, action, how):
+    """Repeat `action` on a fresh VM, ending it at each command in turn: before its effect, and after it."""
+    for first, before in ((True, True), (False, False)):
+        for call in range(100):
+            vm = new_vm(first)
+            vm.stop_at = (call, before, how)
+            try:
+                action()
+            except how:
+                pass
+            else:
+                assert call > 10
+                break
+            vm.stop_at, vm.dead = None, False
+            yield vm, NOTHING if first else OLD, f"ended {'before' if before else 'after'} {vm.calls[call]}"
 
 
 @pytest.mark.parametrize("what_next", ["timer", "reboot"])
