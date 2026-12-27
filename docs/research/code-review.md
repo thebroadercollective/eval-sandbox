@@ -79,3 +79,20 @@ Verdict: about right, almost no dead code. The reviewer measured most proposals 
 
 Suspected, tested and kept: the name rules in `toolmatch.py`, three rules in `sessions.py`, WebSocket messages, the SSH trial, the port owner and our own protocol detection. Each has a reason that the
 reviewer confirmed.
+
+## Last review of the network side (2026-12-27)
+
+Commit cf7d53a. **No way out was found**; the gateway, the DNS responder and the firewall hold (12,000 random connections through the site proxy and 7,200 through the gateway: nothing passed unlogged). Findings:
+
+| # | Severity | Finding | Decision |
+|---|---|---|---|
+| 1 | high | A request with a chunked trailer crashes mitmproxy's layer, which then replays its events on every read: false requests in the log, 2 GiB of memory, 626 MB of log in 10 s | fix: a connection ends at once when mitmproxy crashes on it |
+| 2 | high | No limit for the work of one read: tiny chunks, WebSocket pings or fragments of one connection delay all others, and the log blames healthy sites | fix |
+| 3 | high | No memory limit across the connections of a proxy: 46 unfinished WebSocket messages reach 2 GiB | fix: one budget, 1,024 connections |
+| 4 | medium | A site that hangs up before it says anything leaves the agent waiting for up to an hour | fix |
+| 5 | medium | A site that resets right after accepting: no `conn.backend`, and the log says something wrong (Linux only) | fix |
+| 6 | medium | Clients that half-close after their request (`nc -N`, `socat`) get no answer | fix if it is small, else describe |
+| 7 | low | `log` shows the name in the request as if it were the destination | fixed: it also shows the site |
+| 8 | low | A connection while the proxy stops; blank lines before a request; odd length headers of a site become 502 | fix; fix; described |
+| S1 | suspected | A DNS query is remembered for 30 s and counts towards the 4,096 connections, so 140 lookups per second would block the model gateway | fixed: 5 s; to be shown on the VM |
+| S2 | suspected | A process that parks its descriptor in a Unix socket's queue is not found by the port owner, so a request can be logged under another process that holds the same socket | described (design.md, section 13) |

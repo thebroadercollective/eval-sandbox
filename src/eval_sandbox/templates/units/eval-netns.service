@@ -15,9 +15,10 @@ ExecStartPre=/usr/sbin/nft list chain inet eval_sandbox agent_filter
 ExecStartPre=-/usr/sbin/ip link del @@{host_if}
 ExecStartPre=-/usr/sbin/ip netns del eval-agent
 # The kernel remembers a closed connection for two minutes, and the cap in our rules does not count it. The agent could
-# fill the whole connection table that way, and nobody could log in any more. Only here, because this setting does not
-# exist before the rules are loaded.
-ExecStart=/usr/sbin/sysctl -q -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=10
+# fill the whole connection table that way, and nobody could log in any more. It remembers a DNS query for 30 seconds, and
+# the cap does count that: 140 lookups per second would use it up, and the model server could not be reached. Only here,
+# because these settings do not exist before the rules are loaded.
+ExecStart=/usr/sbin/sysctl -q -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=10 net.netfilter.nf_conntrack_udp_timeout=5
 ExecStart=/usr/sbin/ip netns add eval-agent
 ExecStart=/usr/sbin/ip link add @@{host_if} type veth peer name @@{agent_if} netns eval-agent
 ExecStart=/usr/sbin/sysctl -qe -w net.ipv6.conf.@@{host_if}.disable_ipv6=1

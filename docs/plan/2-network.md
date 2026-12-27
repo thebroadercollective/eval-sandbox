@@ -58,7 +58,7 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStartPre=-/usr/sbin/ip link del agt0
 ExecStartPre=-/usr/sbin/ip netns del eval-agent
-ExecStart=/usr/sbin/sysctl -q -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=10
+ExecStart=/usr/sbin/sysctl -q -w net.netfilter.nf_conntrack_tcp_timeout_time_wait=10 net.netfilter.nf_conntrack_udp_timeout=5
 ExecStart=/usr/sbin/ip netns add eval-agent
 ExecStart=/usr/sbin/ip link add agt0 type veth peer name eth0 netns eval-agent
 ExecStart=/usr/sbin/sysctl -qe -w net.ipv6.conf.agt0.disable_ipv6=1
