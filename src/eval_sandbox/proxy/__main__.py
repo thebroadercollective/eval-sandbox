@@ -24,7 +24,7 @@ from mitmproxy.proxy.context import Context
 from mitmproxy.tls import TlsData
 
 from eval_sandbox.events import EventWriter
-from eval_sandbox.proxy.addon import ProxyLog, SandboxAddon
+from eval_sandbox.proxy.addon import ProxyLog, SandboxAddon, cut
 from eval_sandbox.proxy.config import ProxyConfig
 from eval_sandbox.proxy.guard import guarded, set_last_words
 
@@ -89,7 +89,7 @@ def engine_options(config: ProxyConfig, confdir: str) -> dict[str, object]:
         "upstream_cert": False,  # no details of the backend in our certificates
         "rawtcp": sites,
         "websocket": sites,
-        "http2": sites,  # for a registry, only one request syntax to police
+        "http2": False,  # clients and sites get HTTP/1.1, see ClientTls in engine.py
         "http3": False,
         "tcp_timeout": 3600 if sites else 120,  # seconds without traffic
         "connect_addr": None if sites else "0.0.0.0",  # makes asyncio skip IPv6 results
@@ -135,7 +135,7 @@ def main(argv: list[str]) -> int:
         print(f"eval-sandbox proxy: {e}", file=sys.stderr)
         return 2
 
-    set_last_words(lambda text: writer.emit("proxy.fatal", {"error": text}))
+    set_last_words(lambda text: writer.emit("proxy.fatal", cut({"error": text})))
     options = engine_options(config, str(confdir))
     sandbox = SandboxAddon(config, writer, bodies, options)
     stderr = logging.StreamHandler()

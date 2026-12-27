@@ -29,8 +29,8 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 - **Gateway (R6b).** More than 256 new connections at once were partly dropped without a log entry, and memory came close to its limit. A fix is written but not committed: in a burst test on macOS a few
   connections still failed without a log entry, and the cause is not settled.
 
-- **A fake site can end a run (R6).** The head of a site's answer has no size limit. An endless one slows every other connection, and then its text in the log stops the proxy. The run ends safely, but one
-  broken or hostile site must not be able to do that. Being fixed. (`proxy/engine.py`)
+- **A fake site could end a run (R6).** An endless head of a site's answer slowed every other connection, and then its text in the log stopped the proxy. Fixed and tested on the development machine; the test
+  with a real container on the VM is still to come.
 
 ### Still to do
 

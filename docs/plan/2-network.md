@@ -399,7 +399,7 @@ cannot pass silently.
 | `upstream_cert` | `False` | `False` | no backend details in our certificates; no early upstream connection |
 | `rawtcp` | `True` | `False` | |
 | `websocket` | `True` | `False` | |
-| `http2` | `True` | `False` | one request syntax to police; pip, uv and npm all accept HTTP/1.1 |
+| `http2` | `False` | `False` | no requirement needs it, and it cost much code: limits for what waits, many streams per connection, trailers. Clients that also speak HTTP/1.1 use that, others are refused (section 6.3) |
 | `http3` | `False` | `False` | UDP is rejected anyway |
 | `tcp_timeout` | `3600` | `120` | seconds without any traffic before a connection is closed |
 | `connect_addr` | `None` | `"0.0.0.0"` | binding to an IPv4 address makes asyncio skip IPv6 results |
@@ -488,7 +488,7 @@ First match wins. `line` is the first line of `client` after any blank lines:
    Servers accept more than the usual `16 03 01`.
 2. `client` starts like a hello in SSLv2 format (top bit set, then `01 03` at offset 2): `tls`, or `wait` until there
    are four bytes
-3. `alpn` is `h2`, `http/1.1` or `http/1.0`: `http`
+3. `alpn` is `http/1.1` or `http/1.0`: `http`
 4. `server` is not empty, so the server spoke first: `tcp`
 5. `line` is complete: `http` if it is a request line that some web server accepts, which includes `GET /` alone, a
    space in front and other version numbers; otherwise `tcp`. The HTTP/2 preface without TLS is `tcp`, because mitmproxy
@@ -539,7 +539,9 @@ class Conn:
 | `server_connect(data)` | Look the target up again **from `data.client.sockname`**, never from anything the client sent. Sites: `data.server.address = target.connect`. Registry: require `address == target.connect`, `sni == target.connect[0]` and `tls`. On a mismatch, or if the address is in `refuse`, set `data.server.error`, which prevents the connection. |
 | `server_connected(data)` | If `data.server.peername` is in `refuse`: `die`. Emit `conn.backend`. |
 | `server_connect_error(data)` | Emit `conn.backend` with `error`. |
-| `client_disconnected(client)` | Close unfinished exchanges with `error: "client disconnected"`, emit `conn.close`, drop the `Conn`. |
+| `tls_clienthello(data)` | Emit `tls.hello`. If the client offers `h2` and no HTTP/1 protocol, emit `conn.refused` with reason `only_http2`; `ClientTls` then answers with the TLS alert `no_application_protocol`, before the site has seen a handshake. mitmproxy would complete the handshake without a protocol, and what the client sent next would pass as raw TCP. |
+| `client_disconnected(client)` | Finish everything unfinished with `error: "client disconnected"`. Nothing passes any more. |
+| `client_closed(client)`, our own hook | Called by our `ConnectionHandler` when the sockets to the client and to the backend are really closed. Emit `conn.close`. |
 
 Deriving the target from the socket makes the rewrite safe to repeat. mitmproxy opens further upstream connections
 during one client connection, for example after a keep-alive timeout, and then passes the already rewritten address
@@ -547,25 +549,31 @@ during one client connection, for example after a keep-alive timeout, and then p
 
 **Which process.** A connection can pass from one process to another at any time, so the port owner is asked again for
 everything the agent sends: each request, each piece of raw TCP, each WebSocket message, and the end of a request body.
-What came with one read from the socket is asked for once, so a hundred HTTP/2 requests in one piece cost one lookup.
+What came with one read from the socket is asked for once.
 Data from the server is not looked up. An event names the process found for it; `http.end`, `http.response` and
 `package.fetch` name all that were found while the request arrived; every other event names all that were found on the
 connection so far. At most 64 lookups run at once, and nothing is sent on before the answer, which takes at most 200 ms
 each. On shutdown and when the client leaves, lookups in progress are awaited first, so that what has arrived is
 recorded.
 
-**Ends and limits** (`engine.py`). mitmproxy has none of these, and one client could otherwise stop the network of the
-whole run:
+**Ends and limits** (`engine.py`). mitmproxy has none of these, and one client or one site could otherwise stop the
+network of the whole run:
 
 | Limit | Value | What happens |
 |---|---|---|
 | TLS handshake, both sides together | 30 s | `proxy.log`, connection closed |
 | client that has reset | at once | connection closed; mitmproxy would wait for the site |
 | ClientHello | 128 kB, 64 records | `tls.client` with the error, connection closed |
-| HTTP/1 data that is not a complete head, or that arrives before the current answer | 256 kB | `proxy.log` with its start, status 431 if no request is open, connection closed |
+| data of a client that is no request yet: an unfinished head or chunk line, or sent before the current answer | 256 kB, noticed with the next read | `proxy.log` with its start, status 431 if no request is open, connection closed |
+| data of a site or registry that is no answer yet: an unfinished status line, header, chunk line or trailer, or sent after the answer | 256 kB, noticed with the next read | `proxy.log` with its start, reason in `http.end`, status 502 for the agent if its answer has not begun, connection closed |
 | WebSocket message | 16 MB; each fragment counts 100 bytes more | `ws.end` with code 1009, connection closed |
-| data waiting for a slow HTTP/2 receiver | 16 MB per connection | the other side is not read until the receiver takes more; nothing is lost |
 | data arriving while a hook runs or a backend connection opens | one read | the sender waits |
+| data that one side has not taken when the connection ends | `tcp_timeout` | it is still delivered, and `conn.close` waits for that; then the connection is cut |
+
+**Texts of others in the log.** Error texts of mitmproxy can quote whatever was received. `error`, `message` and
+`reason` are therefore cut at 8,192 characters in every event, and `"truncated": true` marks it: an event that cannot be
+written ends the run. What passes the proxy (URL, headers, reason phrase, names in a ClientHello) is recorded in full;
+the limits above bound it.
 
 ### 6.4 HTTP
 
@@ -614,8 +622,7 @@ class BodySink:
 - `feed(b"")` returns `b""` and does nothing else.
 - With a directory (sites): the first chunk creates `net-bodies/partial-<flow>-<side>` with `O_CREAT|O_EXCL|O_NOFOLLOW`,
   mode 0640. Each chunk is hashed, written completely and flushed to the kernel **before `feed` returns**, so it is on
-  record before it is forwarded. The file is open only during `feed`: a few HTTP/2 connections can have more bodies in
-  progress than a process may have open files.
+  record before it is forwarded. The file is open only during `feed`, so bodies in progress take no descriptors.
 - Without a directory (registry): only hash and count.
 - `finish` renames the file to its SHA-256; if that name exists, the partial file is deleted instead.
   Returns `{"bytes": 1234, "sha256": "…", "file": "net-bodies/<sha256>", "complete": true}`, with `file: null` in
@@ -647,7 +654,7 @@ WebSocket pings. mitmproxy writes a log line for each **[src]**.
 `mitmproxy.proxy.server` except those starting with: `client connect`, `client disconnect`, `server connect `, `server
 disconnect `, `Streaming request`, `Streaming response`, `error establishing server connection`. An exclusion list is
 used so that new messages are kept. `record.client` holds the source address; if exactly one open `Conn` has it, its key
-and owner are attached. Messages are cut at 8,192 characters, and `truncated` says so.
+and owner are attached. `truncated` says whether the message was cut (section 6.3).
 
 `mitmproxy has crashed!` lines arrive here too. mitmproxy then stops handling that connection, so nothing more passes on
 it.
@@ -783,15 +790,15 @@ order received. A *body* is the object from section 6.5 or `null`.
 | `dns.query` | packet received | `transport` `udp`/`tcp`; `server` original address for TCP, else `null`; `id`; `qname` as sent, with other bytes as `\DDD` and dots inside labels as `\.`; `qtype` name or `TYPE<n>`; `qclass`; `rcode` name or `null`; `answers` list; `match` configured name or `null`; `edns` bool; `trailing`; `error` or `null`; `query` and `response` always as `{"b64": "…"}`, response `null` if none |
 | `dns.stop` | now | `queries`, `dropped` |
 | `conn.open` | accepted | `site` target name, `backend` `"host:port"` |
-| `conn.refused` | now | `reason`: `unknown_destination`, `too_many_connections`, `not_tls` |
+| `conn.refused` | now | `reason`: `unknown_destination`, `too_many_connections`, `only_http2`, `not_tls` |
 | `conn.backend` | now | `backend`, `peer` resolved `"ip:port"` or `null`, `error` or `null` |
-| `conn.close` | closed | `duration_ms` |
+| `conn.close` | when no connection to the agent or the backend is open any more, or the proxy stops | `duration_ms` |
 | `tls.hello` | now | `sni`, `alpn_offers`; before any of it is sent to a site, which may never answer |
 | `tls.client` | now | `sni`, `alpn_offers`, `alpn`, `version`, `cipher`, `error` or `null` |
 | `tls.server` | now | `sni`, `alpn`, `version`, `cipher`, `cert_sha256`, `error` or `null` |
 | `http.request` | first byte | `flow`, `site`, `method`, `url` (scheme, Host header and raw path), `http_version`, `headers`, `refused` reason or `null` |
 | `http.response` | first byte | `flow`, `status`, `reason`, `http_version`, `headers` |
-| `http.end` | now | `flow`, `status` or `null`, `request_body`, `response_body`, `request_trailers`, `response_trailers` (`null` if none), `duration_ms`, `error` or `null` |
+| `http.end` | now | `flow`, `status` or `null`, `request_body`, `response_body`, `duration_ms`, `error` or `null` |
 | `package.fetch` | now | `flow`, `registry` `pypi`/`npm`, `name`, `version`, `file`, `bytes`, `sha256`, `status`, `complete` |
 | `tcp.start` | now | `flow`, `site`, `tls` bool |
 | `tcp.data` | received | `flow`, `from` `client`/`server`, `offset`, `bytes` |
@@ -1049,13 +1056,14 @@ Backends are small servers in the test; the registry tests use a TLS server with
 
 | Area | Cases |
 |---|---|
-| Sites | HTTP, HTTPS, HTTP/2 to HTTP/2, 20 MB up and down with matching hashes and flat memory, event stream with arrival times at a raw client socket, server-first banner, WebSocket text, binary and ping, keep-alive with the backend closing between requests, backend down, invalid request, client leaving halfway |
+| Sites | HTTP, HTTPS, a client that speaks only HTTP/2, one that speaks both, HTTP/2 without TLS, 20 MB up and down with matching hashes and flat memory, event stream with arrival times at a raw client socket, server-first banner, WebSocket text, binary and ping, keep-alive with the backend closing between requests, backend down, invalid request, client leaving halfway |
 | Mapping | certificate contains neither the backend address nor a second name; a different Host header or an absolute URL still reaches only the mapped backend; unknown destination refused; `connect` in `refuse` refused |
 | First bytes | a request and a TLS handshake sent one byte at a time, and the split `P` + rest, in both modes: always HTTP events, never `tcp.start` |
 | Registry | allowed `GET`; 403 for each reason; `PUT` with a body reaches nothing; upstream sees only the allowed headers; no upstream connection exists after a refused request; wrong upstream certificate gives an error; plain HTTP on 443 refused; status 101 killed |
 | Failure | subprocess: an exception in a hook, in a stream function and in `emit` each give status 70 and close the port; SIGTERM gives status 0 and complete records |
 | Process | a connection that passes to another process between and within requests, raw TCP pieces and WebSocket messages; a client or the proxy ending during a lookup |
-| Limits | each row of the table in 6.3; 300 bodies at once with 150 descriptors |
+| Limits | each row of the table in 6.3, for sites and for registries; 40 bodies at once with 110 descriptors; error texts that quote much |
+| Ends | after 12 floods the site has seen 12 ends; `conn.close` comes only after the site has taken everything |
 | Structure | every public method of the addon is wrapped; live options equal the table in 5.2; an SNI and headers with invalid bytes do not end the process |
 
 *Done when* these pass, and in every test each `http.request` has exactly one `http.end`.

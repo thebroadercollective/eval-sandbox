@@ -8,7 +8,7 @@ some TLS or web server accepts goes to the TLS or HTTP layer, however odd it loo
 import re
 from typing import Literal
 
-_HTTP_ALPN = (b"h2", b"http/1.1", b"http/1.0")
+_HTTP_ALPN = (b"http/1.1", b"http/1.0")
 _MAX_REQUEST_LINE = 8192
 _METHOD = rb"[ \t]*[A-Za-z_][!#$%&'*+.^_`|~0-9A-Za-z-]*"
 # Not only HTTP/1.0 and 1.1: servers also answer "GET /" alone, tabs, a space in front, and other version numbers.

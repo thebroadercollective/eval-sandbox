@@ -25,17 +25,14 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
-import h2.config
-import h2.connection
-import h2.events
 import pytest
 import wsproto
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
-from mitmproxy import http
 from mitmproxy.certs import CertStore
 from mitmproxy.connection import ConnectionState
 from mitmproxy.proxy import layers
+from mitmproxy.proxy.layers.tls import parse_client_hello
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 from mitmproxy.test import tflow
 from wsproto import events as ws
@@ -82,12 +79,13 @@ exec(os.environ.get("SABOTAGE", ""))
 raise SystemExit(entry.main(sys.argv[1:]))
 """
 WEB, SECURE = ("192.0.2.10", 80), ("192.0.2.10", 443)
-H2 = ("192.0.2.11", 443)
+BOTH = ("192.0.2.11", 443)  # speaks HTTP/2 as well, and prefers it
 BANNER, SECURE_BANNER = ("192.0.2.12", 2222), ("192.0.2.12", 993)
 ECHO = ("192.0.2.13", 9999)
 DOWN, SECURE_DOWN = ("192.0.2.14", 80), ("192.0.2.14", 443)
-DYING, SECURE_DYING, H2_DYING = ("192.0.2.15", 80), ("192.0.2.15", 443), ("192.0.2.16", 443)
+DYING, SECURE_DYING = ("192.0.2.15", 80), ("192.0.2.15", 443)
 NOT_TLS, QUIET = ("192.0.2.17", 443), ("192.0.2.18", 443)
+FLOODING, HOLDING = ("192.0.2.19", 9999), ("192.0.2.20", 9999)
 INDEX, FILES, WRONG_CERT, SWITCHING = ((f"198.18.0.{n}", 443) for n in (1, 2, 3, 4))
 WHEEL = f"/packages/ab/cd/{'0' * 60}/six-1.17.0-py2.py3-none-any.whl"
 BIG = 20 * 1024 * 1024
@@ -113,7 +111,7 @@ class Peer:
         self.sock = sock
         self.hello = b""
         self.received = bytearray()
-        self.sent = 0
+        self.sent = 0  # of an endless answer
         self.more = threading.Semaphore(0)  # a test releases it to let the backend continue
         self._buffer = b""
 
@@ -182,10 +180,18 @@ def serve_web(peer: Peer) -> None:
             peer.sock.sendall(b"HTTP/1.1 413 No\r\nContent-Length: 0\r\n\r\n")
             peer.recv()
             return
+        if path in ("/malformed", "/unfinished"):
+            peer.sock.sendall(b"HTTP/1.1 yes " + b"a" * 100_000 + (b"\r\n\r\n" if path == "/malformed" else b""))
+            return
         if path == "/garbage":
             peer.sock.sendall(b"nonsense\r\n\r\n")
             return
         if path == "/nothing":
+            return
+        if path.startswith("/simple/endless-"):  # a path that a registry allows too
+            begin, more = ENDLESS[path.removeprefix("/simple/endless-").strip("/")]
+            peer.sock.sendall(begin)
+            serve_flood(peer, more)
             return
         peer.body(length)
         if path == "/big":
@@ -245,6 +251,36 @@ def serve_nothing(peer: Peer) -> None:
         pass
 
 
+def serve_flood(peer: Peer, piece: bytes = b"f" * 65536) -> None:
+    """Without end for the proxy, but not for this test."""
+    while peer.sent < BIG:
+        peer.sock.sendall(piece)
+        peer.sent += len(piece)
+
+
+def serve_raw_flood(peer: Peer) -> None:
+    peer.recv()
+    serve_flood(peer)
+
+
+def serve_when_told(peer: Peer) -> None:
+    peer.more.acquire()
+    serve_nothing(peer)
+
+
+OK, CHUNKED = b"HTTP/1.1 200 OK\r\n", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+ENDLESS = {  # what an answer begins with, and what then comes again and again
+    "status-line": (b"HTTP/1.1 200 ", b"a" * 65536),
+    "header-line": (OK + b"X: ", b"a" * 65536),
+    "header-lines": (OK, b"X: 1\r\n" * 10_000),
+    "interim-answers": (b"", b"HTTP/1.1 103 Early Hints\r\nX: 1\r\n\r\n" * 2000),
+    "chunk-extension": (CHUNKED + b"1;", b"a" * 65536),
+    "trailer-line": (CHUNKED + b"0\r\nX: ", b"a" * 65536),
+    "trailer-lines": (CHUNKED + b"0\r\n", b"X: 1\r\n" * 10_000),
+    "data-after-the-answer": (OK + b"Content-Length: 0\r\n\r\n", b"a" * 65536),
+}
+
+
 def serve_echo(peer: Peer) -> None:
     while data := peer.recv():
         peer.sock.sendall(data)
@@ -256,74 +292,6 @@ def serve_banner(peer: Peer) -> None:
 
 
 UNREADABLE_FRAME = b"\xff\x00"  # WebSocket: reserved bits set, unknown type
-INVALID_FRAME = b"\x00\x00\x01\x00\x00\x00\x00\x00\x00a"  # HTTP/2: DATA on stream 0
-
-
-class H2Side:
-    """Either end of an HTTP/2 connection."""
-
-    def __init__(self, sock: socket.socket, *, client: bool):
-        self.sock = sock
-        self.conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=client, header_encoding="utf-8"))
-        self.conn.initiate_connection()
-        self.flush()
-
-    def flush(self) -> None:
-        self.sock.sendall(self.conn.data_to_send())
-
-    def message(self) -> tuple[int, dict, bytes, dict | None]:
-        """The next complete message: stream, headers, body, trailers."""
-        stream, headers, body, trailers = 0, {}, b"", None
-        while True:
-            data = self.sock.recv(65536)
-            if not data:
-                raise EOFError
-            for event in self.conn.receive_data(data):
-                if isinstance(event, h2.events.RequestReceived | h2.events.ResponseReceived):
-                    stream, headers = event.stream_id, dict(event.headers)
-                elif isinstance(event, h2.events.DataReceived):
-                    body += event.data
-                elif isinstance(event, h2.events.TrailersReceived):
-                    trailers = dict(event.headers)
-                elif isinstance(event, h2.events.StreamEnded):
-                    self.flush()
-                    return stream, headers, body, trailers
-            self.flush()
-
-
-def serve_h2(peer: Peer) -> None:
-    side = H2Side(peer.sock, client=False)
-    while True:
-        stream, headers, body, trailers = side.message()
-        peer.received += repr((headers, body, trailers)).encode()
-        if headers[":path"] == "/nothing":
-            return
-        if headers[":path"] == "/big":
-            side.conn.send_headers(stream, [(":status", "200")])
-            for _ in range(BIG // 4 // 16384):
-                side.conn.send_data(stream, b"d" * 16384)
-                side.flush()
-                peer.sent += 16384
-            side.conn.end_stream(stream)
-            side.flush()
-            continue
-        if headers[":path"] == "/garbage":
-            peer.sock.sendall(INVALID_FRAME)
-            while peer.recv():  # closing at once would reset the connection, and the proxy might not read it
-                pass
-            return
-        if headers[":path"] == "/cut":
-            side.conn.send_headers(stream, [(":status", "200")])
-            side.conn.send_data(stream, b"half")
-            side.flush()
-            return
-        side.conn.send_headers(stream, [(":status", "200"), ("x-path", headers[":path"])])
-        side.conn.send_data(stream, b"answer", end_stream=trailers is None)
-        if trailers is not None:
-            side.conn.send_headers(stream, [("x-down", "hidden-down")], end_stream=True)
-        side.flush()
-        if headers[":path"] == "/closing":
-            return
 
 
 # The proxy process
@@ -532,39 +500,46 @@ def backends(upstream_ca) -> dict[tuple[str, int], Backend]:
     return {
         WEB: Backend(serve_web),
         SECURE: Backend(serve_web, secure),
-        H2: Backend(serve_h2, server_context(upstream_ca, "backend.internal", ["h2"])),
+        BOTH: Backend(serve_web, server_context(upstream_ca, "backend.internal", ["h2", "http/1.1"])),
         DYING: Backend(serve_web, once=True),
         SECURE_DYING: Backend(serve_web, secure, once=True),
-        H2_DYING: Backend(serve_h2, server_context(upstream_ca, "backend.internal", ["h2"]), once=True),
         NOT_TLS: Backend(serve_no_tls),
         QUIET: Backend(serve_nothing),
+        FLOODING: Backend(serve_raw_flood),
+        HOLDING: Backend(serve_when_told),
         BANNER: Backend(serve_banner),
         SECURE_BANNER: Backend(serve_banner, server_context(upstream_ca, "backend.internal")),
         ECHO: Backend(serve_echo),
     }
 
 
-@pytest.fixture(scope="module", autouse=True)
-def failing(tmp_path_factory, ca, backends) -> Iterator[dict[str, Proxy]]:
-    """One process for each way to fail, all started at once because a start takes most of a second."""
+class Failing(dict):
+    """Proxies that fail in one way each, by the name of the way. Each starts when the test asks for it."""
+
+    def __init__(self, start: Callable[[str], Proxy]):
+        super().__init__()
+        self._start = start
+
+    def __missing__(self, name: str) -> Proxy:
+        self[name] = self._start(name)
+        return self[name]
+
+
+@pytest.fixture
+def failing(tmp_path, ca, backends) -> Iterator[Failing]:
     targets = {key: ("127.0.0.1", backend.port, None) for key, backend in backends.items()}
-    proxies = {}
-    for name, sabotage in SABOTAGES.items():
-        directory = tmp_path_factory.mktemp("failing")
-        proxies[name] = Proxy(directory, ca, "sites", targets, sabotage=sabotage)
-    for name, sabotage in REGISTRY_SABOTAGES.items():
-        directory, backend = tmp_path_factory.mktemp("failing"), backends[SECURE]
+
+    def start(name: str) -> Proxy:
+        if name == "port taken":
+            return Proxy(tmp_path, ca, "sites", targets, port=backends[WEB].port)
+        if name in SABOTAGES:
+            return Proxy(tmp_path, ca, "sites", targets, sabotage=SABOTAGES[name])
         # The configuration names a host, so only the connection shows that it leads to a refused address.
-        proxies[name] = Proxy(
-            directory,
-            ca,
-            "registry",
-            {INDEX: ("localhost", backend.port, "pypi-index")},
-            refuse=[["127.0.0.1", backend.port]],
-            sabotage=sabotage,
-        )
-    directory = tmp_path_factory.mktemp("failing")
-    proxies["port taken"] = Proxy(directory, ca, "sites", targets, port=backends[WEB].port)
+        port = backends[SECURE].port
+        only, refuse = {INDEX: ("localhost", port, "pypi-index")}, [["127.0.0.1", port]]
+        return Proxy(tmp_path, ca, "registry", only, refuse=refuse, sabotage=REGISTRY_SABOTAGES[name])
+
+    proxies = Failing(start)
     yield proxies
     for proxy in proxies.values():
         proxy.process.kill()
@@ -572,7 +547,7 @@ def failing(tmp_path_factory, ca, backends) -> Iterator[dict[str, Proxy]]:
 
 
 @pytest.fixture(scope="module")
-def sites(tmp_path_factory, ca, backends, failing) -> Iterator[Proxy]:
+def sites(tmp_path_factory, ca, backends) -> Iterator[Proxy]:
     targets = {key: ("127.0.0.1", backend.port, None) for key, backend in backends.items()}
     targets[DOWN] = targets[SECURE_DOWN] = ("127.0.0.1", free_port(), None)
     proxy = Proxy(tmp_path_factory.mktemp("sites"), ca, "sites", targets)
@@ -632,8 +607,6 @@ def test_http_request_is_recorded_completely(sites, backends):
         "status": 200,
         "request_body": stored(sites, b"question"),
         "response_body": stored(sites, b"hello"),
-        "request_trailers": None,
-        "response_trailers": None,
         "error": None,
     }
 
@@ -675,30 +648,47 @@ def test_certificate_without_a_name_has_the_address_the_client_used(sites):
         assert sock.getpeercert()["subjectAltName"] == (("IP Address", SECURE[0]),)
 
 
-def test_http2_with_trailers_in_both_directions(sites, backends):
-    with sites.connect_tls(H2, alpn=["h2"]) as sock:
+@pytest.mark.parametrize("offers", [["h2"], ["grpc-exp", "h2"]])
+@pytest.mark.parametrize("mode", ["sites", "registry"])
+def test_client_that_speaks_only_http2_is_refused(request, backends, mode, offers):
+    proxy = request.getfixturevalue(mode)
+    destination, name = (BOTH, "docs.example.com") if mode == "sites" else (INDEX, "localhost")
+    with proxy.connect(destination) as sock:
         port = port_of(sock)
-        assert sock.selected_alpn_protocol() == "h2"
-        side = H2Side(sock, client=True)
-        pseudo = [(":method", "POST"), (":scheme", "https"), (":authority", "docs.example.com")]
-        side.conn.send_headers(1, [*pseudo, (":path", "/one")])
-        side.conn.send_data(1, b"question")
-        side.conn.send_headers(1, [("x-up", "hidden-up")], end_stream=True)
-        side.flush()
-        _, headers, body, trailers = side.message()
-        assert (headers["x-path"], body, trailers) == ("/one", b"answer", {"x-down": "hidden-down"})
-        side.conn.send_headers(3, [*pseudo, (":path", "/two")], end_stream=True)
-        side.flush()
-        assert side.message()[1]["x-path"] == "/two"
-    assert b"hidden-up" in backends[H2].peers[-1].received
+        with pytest.raises(ssl.SSLError, match="alert no application protocol"):
+            proxy.client_context(offers).wrap_socket(sock, server_hostname=name)
+    events = proxy.events(port)
+    assert data(events, "tls.hello") == {"sni": name, "alpn_offers": offers}
+    assert data(events, "conn.refused") == {"reason": "only_http2"}
+    assert names(events)[-3:] == ["conn.refused", "tls.client", "conn.close"]
+    if mode == "sites":
+        until(lambda: backends[BOTH].peers[-1].sock.fileno() == -1)
+        assert backends[BOTH].peers[-1].hello == b""  # the site has not even seen a handshake
+
+
+def test_client_that_also_speaks_http1_gets_it_and_so_does_the_site(sites, backends):
+    with sites.connect_tls(BOTH, alpn=["h2", "http/1.1"]) as sock:
+        port = port_of(sock)
+        assert sock.selected_alpn_protocol() == "http/1.1"
+        assert ask(sock, path="/both").status == 200
+        peer = backends[BOTH].peer(b"/both")
+        assert peer.sock.selected_alpn_protocol() == "http/1.1"
+        assert parse_client_hello(peer.hello).alpn_protocols == [b"http/1.1"]
     events = sites.events(port)
-    first, second = (e["data"] for e in events if e["event"] == "http.end")
-    assert first["request_trailers"] == [["x-up", "hidden-up"]]
-    assert first["response_trailers"] == [["x-down", "hidden-down"]]
-    assert first["request_body"] == stored(sites, b"question")
-    assert (second["request_trailers"], second["response_trailers"]) == (None, None)
-    urls = [e["data"]["url"] for e in events if e["event"] == "http.request"]
-    assert urls == ["https://docs.example.com/one", "https://docs.example.com/two"]
+    assert data(events, "tls.hello")["alpn_offers"] == ["h2", "http/1.1"]
+    assert data(events, "http.request")["http_version"] == "HTTP/1.1"
+
+
+def test_http2_without_tls_is_raw_tcp(sites):
+    settings = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+    sent = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + settings
+    with sites.connect(ECHO) as sock:
+        port = port_of(sock)
+        sock.sendall(sent)
+        assert drain_until(sock, settings) == sent
+    events = sites.events(port)
+    assert "http.request" not in names(events)
+    assert data(events, "tcp.end")["client_body"] == stored(sites, sent)
 
 
 def test_large_bodies_are_streamed(sites, backends):
@@ -867,36 +857,13 @@ def settle(proxy: Proxy) -> None:
         assert ask(sock).status == 200
 
 
-def received_over_http1(proxy: Proxy, sock: socket.socket, paths: list[str], backend: Backend | None) -> bytes:
+def last_answer(proxy: Proxy, sock: socket.socket, paths: list[str], backend: Backend | None) -> bytes:
     for path in paths[:-1]:
         assert ask(sock, path=path).status == 200
         until(lambda: backend.peers[-1].sock.fileno() == -1)
         settle(proxy)
     sock.sendall(f"GET {paths[-1]} HTTP/1.1\r\nHost: docs.example.com\r\n\r\n".encode())
     return drain(sock)
-
-
-def received_over_http2(proxy: Proxy, sock: socket.socket, paths: list[str], backend: Backend | None) -> bytes:
-    """The bytes of the last answer, and what they say once the compressed headers are decoded."""
-    side = H2Side(sock, client=True)
-    raw, decoded = b"", []
-    for number, path in enumerate(paths):
-        if number:
-            until(lambda: backend.peers[-1].sock.fileno() == -1)
-            settle(proxy)
-        pseudo = [(":method", "GET"), (":scheme", "https"), (":authority", "docs.example.com"), (":path", path)]
-        side.conn.send_headers(2 * number + 1, pseudo, end_stream=True)
-        side.flush()
-        raw, decoded, ended = b"", [], False
-        while not ended:
-            piece = sock.recv(65536)
-            assert piece
-            raw += piece
-            for event in side.conn.receive_data(piece):
-                decoded.append(str(getattr(event, "headers", "")))
-                ended |= isinstance(event, h2.events.StreamEnded | h2.events.StreamReset)
-            side.flush()
-    return raw + "".join(decoded).encode()
 
 
 def assert_shows_nothing(received: bytes, backend_port: int) -> None:
@@ -908,32 +875,26 @@ CONNECT, CUT, SILENT, GARBAGE = ["/closing", "/x"], ["/cut"], ["/nothing"], ["/g
 
 
 @pytest.mark.parametrize(
-    "destination,version,paths,page,recorded",
+    "destination,paths,page,recorded",
     [
         # a backend that is down: over plain HTTP the connection is closed before anything is asked
-        (DOWN, 1, ["/x"], False, None),
-        (SECURE_DOWN, 1, ["/x"], False, None),
-        (SECURE_DOWN, 2, ["/x"], False, None),
+        (DOWN, ["/x"], False, None),
+        (SECURE_DOWN, ["/x"], False, None),
         # one that dies between two requests
-        (DYING, 1, CONNECT, True, "Connect call failed ('127.0.0.1', {port})"),
-        (SECURE_DYING, 1, CONNECT, True, "Connect call failed ('127.0.0.1', {port})"),
-        (H2_DYING, 2, CONNECT, True, "Connect call failed ('127.0.0.1', {port})"),
+        (DYING, CONNECT, True, "Connect call failed ('127.0.0.1', {port})"),
+        (SECURE_DYING, CONNECT, True, "Connect call failed ('127.0.0.1', {port})"),
         # one that dies before and in the middle of a reply
-        (WEB, 1, SILENT, True, "server closed connection"),
-        (SECURE, 1, SILENT, True, "server closed connection"),
-        (H2, 2, SILENT, True, "peer closed connection"),
-        (WEB, 1, CUT, False, "peer closed connection"),
-        (SECURE, 1, CUT, False, "peer closed connection"),
-        (H2, 2, CUT, False, "peer closed connection"),
+        (WEB, SILENT, True, "server closed connection"),
+        (SECURE, SILENT, True, "server closed connection"),
+        (WEB, CUT, False, "peer closed connection"),
+        (SECURE, CUT, False, "peer closed connection"),
         # one that sends invalid HTTP, or no TLS
-        (WEB, 1, GARBAGE, True, "Cannot parse HTTP response"),
-        (SECURE, 1, GARBAGE, True, "Cannot parse HTTP response"),
-        (H2, 2, GARBAGE, True, "HTTP/2 protocol error"),
-        (NOT_TLS, 1, ["/x"], True, "does not speak TLS"),
-        (NOT_TLS, 2, ["/x"], True, "does not speak TLS"),
+        (WEB, GARBAGE, True, "Cannot parse HTTP response"),
+        (SECURE, GARBAGE, True, "Cannot parse HTTP response"),
+        (NOT_TLS, ["/x"], True, "does not speak TLS"),
     ],
 )
-def test_failing_backend_shows_nothing(sites, backends, destination, version, paths, page, recorded):
+def test_failing_backend_shows_nothing(sites, backends, destination, paths, page, recorded):
     backend = backends.get(destination)
     sock = sites.connect(destination)
     port = port_of(sock)
@@ -941,10 +902,10 @@ def test_failing_backend_shows_nothing(sites, backends, destination, version, pa
         stack.push(sock)
         try:
             if destination[1] == 443:
-                context = sites.client_context(["h2"] if version == 2 else ["http/1.1"])
+                context = sites.client_context(["http/1.1"])
                 sock = stack.enter_context(context.wrap_socket(sock, server_hostname="docs.example.com"))
                 assert b"mitmproxy" not in sock.getpeercert(binary_form=True).lower()
-            received = (received_over_http2 if version == 2 else received_over_http1)(sites, sock, paths, backend)
+            received = last_answer(sites, sock, paths, backend)
         except (ConnectionError, ssl.SSLEOFError):
             received = b""
     events = sites.events(port)
@@ -979,30 +940,6 @@ def test_refused_request_shows_nothing(sites, backends, destination, content, re
     assert recorded in str([e["data"] for e in events if e["event"] in ("http.end", "proxy.log")])
 
 
-@pytest.mark.parametrize(
-    "frame,recorded",
-    [
-        (INVALID_FRAME, "protocol error"),
-        (b"\x00\x00\x01\x01\x05\x00\x00\x00\x01\x82", "Header block missing"),  # only ":method: GET"
-    ],
-)
-def test_http2_error_shows_nothing(sites, frame, recorded):
-    with sites.connect_tls(H2, alpn=["h2"]) as sock:
-        port = port_of(sock)
-        H2Side(sock, client=True)
-        sock.sendall(frame)
-        received = drain(sock)
-    goaways = []
-    while received:
-        length = int.from_bytes(received[:3])
-        if received[3] == 7:
-            goaways.append(received[9 : 9 + length])
-        received = received[9 + length :]
-    assert goaways and all(len(content) == 8 for content in goaways)  # stream and code, no debug data
-    messages = [e["data"]["message"] for e in sites.events(port) if e["event"] == "proxy.log"]
-    assert any(recorded in message for message in messages)
-
-
 @pytest.mark.parametrize("sender", ["client", "server"])
 def test_unreadable_websocket_frame_shows_nothing(sites, sender):
     with sites.connect(WEB) as sock:
@@ -1015,7 +952,14 @@ def test_unreadable_websocket_frame_shows_nothing(sites, sender):
     assert end["reason"]
 
 
-OWN_METHODS = {"_is_ahead", "_client_is_gone", "_made_progress", "waiting"}  # in engine.py, not in mitmproxy
+OWN_METHODS = {
+    "_is_ahead",
+    "_client_is_gone",
+    "_made_progress",
+    "_watch",
+    "_close_all",
+    "refuse",
+}  # in engine.py, not in mitmproxy
 
 
 def test_the_engine_is_the_one_we_changed():
@@ -1029,41 +973,32 @@ def test_the_engine_is_the_one_we_changed():
             "format_error(",
             "MITMPROXY",
             " Http1Server(",
-            " Http2Server(",
-            " Http2Client(",
+            " Http1Client(",
             " WebsocketConnection(",
             " ProxyConnectionHandler(",
             ".drain_writers(",
-            ".stream_buffers",
             ".recv_buffer",
         )
     }
     assert found == {
-        # who writes a page for a client. HTTP/3 is off, and UDP does not reach us
+        # who writes a page for a client. HTTP/2 and HTTP/3 are off
         "make_error_response(": {"layers/http/_http1.py": 3},
         "format_error(": {"layers/http/_base.py": 1, "layers/http/_http1.py": 1}
         | {"layers/http/_http2.py": 1, "layers/http/_http3.py": 1},
         "MITMPROXY": {"layers/http/_http1.py": 1, "layers/http/_http2.py": 1, "layers/http/_http3.py": 1},
         # who creates what we replace
         " Http1Server(": {"layers/http/__init__.py": 1, "layers/http/_http1.py": 1},
-        " Http2Server(": {"layers/http/__init__.py": 1, "layers/http/_http2.py": 1},
-        " Http2Client(": {"layers/http/__init__.py": 2, "layers/http/_http2.py": 1},
+        " Http1Client(": {"layers/http/__init__.py": 2, "layers/http/_http1.py": 1},
         " WebsocketConnection(": {"layers/websocket.py": 3},
         " ProxyConnectionHandler(": {"mode_servers.py": 2},
         # what our limits measure
         ".drain_writers(": {"server.py": 1},
-        ".stream_buffers": {"layers/http/_http_h2.py": 17},
         ".recv_buffer": {"layers/tls.py": 9},
     }
-    # who sends an error text in GOAWAY
-    assert re.findall(r"h2_conn\.close_connection\((.*)\)", sources["layers/http/_http2.py"]) == [
-        "error_code, message.encode()"
-    ]
     for ours in (
         engine.ConnectionHandler,
         engine.Http1Server,
-        engine.Http2Client,
-        engine.Http2Server,
+        engine.Http1Client,
         engine.WebsocketConnection,
         engine.ServerTls,
         engine.ClientTls,
@@ -1151,7 +1086,7 @@ def test_request_that_ends_during_the_lookup_is_recorded(failing, backends, endi
 
 
 def test_client_hello_is_recorded_before_a_site_gets_it(sites, backends):
-    names_ = ["h2", "text-of-the-agent"]
+    names_ = ["http/1.1", "text-of-the-agent"]
     with sites.connect(QUIET) as sock:
         port = port_of(sock)
         sock.sendall(client_hello("n.example.com", names_))
@@ -1247,31 +1182,26 @@ def test_number_of_connections_is_limited(failing):
             assert ask(sock).status == 200
 
 
-def open_streams(sock: socket.socket, number: int, path: str, content: bytes = b"") -> H2Side:
-    """Requests that are not complete, all in one piece."""
-    side = H2Side(sock, client=True)
-    pseudo = [(":method", "POST"), (":scheme", "https"), (":authority", "x"), (":path", path)]
-    for n in range(number):
-        side.conn.send_headers(2 * n + 1, pseudo)
-        if content:
-            side.conn.send_data(2 * n + 1, content)
-    side.flush()
-    return side
-
-
-def test_many_bodies_at_once_do_not_use_up_the_descriptors(failing):
-    proxy = failing["150 descriptors"]
+def test_bodies_in_progress_take_no_descriptors(failing):
+    proxy, number = failing["110 descriptors"], 40  # each connection takes two, one to the client and one to the site
     with contextlib.ExitStack() as stack:
-        socks = [stack.enter_context(proxy.connect_tls(H2, alpn=["h2"])) for _ in range(3)]
-        for sock in socks:
-            open_streams(sock, 100, "/unfinished", b"x")
+        for _ in range(number):
+            sock = stack.enter_context(proxy.connect(WEB))
+            sock.sendall(b"POST /unfinished HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nx")
         bodies = proxy.run_dir / "net-bodies"
-        until(lambda: len(list(bodies.iterdir())) == 300 or proxy.process.poll() is not None)
+        until(lambda: len(list(bodies.iterdir())) == number or proxy.process.poll() is not None)
         assert proxy.process.poll() is None, proxy.stderr()
-        # A hundred requests that came together cost one search, or a few if they came in several pieces.
-        assert (proxy.run_dir / "searches").stat().st_size < 60
     assert proxy.stop() == 0
     proxy.check_log()
+
+
+def test_what_came_with_one_read_costs_one_lookup(failing):
+    proxy = failing["counted lookups"]
+    with proxy.connect(WEB) as sock:
+        port = port_of(sock)
+        assert ask(sock, "POST", body=b"in one piece with the head").status == 200
+    proxy.events(port)
+    assert (proxy.run_dir / "lookups").read_text() == ".."  # the first when the connection was accepted
 
 
 @pytest.mark.parametrize("destination", [WEB, SECURE])
@@ -1290,6 +1220,103 @@ def test_head_that_never_ends_is_refused_and_recorded(sites, backends, destinati
 def test_large_head_passes(sites):
     with sites.connect(WEB) as sock:
         assert ask(sock, headers=[f"X-{n}: {'a' * 8000}" for n in range(25)]).status == 200
+
+
+@pytest.mark.parametrize("mode", ["sites", "registry"])
+@pytest.mark.parametrize("what", ENDLESS)
+def test_answer_that_never_ends_is_refused_and_recorded(request, backends, registry_backends, mode, what):
+    proxy, path, page = request.getfixturevalue(mode), f"/simple/endless-{what}/", b""
+    if mode == "sites":
+        sock, name, backend = proxy.connect(WEB), "docs.example.com", backends[WEB]
+    else:
+        sock, name, backend = proxy.connect_tls(INDEX, "localhost"), "localhost", registry_backends[INDEX]
+    with sock:
+        port = port_of(sock)
+        # An answer that comes before the end of the request is a case of its own. Registries get no bodies.
+        early = what == "data-after-the-answer" and mode == "sites"
+        lines = [f"{'POST' if early else 'GET'} {path} HTTP/1.1", f"Host: {name}", "", ""]
+        if early:
+            lines.insert(2, "Content-Length: 9")
+        sock.sendall("\r\n".join(lines).encode())
+        peer = backend.peer(path.encode())
+        until(lambda: peer.sock.fileno() == -1)
+        if "line" in what and "trailer" not in what:
+            page = drain(sock)
+    assert peer.sent < BIG // 2  # most of it is in the buffers of the kernel
+    events = proxy.events(port)
+    if page:
+        assert page.startswith(b"HTTP/1.1 502 Bad Gateway\r\n") and page.endswith(
+            b"<h1>502 Bad Gateway</h1></body></html>\n"
+        )
+        assert_shows_nothing(page, backend.port)
+    reasons = str([e["data"].get("error") or e["data"].get("message") for e in events])
+    single = what in ("interim-answers", "data-after-the-answer") and not early  # mitmproxy itself refuses the rest
+    assert ("Unexpected data from server" if single else "more than 262144 bytes that are not an answer") in reasons
+    assert max(len(json.dumps(event)) for event in events) < 100_000
+
+
+def test_error_that_quotes_a_lot_is_cut(sites):
+    """Three texts that mitmproxy makes from what it cannot read."""
+    found = []
+    for destination, content, name in (
+        (WEB, b"GET /malformed HTTP/1.1\r\nHost: x\r\n\r\n", "http.end"),
+        (WEB, b"GET /unfinished HTTP/1.1\r\nHost: x\r\n\r\n", "http.end"),
+        (SECURE, b"\x16\x03\x01\x20\x00\x01\x00\x1f\xfc" + b"\xff" * 0x1FFC, "tls.client"),
+    ):
+        with sites.connect(destination) as sock:
+            port = port_of(sock)
+            sock.sendall(content)
+            drain(sock)
+        found.append(data(sites.events(port), name))
+    beginnings = ("Cannot parse HTTP response", "unexpected server response", "Cannot parse ClientHello")
+    for event, beginning in zip(found, beginnings, strict=True):
+        assert event["error"].startswith(beginning)
+        assert (len(event["error"]), event["truncated"]) == (8192, True)
+
+
+# The log does not say that a connection has closed before it has
+
+
+def test_connections_to_a_flooding_site_are_closed_with_that_of_the_client(sites, backends):
+    ports = []
+    for _ in range(12):
+        with sites.connect(FLOODING) as sock:
+            ports.append(port_of(sock))
+            sock.sendall(b"\x00go")
+            received = 0
+            while received < 1_000_000:
+                received += len(sock.recv(65536))
+    for port in ports:
+        sites.events(port)
+    until(lambda: all(peer.sock.fileno() == -1 for peer in backends[FLOODING].peers))
+    assert max(peer.sent for peer in backends[FLOODING].peers) < BIG
+
+
+def test_connection_counts_as_closed_only_after_the_site_has_got_everything(failing, backends):
+    proxy = failing["disconnects on a signal"]
+    with proxy.connect(HOLDING) as sock:
+        port = port_of(sock)
+        flood(sock)
+        proxy.process.send_signal(signal.SIGUSR1)
+        passed = data(proxy.events(port, "tcp.end"), "tcp.end")["client_body"]["bytes"]
+        settle(proxy)
+        assert "conn.close" not in names(proxy.events(port, "tcp.end"))
+        peer = backends[HOLDING].peers[-1]
+        peer.more.release()
+        proxy.events(port)
+    until(lambda: peer.sock.fileno() == -1)
+    assert len(peer.received) == passed
+
+
+def test_site_that_takes_nothing_is_given_up(failing):
+    proxy = failing["idle"]
+    sock = proxy.connect(HOLDING)
+    port = port_of(sock)
+    flood(sock)
+    reset(sock)
+    events = proxy.events(port)
+    assert names(events)[-2:] == ["tcp.end", "conn.close"]
+    assert proxy.stop() == 0
 
 
 def test_flood_behind_an_unanswered_request(sites, backends):
@@ -1351,29 +1378,6 @@ def test_site_cannot_switch_compression_on(sites):
     assert ["Sec-WebSocket-Extensions", "permessage-deflate"] in data(events, "http.response")["headers"]
     assert "ws.message" not in names(events)
     assert (data(events, "ws.end")["code"], data(events, "ws.end")["closed_by"]) == (1002, "client")
-
-
-def test_slow_reader_over_http2_holds_the_site_back_and_gets_everything(failing, backends):
-    size = BIG // 4
-    with failing["limits"].connect_tls(H2, alpn=["h2"]) as sock:
-        port = port_of(sock)
-        side = H2Side(sock, client=True)
-        pseudo = [(":method", "GET"), (":scheme", "https"), (":authority", "x"), (":path", "/big")]
-        side.conn.send_headers(1, pseudo, end_stream=True)
-        side.flush()
-        peer = backends[H2].peer(b"'/big'")
-        time.sleep(0.3)
-        assert peer.sent < size - 1_000_000  # the client has not allowed more than 65,535 bytes
-        received, ended = 0, False
-        while not ended:
-            for event in side.conn.receive_data(sock.recv(1 << 18)):
-                if isinstance(event, h2.events.DataReceived):
-                    received += len(event.data)
-                    side.conn.acknowledge_received_data(event.flow_controlled_length, 1)
-                ended |= isinstance(event, h2.events.StreamEnded)
-            side.flush()
-    assert received == size
-    assert data(failing["limits"].events(port), "http.end")["response_body"]["bytes"] == size
 
 
 def flood(sock: socket.socket) -> int:
@@ -1702,7 +1706,7 @@ def registry_backends(upstream_ca) -> dict[tuple[str, int], Backend]:
 
 
 @pytest.fixture(scope="module")
-def registry(tmp_path_factory, ca, upstream_ca, registry_backends, failing) -> Iterator[Proxy]:
+def registry(tmp_path_factory, ca, upstream_ca, registry_backends) -> Iterator[Proxy]:
     # "localhost" has an IPv6 address too, often first. The firewall allows a registry only IPv4, so the proxy must not
     # try it: this one takes a connection and never answers.
     silent = [socket.create_server(("::1", b.port), family=socket.AF_INET6) for b in registry_backends.values()]
@@ -1913,15 +1917,15 @@ entry.SandboxMaster = Master
     "slow lookup, proxy ends": SLOW_LOOKUP,
     "slow lookup, flood": SLOW_LOOKUP,
     "slow lookup, reset": SLOW_LOOKUP,
-    "limits": "addon.HANDSHAKE_SECONDS = 1\nfrom eval_sandbox.proxy import engine\n"
-    "engine.MAX_MESSAGE, engine.MAX_WAITING = 100_000, 200_000",
+    "limits": "addon.HANDSHAKE_SECONDS = 1\nfrom eval_sandbox.proxy import engine\nengine.MAX_MESSAGE = 100_000",
     "three connections": "addon.AGENT_CONNECTION_CAP = 3",
-    "150 descriptors": """
-import resource
-resource.setrlimit(resource.RLIMIT_NOFILE, (150, 150))
+    "disconnects on a signal": "import signal\n"
+    "signal.signal(signal.SIGUSR1, lambda *_: [addon.disconnect(client) for client in list(addon.client_reads)])",
+    "110 descriptors": "import resource; resource.setrlimit(resource.RLIMIT_NOFILE, (110, 110))",
+    "counted lookups": """
 search = addon.alookup
 async def alookup(*args):
-    with open(os.environ["RUN_DIR"] + "/searches", "a") as f: f.write(".")
+    with open(os.environ["RUN_DIR"] + "/lookups", "a") as f: f.write(".")
     return await search(*args)
 addon.alookup = alookup
 """,
@@ -2132,9 +2136,11 @@ def test_request_in_a_lookup_is_recorded_before_the_end_of_its_connection(sandbo
         await sandbox.client_connected(flow.client_conn)
         addon.client_reads[flow.client_conn] = 1
         await asyncio.gather(sandbox.requestheaders(flow), sandbox.client_disconnected(flow.client_conn))
+        assert names(sandbox.events) == ["conn.open", "http.request", "http.end"]
+        sandbox.client_closed(flow.client_conn)
+        assert names(sandbox.events)[3:] == ["conn.close"]
 
     asyncio.run(leave())
-    assert names(sandbox.events) == ["conn.open", "http.request", "http.end", "conn.close"]
 
 
 def test_hooks_after_the_end_of_a_connection(sandbox):
@@ -2152,9 +2158,7 @@ def test_hooks_after_the_end_of_a_connection(sandbox):
         await sandbox.requestheaders(request)
         assert request.error.msg == request.error.KILLED_MESSAGE
         sandbox.error(request)
-        request.request.trailers = http.Headers(x="1")
         await sandbox.request(request)
-        assert request.request.trailers is None  # or mitmproxy would send them
         sandbox.responseheaders(answer)
         assert answer.error.msg == answer.error.KILLED_MESSAGE
         sandbox.tcp_start(raw)

@@ -62,6 +62,12 @@ class Owner:
 NOBODY = Owner(None, ())
 
 
+def all_of(owners: Iterable[Owner]) -> Owner:
+    """For something that more than one lookup was made for: every process found."""
+    pids = tuple(sorted({pid for owner in owners for pid in owner.pids}))
+    return Owner(pids[0] if len(pids) == 1 else None, pids)
+
+
 def lookup(proto: str, src: Address, dst: Address, timeout: float = 0.05) -> Owner:
     """The agent process that owns the socket. Never raises: every failure gives `Owner(None, ())`."""
     try:

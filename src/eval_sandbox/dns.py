@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from eval_sandbox.events import EventWriter
-from eval_sandbox.portowner import ANY, MAX_LOOKUPS, NOBODY, Address, Lookup, Owner, alookup_many, encode4
+from eval_sandbox.portowner import ANY, MAX_LOOKUPS, NOBODY, Address, Lookup, Owner, all_of, alookup_many, encode4
 from eval_sandbox.proxy.guard import guarded
 from eval_sandbox.system import notify_ready
 
@@ -471,7 +471,7 @@ class Server:
                     if frame:
                         packet = bytes(frame[2:]) if complete else bytes(frame)
                         reply = answer(packet, self.table, self.ttl) if complete else CUT_SHORT
-                        self._record("tcp", conn, server_ip, _all_of(owners), received, packet, reply)
+                        self._record("tcp", conn, server_ip, all_of(owners), received, packet, reply)
                 if not complete:
                     return
                 if reply.response is not None:
@@ -534,11 +534,6 @@ class Server:
         }
         self.log.emit("dns.query", data, ts=ts, pid=owner.pid, pids=owner.pids, conn=conn)
         self.queries += 1
-
-
-def _all_of(owners: list[Owner]) -> Owner:
-    pids = tuple(sorted({pid for owner in owners for pid in owner.pids}))
-    return Owner(pids[0] if len(pids) == 1 else None, pids)
 
 
 def _base64(raw: bytes) -> dict[str, str]:

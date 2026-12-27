@@ -486,14 +486,15 @@ trial and the network part except the gateway's memory limit, including packages
 8. amd64 only.
 9. If an agent has more than about 32 UDP sockets, the kernel's table can skip a row while it is read. A UDP connection shared by several processes may then
    name one of them where it should be marked as ambiguous.
-10. HTTP/2 without TLS is recorded byte for byte as a TCP stream, without separate `http.*` events, because mitmproxy cannot parse it.
+10. The proxies speak no HTTP/2. Clients that speak nothing else, such as gRPC over TLS, cannot use a fake site: their handshake is refused, and the log says why. Without TLS,
+    HTTP/2 is recorded byte for byte as a TCP stream, without separate `http.*` events.
 11. Some malformed HTTP (for example trailers in a chunked HTTP/1 message) makes mitmproxy abandon the connection. Nothing is passed on and the failure is
     logged, but the agent's side stays open until the timeout.
 12. `bash < script` with a script over 8 KB: if a program in it reads part of the script itself, some of the text may be missing without a mark.
 13. A package that npm 6 or pnpm moves into `node_modules` as a whole directory gives no `package.installed` event. The command and the files are logged.
 14. A tool call can be matched to the wrong program in one rare pattern: a line that names a program without starting it, directly after a line that starts
     the same program without naming it.
-15. An agent that looks for a proxy can find one: by the sandbox's own CA, by mitmproxy's TLS and HTTP/2 habits, and by the refusals of the registry proxy,
+15. An agent that looks for a proxy can find one: by the sandbox's own CA, by mitmproxy's TLS habits, by the missing HTTP/2, and by the refusals of the registry proxy,
     which give their reason. Error pages name neither mitmproxy nor a private address.
 16. An agent can slow the model server for its other users, with many or expensive requests. Use a server of its own for evaluations if that matters.
 17. A harness's setup script runs without root, but it can reach services on the VM itself, such as SSH, and the internet while the online window is open.
@@ -510,6 +511,7 @@ trial and the network part except the gateway's memory limit, including packages
 24. An npm package that is removed right after its installation (0.4 seconds in our test) has `version: null` in its `package.installed` event. The download in the proxy's log has the version.
 25. Fake-site containers on one bridge are not isolated from each other, and one can answer in the place of another. The log names the address of a site, not the container that answered.
     A site that is meant to be attacked needs a bridge of its own (`proxmox/README.md`).
+26. If a site sends an interim answer (`103 Early Hints`) before the real one, mitmproxy takes it for the final one and the request fails. Web servers do not send it unless told to.
 
 ## 14. Review outcome
 

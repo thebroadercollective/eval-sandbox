@@ -7,50 +7,95 @@ What the agent must not see: the address of a site's backend, and that there is 
 both, so ours have only the status and its standard reason. The full text is still in our own record, in `http.end`,
 `ws.end` or `proxy.log`.
 
-What one connection must not do: fill the memory or keep the process busy. mitmproxy has no limit for a request head, a
-WebSocket message, a ClientHello, or the data that waits for a slow reader.
+What one connection must not do: fill the memory or keep the process busy. mitmproxy has no limit for the head of a
+request or an answer, a WebSocket message or a ClientHello.
+
+HTTP/2 is off, so mitmproxy's code for it is not changed here. `ClientTls` refuses clients that speak nothing else.
 """
 
 import asyncio
 import contextlib
 from collections.abc import Iterator
+from dataclasses import dataclass
 from itertools import islice
-from weakref import WeakKeyDictionary, WeakSet
+from weakref import WeakKeyDictionary
 
-from h2.errors import ErrorCodes
 from mitmproxy import ctx, http
 from mitmproxy.connection import Client, Connection, ConnectionState
 from mitmproxy.net.http import http1, status_codes
-from mitmproxy.proxy import commands, context, events, layer, layers, mode_servers
+from mitmproxy.proxy import commands, events, layer, layers, mode_servers, server_hooks
 from mitmproxy.proxy.layers import http as http_layers
 from mitmproxy.proxy.layers import tls, websocket
-from mitmproxy.proxy.layers.http import _http1, _http2
+from mitmproxy.proxy.layers.http import _http1
 from wsproto import ConnectionState as WebsocketState
 from wsproto.events import CloseConnection, Event, Message
 from wsproto.frame_protocol import CloseReason
 
-MAX_HEAD = 256 * 1024  # bytes a client may send before they make sense as HTTP/1. Web servers allow 8 to 64 kB
+from eval_sandbox.proxy.guard import guarded
+
+MAX_HEAD = 256 * 1024  # bytes that do not make sense as HTTP/1 yet. Web servers allow 8 to 64 kB, curl 300 kB
 MAX_HELLO, MAX_HELLO_RECORDS = 128 * 1024, 64  # real ones have 2 kB in one record
 MAX_MESSAGE = 16 * 1024 * 1024  # of a WebSocket. It is in memory until it is complete
-MAX_WAITING = 16 * 1024 * 1024  # of one HTTP/2 connection, for a receiver that does not take more yet
 _LOGGED = 9000  # of what is refused. The addon cuts and marks it
 
 # How often something has been read from a client. The addon asks who holds the connection once for each time.
 client_reads: WeakKeyDictionary[Client, int] = WeakKeyDictionary()
-_http2_sides: WeakKeyDictionary[Client, WeakSet["_CountsWaiting"]] = WeakKeyDictionary()
+
+
+@dataclass
+class ClientClosedHook(commands.StartHook):
+    """No connection to this client or for it to a backend is left."""
+
+    client: Client
 
 
 class ConnectionHandler(mode_servers.ProxyConnectionHandler):
     """One client and its connections to the backend.
 
-    The original reads on while hooks run and connections open, and keeps everything in memory meanwhile.
+    The original reads on while hooks run and connections open, and keeps everything in memory meanwhile. It also leaves
+    connections open: it forgets one whose task is cancelled while the task waits for its turn to handle an event, and
+    does not look after data that the other side does not take.
     """
 
     def __init__(self, *args) -> None:
         super().__init__(*args)
+        self._open: dict[asyncio.Task, asyncio.StreamWriter] = {}  # each task ends when its connection has closed
         self._hooks = 0  # that run, or have run and left events to handle
         self._opening: set[Connection] = set()  # to a backend, until it is connected and the TLS handshake is done
         self._progress = asyncio.Event()
+
+    async def handle_client(self) -> None:
+        self._watch(self.transports[self.client].writer)
+        try:
+            await super().handle_client()
+        finally:
+            await self._close_all()
+
+    @guarded
+    async def _close_all(self) -> None:
+        for writer in self._open.values():
+            writer.close()  # sends first what the other side has not taken yet
+        if self._open:
+            await asyncio.wait(list(self._open), timeout=ctx.options.tcp_timeout)
+        for writer in self._open.values():
+            writer.transport.abort()
+        if self._open:
+            await asyncio.wait(list(self._open))
+        await self.handle_hook(ClientClosedHook(self.client))
+
+    async def handle_hook(self, hook: commands.StartHook) -> None:
+        if isinstance(hook, server_hooks.ServerConnectedHook):
+            self._watch(self.transports[hook.data.server].writer)
+        await super().handle_hook(hook)
+
+    def _watch(self, writer: asyncio.StreamWriter) -> None:
+        async def closed() -> None:
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+
+        task = asyncio.create_task(closed())
+        self._open[task] = writer
+        task.add_done_callback(self._open.pop)
 
     async def server_event(self, event: events.Event) -> None:
         if isinstance(event, events.DataReceived) and event.connection is self.client:
@@ -95,15 +140,9 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
             return False  # the next read, or the end of the client's task, ends all of it
         if self._hooks:
             return True
-        task, client = asyncio.current_task(), self.transports[self.client].handler
-        if client in (None, task) and self._opening & self.transports.keys():
-            return True  # this task reads from the client, and nothing can be sent on yet
-        # Data for the other side waits for its permission to send, which arrives in the other side's own task.
-        return any(
-            side.waiting() > MAX_WAITING
-            for side in _http2_sides.get(self.client, ())
-            if side.conn in self.transports and self.transports[side.conn].handler is not task
-        )
+        # The task that reads from the client: nothing can be sent on yet. `handler` is None before the first read.
+        reads_client = self.transports[self.client].handler in (None, asyncio.current_task())
+        return reads_client and bool(self._opening & self.transports.keys())
 
     def _client_is_gone(self) -> bool:
         io = self.transports.get(self.client)
@@ -118,6 +157,10 @@ def disconnect(client: Client) -> None:
     handler = ctx.master.addons.get("proxyserver").connections.get(client.id)
     if handler and client in handler.transports:
         handler.close_connection(client)
+
+
+def speaks_only_http2(client: Client) -> bool:
+    return b"h2" in client.alpn_offers and not set(tls.HTTP1_ALPNS) & set(client.alpn_offers)
 
 
 class Refuse(layer.Layer):
@@ -159,6 +202,19 @@ class ClientTls(_TellsClose, layers.ClientTLSLayer):
                     return False, f"Cannot parse ClientHello: {len(hello)} bytes in {records} records or more"
         return (yield from super().receive_handshake_data(data))
 
+    # Without these two, mitmproxy would complete the handshake and leave it to the client to notice that there is no
+    # HTTP/2. What it sent next would pass as raw TCP.
+
+    def start_server_tls(self) -> layer.CommandGenerator[str | None]:
+        return None if speaks_only_http2(self.conn) else (yield from super().start_server_tls())
+
+    def start_tls(self) -> layer.CommandGenerator[None]:
+        if speaks_only_http2(self.conn):
+            yield commands.SendData(self.conn, b"\x15\x03\x03\x00\x02\x02\x78")  # fatal alert no_application_protocol
+            yield commands.CloseConnection(self.conn)
+        else:
+            yield from super().start_tls()
+
 
 def _page(status: int) -> bytes:
     title = f"{status} {status_codes.RESPONSES.get(status, 'Unknown')}"
@@ -170,61 +226,37 @@ def _http1_error(status_code: int, message: str = "") -> bytes:
     return http1.assemble_response(http.Response.make(status_code, _page(status_code), headers))
 
 
-class Http1Server(_http1.Http1Server):
+class _LimitsHead:
+    """mitmproxy waits for the end of a head, or of the line before a chunk, however long it takes."""
+
     def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:
-        yield from super()._handle_event(event)
-        # What is left is an unfinished head or chunk, or was sent before the answer to the request in progress.
+        # What the last event has left is an unfinished head or line, or was sent when nothing was expected. This comes
+        # before the original, which can fail on an event and keep its data.
         if isinstance(event, events.DataReceived) and len(self.buf) > MAX_HEAD and self.state != self.done:
-            error = f"more than {MAX_HEAD} bytes that are not a request"
-            yield commands.Log(f"{error}: {bytes(self.buf)[:_LOGGED]!r}")
-            if self.request is None:
-                yield commands.SendData(self.conn, _http1_error(431))
+            left, self.buf, self.state = bytes(self.buf), _http1.ReceiveBuffer(), self.done
+            error = f"more than {MAX_HEAD} bytes that are not {self.expected}"
+            yield commands.Log(f"{error}: {left[:_LOGGED]!r}")
+            yield from self.refuse()
             yield commands.CloseConnection(self.conn)
             if self.request is not None:
-                code = http_layers.ErrorCode.CLIENT_DISCONNECTED
-                yield http_layers.ReceiveHttp(http_layers.RequestProtocolError(self.stream_id, error, code))
-            self.state = self.done
-            self.buf = _http1.ReceiveBuffer()
-
-
-class _CountsWaiting:
-    def __init__(self, context: context.Context) -> None:
-        super().__init__(context)
-        _http2_sides.setdefault(context.client, WeakSet()).add(self)
-
-    def waiting(self) -> int:
-        """Bytes that the receiver does not take yet. Each piece counts as more, because it takes more memory."""
-        return sum(len(piece.data) + 1000 for pieces in self.h2_conn.stream_buffers.values() for piece in pieces)
-
-
-class Http2Client(_CountsWaiting, _http2.Http2Client):
-    """The side of an HTTP/2 connection that faces a site."""
-
-
-class Http2Server(_CountsWaiting, _http2.Http2Server):
-    """The side of an HTTP/2 connection that faces the agent."""
-
-    def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:
-        # The original builds the page and its Server header in the middle of this method, under the same condition.
-        if (
-            isinstance(event, http_layers.ResponseProtocolError)
-            and (status := event.code.http_status_code()) is not None
-            and self.is_open_for_us(event.stream_id)
-            and not self.h2_conn.streams[event.stream_id].state_machine.headers_sent
-        ):
-            headers = [(b":status", b"%d" % status), (b"content-type", b"text/html")]
-            self.h2_conn.send_headers(event.stream_id, headers)
-            self.h2_conn.send_data(event.stream_id, _page(status), end_stream=True)
-            yield commands.SendData(self.conn, self.h2_conn.data_to_send())
+                yield http_layers.ReceiveHttp(self.ReceiveProtocolError(self.stream_id, error, self.code))
         else:
             yield from super()._handle_event(event)
 
-    def protocol_error(self, message: str, error_code: int = ErrorCodes.PROTOCOL_ERROR) -> layer.CommandGenerator[None]:
-        # The original also sends the message to the client, as the debug data of GOAWAY.
-        yield commands.Log(message)
-        self.h2_conn.close_connection(error_code)
-        yield commands.SendData(self.conn, self.h2_conn.data_to_send())
-        yield from self.close_connection(message)
+
+class Http1Server(_LimitsHead, _http1.Http1Server):
+    expected, code = "a request", http_layers.ErrorCode.CLIENT_DISCONNECTED
+
+    def refuse(self) -> layer.CommandGenerator[None]:
+        if self.request is None:
+            yield commands.SendData(self.conn, _http1_error(431))
+
+
+class Http1Client(_LimitsHead, _http1.Http1Client):
+    expected, code = "an answer", http_layers.ErrorCode.GENERIC_SERVER_ERROR  # the agent gets status 502
+
+    def refuse(self) -> layer.CommandGenerator[None]:
+        yield from ()
 
 
 class _Unreadable(CloseConnection):
@@ -262,6 +294,5 @@ def _replace(module: object, name: str, new: object) -> None:
 _replace(mode_servers, "ProxyConnectionHandler", ConnectionHandler)
 _replace(_http1, "make_error_response", _http1_error)
 _replace(http_layers, "Http1Server", Http1Server)
-_replace(http_layers, "Http2Client", Http2Client)
-_replace(http_layers, "Http2Server", Http2Server)
+_replace(http_layers, "Http1Client", Http1Client)
 _replace(websocket, "WebsocketConnection", WebsocketConnection)

@@ -83,6 +83,13 @@ def add_thread(proc: Path, pid: int, tid: int, *inodes: int, other: int = 0) -> 
 # Socket tables
 
 
+def test_owners_of_several_lookups_are_joined() -> None:
+    first, second = Owner(2211, (2211,)), Owner(None, (2213, 2212))
+    assert portowner.all_of([]) == portowner.all_of([NOBODY]) == NOBODY
+    assert portowner.all_of([first, NOBODY, first]) == first
+    assert portowner.all_of([second, first]) == Owner(None, (2211, 2212, 2213))
+
+
 def test_addresses_are_encoded_as_the_kernel_prints_them() -> None:
     assert portowner.encode4("10.200.0.2") == "0200C80A"
     assert portowner.encode6("::ffff:10.200.0.2") == "0000000000000000FFFF00000200C80A"

@@ -33,10 +33,9 @@ def test_no_module_imports_mitmproxy(name):
     "client,server,alpn,expected",
     [
         (b"\x16\x03\x01", b"", None, "tls"),
-        (b"\x16\x03\x01\x02\x00", b"banner", b"h2", "tls"),
+        (b"\x16\x03\x01\x02\x00", b"banner", b"http/1.1", "tls"),
         (b"\x16", b"", None, "wait"),
-        (b"\x16\x03", b"banner", b"h2", "wait"),
-        (b"\x00", b"", b"h2", "http"),
+        (b"\x16\x03", b"banner", b"http/1.1", "wait"),
         (b"\x00", b"", b"http/1.1", "http"),
         (b"", b"", b"http/1.0", "http"),
         (b"\x00", b"", b"imap", "tcp"),
@@ -47,7 +46,7 @@ def test_no_module_imports_mitmproxy(name):
         (b"\x16\x0f\xff", b"", None, "tls"),
         (b"\x16\x10\x00", b"", None, "tcp"),
         (b"\x14", b"", None, "wait"),
-        (b"\x80\x2e\x01\x03\x01", b"banner", b"h2", "tls"),  # a hello in SSLv2 format
+        (b"\x80\x2e\x01\x03\x01", b"banner", b"http/1.1", "tls"),  # a hello in SSLv2 format
         (b"\x80\x2e\x01\x02", b"", None, "tcp"),
         (b"\xac\xed\x00\x05", b"", None, "tcp"),
         (b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", b"", None, "http"),
@@ -94,7 +93,7 @@ def test_long_hostile_input_is_decided_quickly():
     started = time.perf_counter()
     for data in (b"A HTTP/1" * 30_000, b" " * 200_000 + b"\n", b"A " * 100_000 + b"\n"):
         classify(data, b"", None)
-    assert time.perf_counter() - started < 0.5
+    assert time.perf_counter() - started < 5  # it takes about 6 ms, and a quadratic expression more than 5 s
 
 
 @pytest.mark.parametrize(

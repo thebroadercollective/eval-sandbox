@@ -16,8 +16,7 @@ class BodySink:
     def feed(self, chunk: bytes) -> bytes:
         """Return the chunk unchanged, after it has been written, so that it is on record before it is forwarded.
 
-        The file is open only meanwhile: a few HTTP/2 connections can have more bodies in progress than a process may
-        have files.
+        The file is open only meanwhile, so that bodies in progress take no descriptors.
         """
         if not chunk:
             return b""

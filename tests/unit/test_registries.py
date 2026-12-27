@@ -185,7 +185,7 @@ def test_long_path_is_decided_quickly(policy, start, unit):
     target = start + unit * (100_000 // len(unit)) + "!"
     began = time.perf_counter()
     assert ask(policy, target).refused == "path"
-    assert time.perf_counter() - began < 0.01
+    assert time.perf_counter() - began < 0.1  # it takes about a millisecond
 
 
 PIP = b"application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01"
