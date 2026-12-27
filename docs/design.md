@@ -507,8 +507,8 @@ trial and the network part except the gateway's memory limit, including packages
 20. Debuggers and tracers (`gdb`, `strace`, LeakSanitizer) do not work for the agent: with `ptrace` it could falsify the logged arguments of its programs.
 21. `renameat2` with `RENAME_WHITEOUT` leaves an empty special file under the old name, which the log does not mention.
 22. A burst of more than about 2,000 new connections or first DNS queries per second is refused by the firewall. The counters hold the number, the log only five of these refusals per second.
-23. If a fake site is switched off, the log has the connection, its process and the error, but not the name in the agent's TLS greeting, because nothing was read from the agent. The DNS
-    query shows the name.
+23. If a fake site is switched off or does not answer within 10 seconds, the log has the connection, its process and the error, but not what the agent wanted from the site: neither the name in its TLS
+    greeting nor a URL, because the proxy calls the site before it reads from the agent. The DNS query shows the name. Nothing of it reached the site.
 24. An npm package that is removed right after its installation (0.4 seconds in our test) has `version: null` in its `package.installed` event. The download in the proxy's log has the version.
 25. Fake-site containers on one bridge are not isolated from each other, and one can answer in the place of another. The log names the address of a site, not the container that answered.
     A site that is meant to be attacked needs a bridge of its own (`proxmox/README.md`).

@@ -952,6 +952,7 @@ def test_unreadable_websocket_frame_shows_nothing(sites, sender):
     assert end["reason"]
 
 
+# in engine.py, not in mitmproxy
 OWN_METHODS = {
     "_is_ahead",
     "_client_is_gone",
@@ -959,7 +960,9 @@ OWN_METHODS = {
     "_watch",
     "_close_all",
     "refuse",
-}  # in engine.py, not in mitmproxy
+    "_open_within",
+    "_opened",
+}
 
 
 def test_the_engine_is_the_one_we_changed():
@@ -1163,6 +1166,73 @@ def test_tls_handshake_has_a_deadline(failing):
         assert ask(established).status == 200  # it is older, and the deadline is only for the handshake
     events = proxy.events(port)
     assert "no TLS session after 1 s" in data(events, "proxy.log")["message"]
+
+
+@pytest.fixture
+def unanswered() -> Iterator[int]:
+    """The port of an address that does not answer: its queue is full, so the kernel drops every further attempt."""
+    with socket.create_server(("127.0.0.1", 0), backlog=1) as listener, contextlib.ExitStack() as stack:
+        while True:
+            sock = stack.enter_context(socket.socket())
+            sock.settimeout(0.2)
+            try:
+                sock.connect(listener.getsockname())
+            except TimeoutError:
+                break
+        yield listener.getsockname()[1]
+
+
+IMPATIENT = "from eval_sandbox.proxy import engine\nengine.CONNECT_SECONDS = engine.BACKEND_TLS_SECONDS = 0.5"
+
+
+def test_site_that_does_not_answer_looks_like_one_that_refuses(tmp_path, ca, unanswered):
+    targets = {WEB: ("127.0.0.1", unanswered, None), DOWN: ("127.0.0.1", free_port(), None)}
+    proxy, found = Proxy(tmp_path, ca, "sites", targets, sabotage=IMPATIENT), []
+    try:
+        for destination in targets:
+            with proxy.connect(destination) as sock:
+                port = port_of(sock)
+                with contextlib.suppress(ConnectionError):
+                    sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                found.append((drain(sock), proxy.events(port)))
+        assert proxy.stop() == 0
+    finally:
+        proxy.process.kill()
+    (answer_1, events), (answer_2, refused) = found
+    assert answer_1 == answer_2 and names(events) == names(refused)
+    assert data(events, "conn.backend")["error"] == "no answer from the backend after 0.5 s"
+    assert events[0]["pid"] == 80
+
+
+def test_registry_that_does_not_answer(tmp_path, ca, upstream_ca, backends, unanswered):
+    """Not when it is called, and the second one not in the TLS handshake."""
+    targets = {
+        INDEX: ("localhost", unanswered, "pypi-index"),
+        FILES: ("localhost", backends[QUIET].port, "pypi-index"),
+    }
+    trusted, found = upstream_ca / "mitmproxy-ca-cert.pem", []
+    proxy = Proxy(tmp_path, ca, "registry", targets, sabotage=IMPATIENT, trusted=trusted)
+    try:
+        for destination in targets:
+            with proxy.connect_tls(destination, "localhost") as sock:
+                port = port_of(sock)
+                assert ask(sock, path="/simple/six/", host="localhost").status == 502
+            found.append(proxy.events(port))
+        assert proxy.stop() == 0
+    finally:
+        proxy.process.kill()
+    reason = "no answer from the backend after 0.5 s"
+    assert data(found[0], "conn.backend")["error"] == reason
+    assert reason in data(found[0], "http.end")["error"]
+    messages = [e["data"]["message"] for e in found[1] if e["event"] == "proxy.log"]
+    assert "no TLS session with the backend after 0.5 s" in messages
+    assert data(found[1], "tls.server")["error"] and data(found[1], "http.end")["error"]
+
+
+def test_backend_cannot_keep_an_agent_waiting_for_long():
+    assert engine.CONNECT_SECONDS == 10
+    assert engine.CONNECT_SECONDS + addon.HANDSHAKE_SECONDS <= 40  # a site: the second covers both handshakes
+    assert engine.BACKEND_TLS_SECONDS < addon.HANDSHAKE_SECONDS
 
 
 def test_number_of_connections_is_limited(failing):

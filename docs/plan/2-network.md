@@ -561,7 +561,9 @@ network of the whole run:
 
 | Limit | Value | What happens |
 |---|---|---|
-| TLS handshake, both sides together | 30 s | `proxy.log`, connection closed |
+| connecting to a site or registry, with the search for its address | 10 s | as if it had refused: reason in `conn.backend`, and in `http.end` if there is a request; the agent's connection is closed, or it gets status 502 |
+| TLS handshake with a site or registry | 20 s | `proxy.log`, `tls.server` and `http.end` with an error, status 502 for the agent |
+| TLS handshake of the agent; for a site this includes the one above | 30 s | `proxy.log`, connection closed |
 | client that has reset | at once | connection closed; mitmproxy would wait for the site |
 | ClientHello | 128 kB, 64 records | `tls.client` with the error, connection closed |
 | data of a client that is no request yet: an unfinished head or chunk line, or sent before the current answer | 256 kB, noticed with the next read | `proxy.log` with its start, status 431 if no request is open, connection closed |
@@ -1063,6 +1065,7 @@ Backends are small servers in the test; the registry tests use a TLS server with
 | Failure | subprocess: an exception in a hook, in a stream function and in `emit` each give status 70 and close the port; SIGTERM gives status 0 and complete records |
 | Process | a connection that passes to another process between and within requests, raw TCP pieces and WebSocket messages; a client or the proxy ending during a lookup |
 | Limits | each row of the table in 6.3, for sites and for registries; 40 bodies at once with 110 descriptors; error texts that quote much |
+| Backends that do not answer | one whose queue is full, as site and as registry; a registry that is silent in the TLS handshake |
 | Ends | after 12 floods the site has seen 12 ends; `conn.close` comes only after the site has taken everything |
 | Structure | every public method of the addon is wrapped; live options equal the table in 5.2; an SNI and headers with invalid bytes do not end the process |
 

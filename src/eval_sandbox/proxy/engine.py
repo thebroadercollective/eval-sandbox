@@ -8,7 +8,7 @@ both, so ours have only the status and its standard reason. The full text is sti
 `ws.end` or `proxy.log`.
 
 What one connection must not do: fill the memory or keep the process busy. mitmproxy has no limit for the head of a
-request or an answer, a WebSocket message or a ClientHello.
+request or an answer, a WebSocket message or a ClientHello, and none for the time a backend takes to answer at first.
 
 HTTP/2 is off, so mitmproxy's code for it is not changed here. `ClientTls` refuses clients that speak nothing else.
 """
@@ -36,6 +36,8 @@ from eval_sandbox.proxy.guard import guarded
 MAX_HEAD = 256 * 1024  # bytes that do not make sense as HTTP/1 yet. Web servers allow 8 to 64 kB, curl 300 kB
 MAX_HELLO, MAX_HELLO_RECORDS = 128 * 1024, 64  # real ones have 2 kB in one record
 MAX_MESSAGE = 16 * 1024 * 1024  # of a WebSocket. It is in memory until it is complete
+CONNECT_SECONDS = 10  # for a backend, with the search for its address. The kernel would try for two minutes
+BACKEND_TLS_SECONDS = 20  # less than HANDSHAKE_SECONDS in addon.py, so that the log names the side that is to blame
 _LOGGED = 9000  # of what is refused. The addon cuts and marks it
 
 # How often something has been read from a client. The addon asks who holds the connection once for each time.
@@ -61,7 +63,8 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
         super().__init__(*args)
         self._open: dict[asyncio.Task, asyncio.StreamWriter] = {}  # each task ends when its connection has closed
         self._hooks = 0  # that run, or have run and left events to handle
-        self._opening: set[Connection] = set()  # to a backend, until it is connected and the TLS handshake is done
+        # To a backend, until it is connected, and again until the TLS handshake is done. The timer gives up.
+        self._opening: dict[Connection, asyncio.TimerHandle] = {}
         self._progress = asyncio.Event()
 
     async def handle_client(self) -> None:
@@ -73,6 +76,8 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
 
     @guarded
     async def _close_all(self) -> None:
+        for connection in list(self._opening):
+            self._opened(connection)
         for writer in self._open.values():
             writer.close()  # sends first what the other side has not taken yet
         if self._open:
@@ -108,20 +113,34 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
                 await asyncio.sleep(0)
             self.client.state = ConnectionState.CLOSED
         elif isinstance(event, events.OpenConnectionCompleted):
-            self._opening.discard(event.command.connection)
+            self._opened(event.command.connection)
         await super().server_event(event)
         self._made_progress()
 
+    def _open_within(self, seconds: float, connection: Connection, wanted: str) -> None:
+        def give_up() -> None:
+            reason = f"no {wanted} the backend after {seconds} s"
+            if connection.connected:
+                self.log(reason)  # mitmproxy gives only "connection closed" then, but this reason before
+            if io := self.transports.get(connection):
+                io.handler.cancel(reason)
+
+        self._opening[connection] = asyncio.get_running_loop().call_later(seconds, give_up)
+
+    def _opened(self, connection: Connection) -> None:
+        if timer := self._opening.pop(connection, None):
+            timer.cancel()
+
     async def open_connection(self, command: commands.OpenConnection) -> None:
-        self._opening.add(command.connection)
+        self._open_within(CONNECT_SECONDS, command.connection, "answer from")
         await super().open_connection(command)
 
     async def hook_task(self, hook: commands.StartHook) -> None:
         self._hooks += 1
         if isinstance(hook, tls.TlsStartServerHook):
-            self._opening.add(hook.data.conn)
+            self._open_within(BACKEND_TLS_SECONDS, hook.data.conn, "TLS session with")
         elif isinstance(hook, tls.TlsEstablishedServerHook | tls.TlsFailedServerHook):
-            self._opening.discard(hook.data.conn)
+            self._opened(hook.data.conn)
         try:
             await super().hook_task(hook)
         finally:
@@ -142,7 +161,7 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
             return True
         # The task that reads from the client: nothing can be sent on yet. `handler` is None before the first read.
         reads_client = self.transports[self.client].handler in (None, asyncio.current_task())
-        return reads_client and bool(self._opening & self.transports.keys())
+        return reads_client and bool(self._opening.keys() & self.transports.keys())
 
     def _client_is_gone(self) -> bool:
         io = self.transports.get(self.client)
