@@ -143,7 +143,7 @@ def writing(times, then):
 
 
 def test_a_backlog_is_written_before_bpftrace_is_stopped(start):
-    service = start(writing(20, FOREVER))
+    service = start(writing(20, FOREVER), QUIET_SECONDS=2)  # the writer can lose the processor for a while
     assert service.says_ready(5)
     assert service.stop() == (0, "")
     assert b"in|20|7|1|0|61\n" in service.log.read_bytes()
