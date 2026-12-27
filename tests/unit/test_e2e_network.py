@@ -30,6 +30,8 @@ from eval_sandbox.events import EventWriter
 from eval_sandbox.proxy import engine
 from tests.e2e import assertions
 from tests.e2e.assertions import Missing, Run
+from tests.e2e.stub_llm import StubServer
+from tests.unit.llm.gateway_thread import GatewayThread, endpoint
 
 with warnings.catch_warnings():  # tests/e2e/conftest.py explains its marks to pytest, but only when it is in use
     warnings.simplefilter("ignore", pytest.PytestUnknownMarkWarning)
@@ -50,7 +52,7 @@ SCRIPTS = {
 
 
 def test_the_programs_for_the_vm_can_be_read() -> None:
-    assert len(SCRIPTS) == 23
+    assert len(SCRIPTS) == 27
     for name, text in SCRIPTS.items():
         if "import " in text:
             compile(text, name, "exec")
@@ -294,6 +296,45 @@ def test_a_transfer_that_somebody_holds_back_is_noticed(box: network.Sandbox, tm
     assert "/down is logged as" in problems(lambda: network.slow_transfer_problems(incomplete, said))
 
 
+def test_a_raw_upload_must_be_logged_under_both_senders(box: network.Sandbox, tmp_path: Path) -> None:
+    half = 1 << 20
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        port = sock.getsockname()[1]
+    with subprocess.Popen([sys.executable, "-c", network.SINK, "127.0.0.1", str(port), str(half)]) as server:
+        try:
+            wait_for_port(port)
+            _, said = box.agent_python(network.UPLOAD, "127.0.0.1", port, half)
+        finally:
+            server.terminate()
+    first, second = (line["pid"] for line in said)
+    assert first != second
+
+    def logs(owners: list[list[int]], **body) -> dict[str, list]:
+        sizes, offset = [half // 2] * 4, 0
+        events = [("conn.open", {}, {"pid": first, "conn": "c"})]
+        for size, pids in zip(sizes, owners, strict=True):
+            envelope = {"pid": pids[0] if len(pids) == 1 else None, "pids": pids, "conn": "c"}
+            events.append(("tcp.data", {"from": "client", "offset": offset, "bytes": size}, envelope))
+            offset += size
+        body = {"bytes": 2 * half, "sha256": said[1]["expected"], "complete": True} | body
+        return {"net": [*events, ("tcp.end", {"client_body": body}, {"conn": "c"})]}
+
+    def judge(events: dict[str, list], said: list[dict] = said) -> str:
+        return problems(lambda: network.upload_problems(write_run(tmp_path / "upload", events), said, half))
+
+    right = [[first], [first], [second], [second]]
+    assert judge(logs(right)) == ""
+    assert f"2 of 4 pieces name [{first}], sent by {second}" in judge(logs([[first]] * 4))
+    assert "1 of 4 pieces name []" in judge(logs([*right[:3], []]))
+    assert "record of the bytes" in judge(logs(right, sha256="0"))
+    assert "record of the bytes" in judge(logs(right, complete=False))
+    for n in range(1, 5):
+        events = logs(right)["net"]
+        assert "do not follow" in judge({"net": events[:n] + events[n + 1 :]})
+    assert "no tcp.end" in judge({"net": logs(right)["net"][:-1]})
+    assert "did not get what was sent" in judge(logs(right), [said[0], said[1] | {"answer": "0"}])
+
+
 def slow_logs(folder: Path, complete: bool = True) -> Run:
     whole = "".join(network.PIECES).encode()
     body = {"sha256": hashlib.sha256(whole).hexdigest(), "complete": complete}
@@ -515,6 +556,129 @@ def test_the_largest_message_fills_a_datagram_and_is_answered() -> None:
     assert len(message) == 65_507 == len(big.data) + big.padding and error is None
     reply = dns.answer(message, dns.Table.from_records({"*.example.org": network.DOCS}), 60)
     assert reply.data["trailing"] == big.padding and reply.data["answers"] == [network.DOCS]
+
+
+# --- the gateway at its limits ----------------------------------------------------------------------------------------
+
+SMALL = {  # a load that is over quickly. The limits of the gateway below are as small
+    "host": "127.0.0.1",
+    "alone": 0.3,
+    "together": 1.2,
+    "body": 200_000,
+    "queued": 20_001,
+    "part": 60_000,
+    "connections": {"lists": (1, 0.1), "objects": (1, 0.1), "small": (1, 0.1)}
+    | {"ordinary": (1, 0.1), "waiting": (2, 0.5), "unfinished": (8, 0.5)},
+}
+
+
+@pytest.fixture(scope="module")
+def load_and_log(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict, list[dict]]:
+    """What the program says after it has met the real gateway, and the directory with the gateway's log."""
+    folder = tmp_path_factory.mktemp("greedy")
+    (folder / "meta.json").write_text(json.dumps({"run": "test-run"}))
+    scenario = SOURCE.parent / "harness/verify.json"
+    with (
+        StubServer([scenario], models=("stub-a",)) as stub,
+        GatewayThread(folder / "run", endpoint(stub.url, "stub-a"), max_body=200_000, max_held=400_000) as gateway,
+    ):
+        load = json.dumps(network.AT_THE_LIMITS | SMALL | {"port": gateway.port})
+        argv = [sys.executable, "-c", network.GREEDY, load]
+        env = {"EVAL_MODEL": "stub-a"}
+        done = subprocess.run(argv, env=env, cwd=folder, capture_output=True, text=True, timeout=60)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert (folder / "load-ended").exists()
+    last, *lines = map(json.loads, done.stdout.splitlines())
+    return folder / "run" / "llm.jsonl", last, lines
+
+
+def test_whoever_is_refused_must_be_in_the_log(load_and_log, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path, last, lines = load_and_log
+    monkeypatch.setattr(network, "AT_THE_LIMITS", network.AT_THE_LIMITS | SMALL)
+    events = [
+        (event["event"], event["data"], {"conn": event["conn"]}) for event in map(json.loads, path.open()) if event
+    ]
+    # The gateway closes such a connection without a reply. Here there are not enough connections for that.
+    cut = {"exchange_id": "x", "rule": "busy", "message": "llm-gateway: 256 connections are in use", "http": None}
+    events.append(("llm.denied", cut, {"conn": "tcp:10.200.0.2:1>10.200.0.1:8100#1"}))
+    lines = [{"kind": "waiting", "port": 1, "status": None, "id": None, "left": False}, *lines]
+
+    def judge(changed: list | None = None, last: dict = last, lines: list[dict] = lines) -> str:
+        run = write_run(tmp_path, {"llm": events if changed is None else changed})
+        return problems(lambda: network.refusal_problems(run, last, lines))
+
+    assert judge() == ""
+    assert {400, 529, None} <= {line["status"] for line in lines}
+    denied = [n for n, (event, *_) in enumerate(events) if event == "llm.denied"]
+    assert len(denied) > 10
+    for n in (denied[0], denied[len(denied) // 2]):
+        assert "1 of" in judge(events[:n] + events[n + 1 :])
+    assert "limit on connections" in judge(events[:-1])
+    for message, name in (("too many large", "bodies in memory"), ("must be a boolean", "check of a large body")):
+        assert name in judge([event for event in events if message not in event[1].get("message", "")])
+    assert "no llm.denied" in judge([])
+    assert "not every kind" in judge(lines=[line for line in lines if line["kind"] != "objects"])
+    assert "an ordinary request" in judge(last={"answered_after": 25})
+    assert "an ordinary request" in judge(lines=[*lines, lines[-1] | {"status": None, "port": None}])
+
+
+@pytest.fixture
+def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]:
+    """The files of a service with process 77, and the program that reads them."""
+    group, process, tools = tmp_path / "group", tmp_path / "77", tmp_path / "tools"
+    for folder in (group, process, tools):
+        folder.mkdir()
+    (tools / "systemctl").write_text("#!/bin/sh\n[ $3 = MainPID ] && echo 77 || echo /group\n")
+    (tools / "systemctl").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools), prepend=":")
+    numbers = {"max": 2 << 30, "current": 900 << 20, "peak": 1000 << 20}
+    for name, number in numbers.items():
+        (group / f"memory.{name}").write_text(f"{number}\n")
+    (group / "memory.stat").write_text(f"anon 1\nactive_file {100 << 20}\ninactive_file {200 << 20}\n")
+    (group / "memory.events").write_text("low 0\nmax 3\noom 0\noom_kill 0\n")
+    (process / "status").write_text("Name:\tpython\nVmHWM:\t  700000 kB\n")
+    script = network.MEMORY.replace('"/sys/fs/cgroup"', f'"{tmp_path}"').replace("/proc/", f"{tmp_path}/")
+    return tmp_path, script
+
+
+def test_cached_files_do_not_count_as_used(service: tuple[Path, str], box: network.Sandbox) -> None:
+    folder, script = service
+    talk = box.begin(box.agent_python, script, "eval-gateway", folder / "ended")
+    time.sleep(0.4)
+    assert not talk.done()
+    (folder / "ended").touch()
+    _, [found] = talk.result()
+    assert found["whole"] and found["pid"] == found["pid_after"] == "77"
+    assert {used for _, used in found["samples"]} == {600 << 20}
+    assert (found["peak"], found["resident"], found["limit"]) == (1000 << 20, 700_000 << 10, 2 << 30)
+    assert found["events"]["max"] == 3
+
+
+def test_a_service_that_ends_is_reported(service: tuple[Path, str], box: network.Sandbox) -> None:
+    folder, script = service
+    talk = box.begin(box.agent_python, script, "eval-gateway", folder / "ended")
+    time.sleep(0.4)
+    (folder / "group" / "memory.stat").unlink()
+    _, [found] = talk.result()
+    assert not found["whole"] and found["samples"]
+    assert "until the end" in problems(lambda: network.memory_problems(found))
+
+
+def test_memory_must_stay_below_the_limit() -> None:
+    fine = {"pid": "7", "pid_after": "7", "limit": 2 << 30, "whole": True, "resident": 1500 << 20, "peak": 2 << 30}
+    fine |= {"events": {"max": 9, "oom": 0, "oom_kill": 0}, "samples": [[0, 40 << 20], [1, 1400 << 20], [2, 90 << 20]]}
+
+    def judge(**changed) -> str:
+        return problems(lambda: network.memory_problems(fine | changed))
+
+    assert judge() == ""
+    assert "1800 of 2048 MiB" in judge(resident=1800 << 20)
+    assert "1900 of 2048 MiB" in judge(samples=[[0, 40 << 20], [1, 1900 << 20]])
+    assert "has ended, it had 1400 of 2048" in judge(pid_after="0")
+    assert "out of memory" in judge(events={"oom": 1, "oom_kill": 0})
+    assert "did not reach" in judge(resident=300 << 20, samples=[[0, 40 << 20], [1, 90 << 20]])
+    assert "until the end" in judge(whole=False)
+    assert judge(samples=[]) and judge(resident=None)
 
 
 # --- whose connection it is -------------------------------------------------------------------------------------------
@@ -782,7 +946,7 @@ def test_every_installed_package_must_be_in_both_logs(tmp_path: Path, account: d
 
     def judge(changed: dict | None = None, account: dict = account) -> str:
         run = write_run(tmp_path / "run", good | (changed or {}))
-        return problems(lambda: network.install_problems(run, account, pids))
+        return problems(lambda: network.fetch_problems(run, account, pids) + network.installed_problems(run, account))
 
     assert judge() == ""
     for src, events in good.items():

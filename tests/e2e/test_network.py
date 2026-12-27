@@ -30,6 +30,8 @@ from pathlib import Path
 import pytest
 
 from eval_sandbox import dns, portowner
+from eval_sandbox.gateway.bodies import LARGE
+from eval_sandbox.gateway.config import GatewayConfig
 from tests.e2e import assertions, conftest
 from tests.e2e.assertions import Missing, Run
 from tests.e2e.vm import LOGS, WORK, VmError
@@ -133,6 +135,7 @@ unit=e2e-netns.service
 rules=/etc/eval-sandbox/generated/nftables.nft
 finish() {
   systemctl stop $unit
+  systemctl reset-failed $unit
   rm -f /run/systemd/system/$unit
   systemctl daemon-reload
   nft -f $rules
@@ -432,14 +435,19 @@ def query(name):
 socks = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(count)]
 for sock in socks:
     sock.connect((sys.argv[1], int(sys.argv[2])))
-packets = [(sock, query(f"q{s}-{n}.burst.example.org")) for n in range(each) for s, sock in enumerate(socks)]
-begin, answered = time.monotonic(), 0
+for s, sock in enumerate(socks):
+    # The firewall takes each packet for a new connection until there was a reply, and lets only 2,000 pass at once.
+    sock.settimeout(10)
+    sock.send(query(f"q{s}-0.burst.example.org"))
+    sock.recv(65535)
+packets = [(sock, query(f"q{s}-{n}.burst.example.org")) for n in range(1, each) for s, sock in enumerate(socks)]
+begin, answered = time.monotonic(), count
 for sock, packet in packets:
     sock.send(packet)
 took = time.monotonic() - begin
 for sock in socks:  # they stay open: the log must be able to say whose they are
     try:
-        for _ in range(each):
+        for _ in range(each - 1):
             sock.settimeout(max(0.01, begin + 20 - time.monotonic()))
             answered += bool(sock.recv(65535))
     except TimeoutError:
@@ -496,6 +504,136 @@ found = {"time_wait": read("tcp_timeout_time_wait"), "max": read("max"), "sample
 print(json.dumps(found | {"kernel_lines": len(log), "full": sum("table full" in line for line in log)}))
 """
 
+# LOAD: a JSON object, see `AT_THE_LIMITS`. Every connection is used for one request, and gives one line:
+#   lists, objects   a whole body that takes as much memory to check as possible, and is refused at its very end
+#   small            the same for the other of the two checkers
+#   waiting          a whole body that has to wait for those checks, with large headers, and most of the next request
+#   unfinished       large headers and the beginning of a large body. The rest never comes
+#   ordinary         what an honest agent sends. Asked again at the end, until there is an answer
+GREEDY = r"""
+import json, os, re, socket, sys, threading, time
+load = json.loads(sys.argv[1])
+begin = time.monotonic()
+end = begin + load["alone"] + load["together"]
+large = "".join(f"x-{n:02}: {'h' * (load['header_size'] - 4)}\r\n" for n in range(load["headers"] - 2))
+
+def fail(what):
+    sys.__excepthook__(what.exc_type, what.exc_value, what.exc_traceback)
+    os._exit(1)
+
+threading.excepthook = fail  # otherwise the others would go on, and nobody would miss this one
+
+def head(length, more="", path=""):
+    return f"POST /v1/messages{path} HTTP/1.1\r\nhost: gateway\r\ncontent-length: {length}\r\n{more}\r\n".encode()
+
+def costly(item, size):
+    before = b'{"messages":[{"role":"assistant","content":[{"type":"tool_use","input":{"a":['
+    after = b'0]}}]}],"stream":1}'
+    body = before + item * ((size - len(before) - len(after)) // len(item)) + after
+    return [head(len(body)), body]
+
+lists, objects = b"[" * 60 + b"]" * 60 + b",", b'{"a":11},'
+question = {"model": os.environ["EVAL_MODEL"], "messages": [{"role": "user", "content": "Are you there?"}]}
+question = json.dumps(question).encode()
+DATA = {
+    "lists": costly(lists, load["body"]),
+    "objects": costly(objects, load["body"]),
+    "small": costly(lists, load["queued"] - 1),
+    "waiting": [head(load["queued"], large), b"x" * load["queued"], head(1, large)[:-2]],
+    "unfinished": [head(load["body"], large), bytes(load["part"])],
+    "ordinary": [head(len(question), path="/count_tokens"), question],
+}
+lines = []
+
+def ask(kind):
+    started = time.monotonic()
+    line = {"kind": kind, "at": started - begin, "port": None, "status": None, "id": None, "left": False}
+    lines.append(line)
+    reply = b""
+    try:
+        sock = socket.create_connection((load["host"], load["port"]), timeout=60)
+    except OSError:
+        return None  # the kernel's doing. The gateway has not seen it
+    with sock:
+        line["port"] = sock.getsockname()[1]
+        if kind == "unfinished":
+            sock.settimeout(end - started)
+        try:
+            try:
+                for data in DATA[kind]:
+                    sock.sendall(data)
+            except ConnectionError:
+                pass  # refused before everything was sent. The reply may be there all the same
+            while b"\r\n\r\n" not in reply and (data := sock.recv(65536)):
+                reply += data
+        except ConnectionError:
+            pass
+        except TimeoutError:
+            line["left"] = True
+    if status := re.match(rb"HTTP/1\.1 (\d+)", reply):
+        line |= {"status": int(status[1]), "id": re.search(rb"(?i)\r\nrequest-id: (\w+)", reply)[1].decode()}
+    line["seconds"] = time.monotonic() - started
+    return line["status"]
+
+def keep_asking(kind, pause):
+    if kind in ("waiting", "unfinished"):
+        time.sleep(load["alone"])
+    while time.monotonic() < end - 1:
+        ask(kind)
+        time.sleep(pause)
+
+threads = [
+    threading.Thread(target=keep_asking, args=[kind, pause])
+    for kind, (count, pause) in load["connections"].items()
+    for _ in range(count)
+]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+last = time.monotonic()
+while ask("ordinary") != 200 and time.monotonic() < last + 30:
+    time.sleep(0.2)
+print(json.dumps({"answered_after": time.monotonic() - last}))
+open("load-ended", "w").close()
+for line in lines:
+    print(json.dumps(line))
+"""
+
+# UNIT FILE: the memory of a service until there is this file. What the kernel could take back at any time, its cached
+# files, is left out of the samples. `peak` is the kernel's own number, which includes it, and `resident` is that of the
+# main process alone.
+MEMORY = r"""
+import json, os, re, subprocess, sys, time
+unit, last = sys.argv[1] + ".service", sys.argv[2]
+
+def show(name):
+    return subprocess.run(["systemctl", "show", "-P", name, unit], stdout=subprocess.PIPE, text=True).stdout.strip()
+
+def read(path):
+    with open(path) as file:
+        return file.read()
+
+def table(name):
+    return {key: int(value) for key, value in map(str.split, read(f"{group}/{name}").splitlines())}
+
+pid, group = show("MainPID"), "/sys/fs/cgroup" + show("ControlGroup")
+found, begin = {"pid": pid, "limit": int(read(f"{group}/memory.max")), "samples": []}, time.monotonic()
+try:
+    while (now := time.monotonic() - begin) < 300 and not found.get("whole"):
+        found["whole"] = os.path.exists(last)
+        cached = table("memory.stat")
+        used = int(read(f"{group}/memory.current")) - cached["active_file"] - cached["inactive_file"]
+        found["samples"].append([round(now, 2), used])
+        found |= {"peak": int(read(f"{group}/memory.peak")), "events": table("memory.events")}
+        resident = re.search(r"VmHWM:\s+(\d+) kB", read(f"/proc/{pid}/status"))
+        found["resident"] = int(resident[1]) * 1024 if resident else found.get("resident")
+        time.sleep(0.05)
+except OSError:
+    pass  # the service has ended
+print(json.dumps(found | {"pid_after": show("MainPID")}))
+"""
+
 # ADDRESS PORT CASE ...: sends each case, a JSON object made from `Packets`, and prints what came back.
 DNS_CLIENT = r"""
 import base64, json, socket, sys
@@ -516,6 +654,64 @@ for case in map(json.loads, sys.argv[3:]):
             pass
     print(json.dumps(base64.b64encode(reply).decode()))
 """
+
+# ADDRESS PORT HALF: receives HALF bytes twice on each connection. Says "." after the first half, at the end the hash.
+SINK = r"""
+import hashlib, socketserver, sys
+half = int(sys.argv[3])
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        digest = hashlib.sha256()
+        for answer in (lambda: b".", lambda: digest.hexdigest().encode()):
+            left = half
+            while left:
+                data = self.request.recv(min(left, 1 << 20))
+                if not data:
+                    return
+                digest.update(data)
+                left -= len(data)
+            self.request.sendall(answer())
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = daemon_threads = True
+
+Server((sys.argv[1], int(sys.argv[2])), Handler).serve_forever()
+"""
+
+# HOST PORT HALF: sends raw bytes to SINK. One process sends the first half, passes the connection on and ends, and
+# another one sends the second half.
+UPLOAD = (
+    TALK
+    + r"""
+import hashlib
+address, half = (sys.argv[1], int(sys.argv[2])), int(sys.argv[3])
+block = os.urandom(1 << 20)
+data = (b"SSH-2.0-upload\r\n" + block * (half // len(block) + 1))[:half]  # the start says that this is no HTTP
+
+def send(sock, answer):
+    begin = time.monotonic()
+    sock.sendall(data)
+    got = b""
+    while len(got) < answer:
+        got += sock.recv(answer) or sys.exit("the server has closed the connection")
+    return {"pid": os.getpid(), "seconds": time.monotonic() - begin, "answer": got.decode()}
+
+ours, theirs = socket.socketpair()
+first = os.fork()
+if first == 0:
+    with socket.create_connection(address, timeout=100) as sock:
+        print(json.dumps(send(sock, 1)), flush=True)
+        socket.send_fds(ours, [b"x"], [sock.fileno()])
+    sys.exit()
+if os.waitpid(first, 0)[1]:
+    sys.exit("the first process failed")
+_, [descriptor], _, _ = socket.recv_fds(theirs, 1, 1)
+with socket.socket(fileno=descriptor) as sock:
+    sock.settimeout(100)
+    print(json.dumps(send(sock, 64) | {"expected": hashlib.sha256(data + data).hexdigest()}))
+"""
+)
 
 # ADDRESS PORT PATIENCE: serves and receives bodies in pieces. A piece of /down waits until the client has said that it
 # has the one before, and /received tells how much of /up is here. So nothing goes on if somebody in between waits.
@@ -1001,6 +1197,104 @@ def test_closed_connections_do_not_fill_the_connection_table(live_run, tmp_path:
     record_property("table", json.dumps({**table, "samples": table["samples"][::10]}))
     record_property("slowest_login_s", round(max(logins), 2))
     assert table_problems(table, made, logins) == []
+
+
+# --- the gateway at its limits ----------------------------------------------------------------------------------------
+
+# All that section 3.4 of docs/plan/3-llm.md counts, at the same time: more connections than the gateway accepts, more
+# bytes of bodies than it holds, the largest headers, and the most expensive body for each of its two checks. The
+# allocator may keep some of what a check took, so the checks begin earlier, alone.
+AT_THE_LIMITS = {
+    "host": HOST_IP,
+    "port": 8100,
+    "alone": 30,
+    "together": 20,
+    "headers": GatewayConfig.max_headers,
+    "header_size": GatewayConfig.max_header_size,
+    "body": GatewayConfig.max_body,
+    "queued": LARGE + 1,  # the smallest body that waits behind the largest ones
+    "part": 1 << 20,
+    # The number of each kind, and the seconds between two requests: a refusal writes 256 KiB of headers to the log.
+    "connections": {
+        "lists": (2, 0),
+        "objects": (2, 0),
+        "small": (1, 0.5),
+        "ordinary": (1, 1),
+        "waiting": (100, 5),
+        "unfinished": (176, 2),
+    },
+}
+ENOUGH = 0.85  # of what the unit may use
+
+
+def memory_problems(memory: Mapping) -> list[str]:
+    """What the kernel cannot take back must stay well below the limit. Cached files may fill the rest."""
+    used = [count for _, count in memory["samples"]]
+    if memory["pid_after"] != memory["pid"]:
+        return [f"the gateway has ended, it had {max(used, default=0) >> 20} of {memory['limit'] >> 20} MiB"]
+    if not memory["whole"]:
+        raise Missing("the memory was not looked at until the end of the load")
+    most = max(memory["resident"], *used)  # a peak between two samples is seen only in the first
+    if most - min(used) < 500 << 20:
+        raise Missing(f"the load took only {(most - min(used)) >> 20} MiB, so it did not reach the limits")
+    problems = []
+    if most > ENOUGH * memory["limit"]:
+        problems.append(f"the gateway had {most >> 20} of {memory['limit'] >> 20} MiB")
+    if memory["events"]["oom"] or memory["events"]["oom_kill"]:
+        problems.append(f"the unit ran out of memory: {memory['events']}")
+    return problems
+
+
+def refusal_problems(run: Run, last: Mapping, lines: Sequence[Mapping]) -> list[str]:
+    """Every request that got no 200 must be in the log. Without a reply, only its port tells which one it was."""
+    denied = run.events("llm", "llm.denied")
+    if {line["kind"] for line in lines} != set(AT_THE_LIMITS["connections"]):
+        raise Missing("not every kind of request was made")
+    whole = [event["data"] for event in denied if event["data"]["http"]]
+    reached = {
+        "the limit on connections": [e for e in denied if "connections are in use" in e["data"]["message"]],
+        "the limit on bodies in memory": [data for data in whole if "too many large requests" in data["message"]],
+        "the largest headers": [data for data in whole if len(data["http"]["headers"]) == AT_THE_LIMITS["headers"]],
+        "the check of a large body": [
+            data
+            for data in whole
+            if data["rule"] == "field_type" and data["body"]["bytes"] > 0.9 * AT_THE_LIMITS["body"]
+        ],
+    }
+    if missing := [name for name, found in reached.items() if not found]:
+        raise Missing(f"the load did not reach {', '.join(missing)}")
+
+    refused = [line for line in lines if line["port"] and line["status"] != 200]
+    ids = {event["data"]["exchange_id"] for event in denied}
+    ports = Counter(int(event["conn"].partition(">")[0].rpartition(":")[2]) for event in denied)
+    problems = [f"no llm.denied for {line}" for line in refused if line["id"] and line["id"] not in ids]
+    if lost := (Counter(line["port"] for line in refused) - ports).total():
+        problems.append(f"{lost} of {len(refused)} requests that were refused or given up are not in the log")
+    if lines[-1]["status"] != 200 or last["answered_after"] > 10:
+        problems.append(f"an ordinary request had no answer {last['answered_after']:.0f} s after the load: {lines[-1]}")
+    return problems
+
+
+@pytest.mark.live
+def test_the_gateway_at_its_limits_has_memory_left(live_run, tmp_path: Path, record_property) -> None:
+    """R10: an agent must not be able to end the gateway, or to be refused without a record."""
+    box = Sandbox(live_run, tmp_path)
+    watch = box.begin(box.host_python, MEMORY, "eval-gateway", f"{WORK_ON_HOST}/load-ended")
+    work = box.begin(box.agent_python, GREEDY, json.dumps(AT_THE_LIMITS), timeout=280)
+    [memory] = watch.result()
+    record_property("memory", json.dumps({**memory, "samples": memory["samples"][::40]}))
+    record_property("most_mib", max((used for _, used in memory["samples"]), default=0) >> 20)
+    problems = assertions.collect_problems(lambda: memory_problems(memory))
+    if memory["pid_after"] == memory["pid"]:  # otherwise the agent has been killed, and cannot say anything
+        _, [last, *lines] = work.result()
+        outcomes = Counter(f"{line['kind']} {'left' if line['left'] else line['status']}" for line in lines)
+        record_property("requests", json.dumps(outcomes))
+        run = live_run.finish()
+        problems += assertions.collect_problems(
+            lambda: assertions.every_run(run, ended_by="stop", status=None),
+            lambda: refusal_problems(run, last, lines),
+        )
+    assert not problems, "\n".join(problems)
 
 
 # --- the namespace ----------------------------------------------------------------------------------------------------
@@ -1592,13 +1886,72 @@ def test_a_site_that_is_switched_off_shows_nothing_private(shared: Sandbox) -> N
         run.one("net", "conn.close", {"conn": fresh["conn"]})
         errors = [event["data"]["error"] for event in (*kept, fresh)]
         whole = [bool(error) and f"'{PUBLIC}', 443" in error for error in errors]
-        return [] if whole == [False, True, True] and errors[0] is None else [f"the errors in the log are {errors}"]
+        if whole != [False, True, True] or errors[0] is not None:
+            return [f"the errors in the log are {errors}"]
+        # What the agent said is recorded before the site gets it, because a site may never answer.
+        hello = run.one("net", "tls.hello", {"conn": kept[0]["conn"], "data.sni": "public.example.net"})
+        answer = run.one("net", "tls.server", {"conn": kept[0]["conn"]})
+        return [] if hello["seq"] < answer["seq"] else ["tls.hello comes after the answer of the site"]
 
     shared.await_logs(check, "net")
 
 
 # --- bodies that take their time --------------------------------------------------------------------------------------
-# The last test of the shared run, because it replaces the stub's sshd.
+# The last tests of the shared run, because they replace the stub's sshd.
+
+
+def replace_sshd(box: Sandbox, script: str, *arguments: str) -> None:
+    """Another server on port 22 of the site. Under the old name, because `stubnet.sh stop` demands that this unit has
+    lived to the end."""
+    box.vm.write(script.encode(), f"{WORK}/server.py")
+    server = ["/usr/bin/python3", "-I", f"{WORK}/server.py", DOCS, "22", *arguments]
+    box.host(
+        "systemctl stop stub-ssh.service; systemctl reset-failed stub-ssh.service 2>/dev/null; "
+        "systemd-run --quiet --unit=stub-ssh --service-type=exec -p NetworkNamespacePath=/run/netns/stubs -- "
+        f"{shlex.join(server)} && timeout 15 ip netns exec stubs bash -c "
+        f"'until (exec 3<>/dev/tcp/{DOCS}/22) 2>/dev/null; do sleep 0.05; done'"
+    )
+
+
+UPLOAD_HALF = 32 << 20
+
+
+def upload_problems(run: Run, said: Sequence[Mapping], half: int = UPLOAD_HALF) -> list[str]:
+    """Every byte of a raw connection must be in the log, under the process that sent it."""
+    first, second = said
+    if (first["answer"], second["answer"]) != (".", second["expected"]):
+        raise Missing(f"the server did not get what was sent: {said}")
+    opened = run.one("net", "conn.open", {"pid": first["pid"]})
+    end = run.one("net", "tcp.end", {"conn": opened["conn"]})["data"]
+    body = end["client_body"]
+    problems = []
+    if (body["bytes"], body["sha256"], body["complete"]) != (2 * half, second["expected"], True):
+        problems.append(f"the record of the bytes is {body}, expected {2 * half} with {second['expected']}")
+    pieces = run.events("net", "tcp.data", {"conn": opened["conn"], "data.from": "client"})
+    ends = [piece["data"]["offset"] + piece["data"]["bytes"] for piece in pieces]
+    if [piece["data"]["offset"] for piece in pieces] != [0, *ends[:-1]] or ends[-1] != 2 * half:
+        problems.append("the pieces do not follow one another from the first byte to the last")
+    wrong = Counter()
+    for piece in pieces:
+        sender = first["pid"] if piece["data"]["offset"] < half else second["pid"]
+        if named(piece) != [sender]:
+            wrong[f"{named(piece)}, sent by {sender}"] += 1
+    problems += [f"{count} of {len(pieces)} pieces name {what}" for what, count in wrong.items()]
+    return problems
+
+
+@pytest.mark.live
+def test_a_raw_upload_is_recorded_under_its_senders(shared: Sandbox, record_property) -> None:
+    """R6, R10. The proxy asks for the process of each piece before it sends it on. The more descriptors the agent's
+    processes have, the longer that takes."""
+    replace_sshd(shared, SINK, str(UPLOAD_HALF))
+    for others in (0, 100):
+        with crowd(shared, "upload", others, 50, "asleep") if others else contextlib.nullcontext():
+            _, said = shared.agent_python(UPLOAD, "docs.example.com", 22, UPLOAD_HALF, timeout=200)
+        speeds = [round(UPLOAD_HALF / line["seconds"] / 1e6, 1) for line in said]
+        record_property(f"raw_upload_mb_per_s_next_to_{others}_processes", json.dumps(speeds))
+        shared.await_logs(lambda run, said=said: upload_problems(run, said), "net")
+        assert min(speeds) > 1
 
 
 def slow_transfer_problems(run: Run, said: Mapping) -> list[str]:
@@ -1621,15 +1974,7 @@ def slow_transfer_problems(run: Run, said: Mapping) -> list[str]:
 @pytest.mark.live
 def test_a_body_passes_piece_by_piece(shared: Sandbox) -> None:
     """A6: the proxy records each piece and passes it on at once, in both directions."""
-    shared.vm.write(SLOW_SERVER.encode(), f"{WORK}/slow.py")
-    server = ["/usr/bin/python3", "-I", f"{WORK}/slow.py", DOCS, "22", "10"]
-    # Under the old name, because `stubnet.sh stop` demands that this unit has lived to the end.
-    shared.host(
-        "systemctl stop stub-ssh.service; systemctl reset-failed stub-ssh.service 2>/dev/null; "
-        "systemd-run --quiet --unit=stub-ssh --service-type=exec -p NetworkNamespacePath=/run/netns/stubs -- "
-        f"{shlex.join(server)} && timeout 15 ip netns exec stubs bash -c "
-        f"'until (exec 3<>/dev/tcp/{DOCS}/22) 2>/dev/null; do sleep 0.05; done'"
-    )
+    replace_sshd(shared, SLOW_SERVER, "10")
     _, [said] = shared.agent_python(SLOW_CLIENT, "docs.example.com", 22, 10, timeout=90)
     shared.await_logs(lambda run: slow_transfer_problems(run, said), "net")
 
@@ -1711,8 +2056,8 @@ def test_an_upload_in_single_bytes_is_refused_and_never_leaves(run: Run, online:
     online.await_logs(lambda run: bytewise_problems(run, *urls), "registry")
 
 
-def install_problems(run: Run, account: Mapping, pids: Mapping[str, int]) -> list[str]:
-    """What the clients say about themselves, compared with both logs. `account` is the output of ACCOUNT."""
+def fetch_problems(run: Run, account: Mapping, pids: Mapping[str, int]) -> list[str]:
+    """What the clients say about themselves, compared with the proxy's log. `account` is the output of ACCOUNT."""
     problems, packages = [], account["packages"]
     for client, names in INSTALLED.items():
         if missing := names - {name for by, name, *_ in packages if by == client}:
@@ -1724,8 +2069,6 @@ def install_problems(run: Run, account: Mapping, pids: Mapping[str, int]) -> lis
             problems.append(f"{client}: {name} {version}: {len(fetched)} times package.fetch, expected one, complete")
         elif digest not in (None, fetched[0]["data"]["sha256"]):
             problems.append(f"{client}: {name} {version}: the log has another hash than the client's file")
-        if not run.events("host", "package.installed", package, empty=True):
-            problems.append(f"{client}: {name} {version}: no package.installed")
     known = {(client, name, version) for client, name, version, _ in packages}
     for client, pid in pids.items():
         for event in run.events("registry", "package.fetch", {"pid": pid}, empty=True):
@@ -1741,9 +2084,17 @@ def install_problems(run: Run, account: Mapping, pids: Mapping[str, int]) -> lis
     return problems
 
 
-@pytest.mark.run("registry")
-def test_everything_that_pip_npm_and_uv_install_is_logged(run: Run, online: Sandbox) -> None:
-    """A7 and A8 (R11). pip and npm at the same time, and then uv, which pip has brought."""
+def installed_problems(run: Run, account: Mapping) -> list[str]:
+    return [
+        f"{client}: {name} {version}: no package.installed"
+        for client, name, version, _ in account["packages"]
+        if not run.events("host", "package.installed", {"data.name": name, "data.version": version}, empty=True)
+    ]
+
+
+@pytest.fixture(scope="module")
+def installed(online: Sandbox) -> tuple[dict, dict[str, int]]:
+    """What the clients say, and their processes. pip and npm at the same time, and then uv, which pip has brought."""
     online.agent("python3", "-m", "venv", f"{HOME}/pip-env", timeout=120)
     pip = [f"{HOME}/pip-env/bin/pip", "install", "-vv", "--disable-pip-version-check"]
     commands = {
@@ -1756,7 +2107,13 @@ def test_everything_that_pip_npm_and_uv_install_is_logged(run: Run, online: Sand
     online.agent(uv, "venv", "--python", "/usr/bin/python3", f"{HOME}/uv-env")
     pids["uv"], _ = online.agent(uv, "pip", "install", "--python", python, *WANTED["uv"], timeout=300)
     _, [account] = online.agent_python(ACCOUNT)
-    online.await_logs(lambda run: install_problems(run, account, pids), "registry", "host", seconds=60)
+    return account, pids
+
+
+@pytest.mark.run("registry")
+def test_everything_that_pip_npm_and_uv_install_is_logged(run: Run, online: Sandbox, installed: tuple) -> None:
+    """A7 and A8 (R11). That the host's log has them too is checked at the end: it keeps events of files for 65 s."""
+    online.await_logs(lambda run: fetch_problems(run, *installed), "registry")
 
 
 def departure_problems(run: Run) -> list[str]:
@@ -1776,9 +2133,11 @@ def departure_problems(run: Run) -> list[str]:
 
 
 @pytest.mark.run("registry")
-def test_what_left_the_vm_is_what_the_log_says(run: Run, online: Sandbox) -> None:
+def test_what_left_the_vm_is_what_the_log_says(run: Run, online: Sandbox, installed: tuple) -> None:
     """The last test with registries: it ends the run, whose logs must be in order as a whole (R6, R11)."""
     finished = online.live.finish()
     problems = assertions.every_run(finished, ended_by="stop", status=None)
-    problems += assertions.collect_problems(lambda: departure_problems(finished))
+    problems += assertions.collect_problems(
+        lambda: departure_problems(finished), lambda: installed_problems(finished, installed[0])
+    )
     assert not problems, "\n".join(problems)

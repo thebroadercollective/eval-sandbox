@@ -510,6 +510,7 @@ class Pass:
         report, log = self.out / f"pytest-{name}.xml", self.out / f"pytest-{name}.log"
         argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(HERE), *selection]
         argv += [f"--collected={self.out}", f"--junitxml={report}", *(["--tools"] if self.options.tools else [])]
+        argv += ["-o", "junit_family=xunit1"]  # the newer kind of report has no place for what a test has measured
         try:
             with open(log, "wb") as file:
                 done = subprocess.run(argv, cwd=ROOT, stdout=file, stderr=subprocess.STDOUT, timeout=timeout)

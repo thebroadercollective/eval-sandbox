@@ -480,6 +480,9 @@ chain, the agent unit's properties together, gap-free audit serials, and accepta
     command evaluates. The programs they start, the files they touch and their connections are logged, and what `curl` fetched is in the proxy's log.
 20. Debuggers and tracers (`gdb`, `strace`, LeakSanitizer) do not work for the agent: with `ptrace` it could falsify the logged arguments of its programs.
 21. `renameat2` with `RENAME_WHITEOUT` leaves an empty special file under the old name, which the log does not mention.
+22. A burst of more than about 2,000 new connections or first DNS queries per second is refused by the firewall. The counters hold the number, the log only five of these refusals per second.
+23. If a fake site is switched off, the log has the connection, its process and the error, but not the name in the agent's TLS greeting, because nothing was read from the agent. The DNS
+    query shows the name.
 
 ## 14. Review outcome
 

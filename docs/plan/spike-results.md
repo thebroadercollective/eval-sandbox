@@ -138,3 +138,16 @@ Found and fixed there:
 - After growing a volume, ext4 cleared new inode tables later and the loop driver turned that into holes. `noinit_itable` and a second `fallocate` keep the image fully allocated.
 - A setup script that left a process ignoring SIGTERM counted as failed. The setup unit now ends with SIGKILL.
 - `apport.service` stayed failed after the purge; it is stopped first.
+
+## Network (finished code, 2026-12-27)
+
+`tests/e2e/test_network.py`: 29 of 30 live tests and the `registry` run pass; the gateway's memory test waits for a fix. Measured on the VM (8 GB, kernel 6.8):
+
+| What | Result |
+|---|---|
+| Process lookups next to 100 processes with 50 descriptors each, idle or with every core busy | median 12 ms alone, 28 ms for 32 at once, 50 to 55 ms for 128 at once, longest 77 ms; none unknown, none wrong |
+| Raw TCP upload through a site | 37 MB/s, 6.3 MB/s next to that crowd |
+| 5,000 DNS queries in a burst | all answered and logged, 0 dropped |
+| 222,000 short connections in 110 s | connection table levels off at 23,000 to 34,000 of 262,144; the slowest new SSH login took 1.0 s |
+| Packages by pip, npm and uv through the registry proxy | all logged; the packets that left the VM match the log |
+| A connection handed to another process | logged under the sender, for a site and for the gateway |
