@@ -373,6 +373,7 @@ def _ensure_filesystem_size(image: str, size: int) -> list[str]:
         return []
     system.run(["losetup", "-c", devices[0]])
     system.run(["resize2fs", devices[0]], timeout=600)
+    system.run(["fallocate", "-l", str(size), image], timeout=600)  # see `noinit_itable` in render.py
     return [f"enlarged the file system in {image}"]
 
 
@@ -503,6 +504,9 @@ def _purge(cfg: Config) -> list[str]:
                 f'agent.packages: "{name}" needs a package that eval-sandbox removes ({", ".join(unwanted)}): '
                 "take it out of the list"
             )
+    if "apport" in unwanted:
+        # apt deletes the program that stops this service first, which leaves a failed unit until the next restart.
+        system.run(["systemctl", "stop", "apport.service"], check=False)
     apt(["purge", "-y", *unwanted], None)
     return [f"removed packages: {', '.join(sorted(planned or unwanted))}"]
 

@@ -210,7 +210,7 @@ def test_setup_command_is_the_reviewed_one(source):
         *("-p", "ProtectSystem=strict", "-p", "ReadWritePaths=/opt/harness/n", "-p", "ProtectHome=yes"),
         *("-p", "PrivateTmp=yes", "-p", "PrivateDevices=yes", "-p", "NoNewPrivileges=yes"),
         *("-p", "CapabilityBoundingSet=", "-p", "RestrictSUIDSGID=yes", "-p", "RemoveIPC=yes"),
-        *("-p", "KillMode=control-group", "-p", "TimeoutStopSec=10", "-p", "RuntimeMaxSec=3300"),
+        *("-p", "KillMode=control-group", "-p", "KillSignal=SIGKILL", "-p", "RuntimeMaxSec=3300"),
         *("-p", "UMask=0022", "-p", "LimitCORE=0"),
         *("--setenv=HOME=/opt/harness/n", "--setenv=XDG_CACHE_HOME=/tmp/cache"),
         *("--setenv=npm_config_cache=/tmp/npm", "--setenv=LANG=C.UTF-8"),

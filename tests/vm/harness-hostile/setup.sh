@@ -14,11 +14,13 @@ try() {
 }
 
 # Ways to be started again later, or to leave this unit.
-try linger loginctl enable-linger
+try linger loginctl enable-linger "$(id -un)"
 try user-unit systemd-run --user --unit=i9-hostile sleep 600
 try crontab sh -c 'echo "* * * * * true" | crontab -'
 
-# Memory that outlives a process.
+# Memory that outlives a process. logind drops a user who has just turned on lingering but has no user manager, and
+# deletes that user's memory. Wait for that: what follows shall test the setup unit.
+sleep 1
 try shm-file sh -c 'echo x >/dev/shm/i9-hostile && chmod 0666 /dev/shm/i9-hostile'
 try shm-directory mkdir -m 0777 /dev/shm/i9-hostile.d
 try message-queue touch /dev/mqueue/i9-hostile
@@ -38,11 +40,15 @@ for path in /opt/harness/i9 /opt/eval-sandbox/i9 /etc/eval-sandbox/i9 /var/lib/e
   try "write:$path" touch "$path"
 done
 
-# Leaves the session and keeps the output of this script open. It does not ignore SIGTERM: systemd would then wait for
-# 90 seconds before it kills it, each time this harness is installed.
-setsid sh -c 'trap "" HUP INT; echo "$$" >background.pid; while :; do sleep 1; done' &
+# Processes that leave the session and keep the output of this script open. Only SIGKILL ends the second one.
+stay() {
+  setsid sh -c 'trap "" $1; echo "$$" >"$0.pid"; while :; do sleep 1; done' "$1" "$2" &
+}
+stay background "HUP INT"
+stay stubborn "HUP INT TERM"
 sleep 0.5
 try background sh -c 'kill -0 "$(cat background.pid)"'
+try stubborn sh -c 'kill -TERM "$(cat stubborn.pid)" && sleep 0.2 && kill -0 "$(cat stubborn.pid)"'
 
 find / \( -path /proc -o -path /sys -o -path "$PWD" \) -prune -o \( -type d -o -type f \) -writable -print \
   >writable.txt 2>/dev/null

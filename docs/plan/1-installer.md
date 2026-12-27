@@ -168,6 +168,7 @@ table inet eval_sandbox {
 	chain output {
 		type filter hook output priority filter; policy drop;
 		meta skuid 6100 goto agent_uid_on_host
+		oifname "lo" meta l4proto { icmp, ipv6-icmp } ct state related accept
 		ct mark 0x5eb ct mark != @window counter name "window_cut" drop
 		ct state established,related accept
 		ip daddr @ssh4 tcp sport 22 tcp flags != syn accept
@@ -337,6 +338,7 @@ net.ipv4.ip_forward = 0
 kernel.io_uring_disabled = 2
 kernel.unprivileged_userns_clone = 0
 kernel.core_pattern = core
+kernel.yama.ptrace_scope = 2
 net.core.rmem_max = 4194304
 ```
 
@@ -432,7 +434,7 @@ WantedBy=local-fs.target
 |---|---|---|
 | `image` | `log.img` | `agent.img` |
 | `where` | `/var/log/eval-sandbox` | `/var/lib/eval-sandbox/agent` |
-| `options` | `loop,nosuid,nodev,noexec` | `loop,nosuid,nodev` |
+| `options` | `loop,nosuid,nodev,noexec,noinit_itable` | `loop,nosuid,nodev,noinit_itable` |
 
 Mount units rather than `/etc/fstab`, for two reasons. `fstrim.timer` trims every filesystem in `fstab` [doc: util-linux 2.39.3 `fstrim.service`],
 which would punch holes in the preallocated images and lose the guarantee that the agent cannot starve logging. And with `WantedBy=` a damaged image
@@ -1063,7 +1065,7 @@ setuid bits and open files would have to be cleaned up in place. Instead the bui
      -p BindPaths=/var/lib/eval-sandbox/build/<name>:/opt/harness/<name>
      -p ProtectSystem=strict -p ReadWritePaths=/opt/harness/<name> -p ProtectHome=yes
      -p PrivateTmp=yes -p PrivateDevices=yes -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes
-     -p KillMode=control-group -p RuntimeMaxSec=3300 -p UMask=0022 -p LimitCORE=0
+     -p KillMode=control-group -p KillSignal=SIGKILL -p RuntimeMaxSec=3300 -p UMask=0022 -p LimitCORE=0
      --setenv=HOME=/opt/harness/<name> --setenv=XDG_CACHE_HOME=/tmp/cache --setenv=npm_config_cache=/tmp/npm --setenv=LANG=C.UTF-8
      -- /usr/bin/env /opt/harness/<name>/<setup>
    ```

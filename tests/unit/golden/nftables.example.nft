@@ -3,7 +3,7 @@ add table inet eval_sandbox
 delete table inet eval_sandbox
 
 table inet eval_sandbox {
-	comment "eval-sandbox sha256:26ad4fce6ae7186ef8bf65cdeb92690136806737ea51bae3a73d204b75ed3c60"
+	comment "eval-sandbox sha256:e1750bba2464cc19e07a207fef5fae67830be97bc4d28fe9dc1c2ba7aa1ad9c9"
 
 	counter agent_denied {}
 	counter agent_invalid {}
@@ -133,6 +133,7 @@ table inet eval_sandbox {
 	chain output {
 		type filter hook output priority filter; policy drop;
 		meta skuid 6100 goto agent_uid_on_host
+		oifname "lo" meta l4proto { icmp, ipv6-icmp } ct state related accept
 		ct mark 0x5eb ct mark != @window counter name "window_cut" drop
 		ct state established,related accept
 		ip daddr @ssh4 tcp sport 22 tcp flags != syn accept

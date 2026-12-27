@@ -165,6 +165,10 @@ def test_ruleset_is_consistent(cfg):
     rules = [line.strip() for line in output.splitlines() if line.strip()]
     assert rules[0] == "type filter hook output priority filter; policy drop;"
     assert rules[1] == "meta skuid 6100 goto agent_uid_on_host"
+    # Our own refusals belong to the connection that they refuse, so they carry its mark. If the next rule dropped them,
+    # everything that root or apt tries without the online window would end only after minutes.
+    refusals = rules.index('oifname "lo" meta l4proto { icmp, ipv6-icmp } ct state related accept')
+    assert refusals < rules.index('ct mark 0x5eb ct mark != @window counter name "window_cut" drop')
     # A service must not reach the gateway or sshd over loopback, and nothing may be accepted after its reject.
     reject = rules.index('meta skuid 6101-6104 counter name "service_denied" reject with icmpx admin-prohibited')
     assert reject < rules.index('oifname "lo" accept')
@@ -413,6 +417,7 @@ def test_kernel_settings():
         "kernel.io_uring_disabled": "2",
         "kernel.unprivileged_userns_clone": "0",
         "kernel.core_pattern": "core",
+        "kernel.yama.ptrace_scope": "2",
         "net.core.rmem_max": "4194304",
     }
 
@@ -576,7 +581,7 @@ def test_host_telemetry():
 
 
 def test_volumes():
-    options = {"log": "loop,nosuid,nodev,noexec", "agent": "loop,nosuid,nodev"}
+    options = {"log": "loop,nosuid,nodev,noexec,noinit_itable", "agent": "loop,nosuid,nodev,noinit_itable"}
     for name, where in (("log", constants.LOG_ROOT), ("agent", constants.AGENT_DATA)):
         # `provision` looks the file up under this name.
         sections = unit(provision.mount_unit(where), EXAMPLE)

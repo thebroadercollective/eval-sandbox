@@ -127,3 +127,14 @@ not count, IPv6. All pass.
 
 - **Found there:** systemd refuses the sixth start of `ssh.service` within ten seconds. sshd is then already stopped and `ssh.socket` fails with it, so nothing listens on port 22
   until a reboot, while `try-restart` still returns 0. Whatever restarts sshd must call `systemctl reset-failed ssh.service` first.
+
+## Installer (finished code, 2026-12-27)
+
+`tests/vm/installer.py` passed twice in a row from the clean snapshot: 74 checks in 197 s and 194 s. Seven more need harnesses that download packages directly and were left out.
+Found and fixed there:
+
+- Without the online window, connections of root, apt and others hung instead of being refused: our own ICMP refusal carries the window's mark and was dropped by `window_cut`. ICMP errors on
+  loopback that belong to a known connection are accepted now.
+- After growing a volume, ext4 cleared new inode tables later and the loop driver turned that into holes. `noinit_itable` and a second `fallocate` keep the image fully allocated.
+- A setup script that left a process ignoring SIGTERM counted as failed. The setup unit now ends with SIGKILL.
+- `apport.service` stayed failed after the purge; it is stopped first.

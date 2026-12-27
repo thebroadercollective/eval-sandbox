@@ -22,6 +22,7 @@ SYSCTLS = {
     "kernel.io_uring_disabled": "2",
     "kernel.unprivileged_userns_clone": "0",
     "kernel.core_pattern": "core",
+    "kernel.yama.ptrace_scope": "2",
     "net.core.rmem_max": "4194304",
 }
 
@@ -62,6 +63,7 @@ class FakeVM(FakeRunner):
         self.stop_after: int | None = None  # number of the changing command after which nothing more happens
         self.mounted: set[str] = set()
         self.filesystems: dict[str, int] = {}  # image: size of the file system
+        self.holes: set[str] = set()  # images of which not every block is allocated
         self.broken: set[str] = set()  # commands without any effect
         running = {"LoadState": "loaded", "UnitFileState": "enabled", "ActiveState": "active"}
         names = [*provision.BACKGROUND_UNITS, provision.TIMESYNCD, provision.JOURNALD, provision.JOURNAL_AUDIT_SOCKET]
@@ -82,6 +84,7 @@ class FakeVM(FakeRunner):
             "proc/sys/net/ipv4/ip_forward": "1\n",
             "proc/sys/kernel/io_uring_disabled": "0\n",
             "proc/sys/kernel/core_pattern": "|/usr/share/apport/apport\n",
+            "proc/sys/kernel/yama/ptrace_scope": "1\n",
             "proc/sys/net/core/rmem_max": "212992\n",
             "proc/sys/kernel/unprivileged_userns_clone": "1\n",
         }.items():
@@ -206,6 +209,7 @@ class FakeVM(FakeRunner):
         size, path = int(argv[2]), argv[3]
         with open(path, "ab"):
             os.truncate(path, max(size, os.stat(path).st_size))
+        self.holes.discard(path)
 
     def do_mkfs_ext4(self, argv):
         assert argv[1:5] == ["-q", "-F", "-m", "0"]
@@ -226,6 +230,7 @@ class FakeVM(FakeRunner):
         assert self.changes[-2] == ["losetup", "-c", argv[1]]
         image = argv[1].removeprefix("/dev/loop:")
         self.filesystems[image] = os.stat(image).st_size
+        self.holes.add(image)  # as on the VM: clearing the new inode tables punches holes
 
     # CA, kernel
 
@@ -267,6 +272,8 @@ class FakeVM(FakeRunner):
             if "-s" in argv:
                 return "".join(f"Purg {name} [1.0]\n" for name in sorted(gone)), 0
             self.packages -= gone
+            if "apport" in gone and self._unit("apport.service")["ActiveState"] == "active":
+                self.units["apport.service"]["ActiveState"] = "failed"  # as on Ubuntu 24.04
         elif verb == "install":
             self.packages |= {n for n in names if not n.endswith("-")} - self.virtual
 
@@ -599,6 +606,7 @@ def test_growing_a_volume(vm):
     assert provision.ensure_volumes(larger, FACTS) == [f"allocated {image}", f"enlarged the file system in {image}"]
     assert vm.filesystems[image] == 3 * G
     assert [c[0] for c in vm.changes] == ["fallocate", "losetup", "resize2fs"]
+    assert vm.holes == set()
     assert provision.ensure_volumes(larger, FACTS) == []
 
 
@@ -766,6 +774,14 @@ def test_journald_lets_go_of_the_audit_socket(ready):
         ["stop", provision.JOURNAL_AUDIT_SOCKET],
         ["restart", provision.JOURNALD],
     ]
+
+
+def test_purge_leaves_no_failed_unit(ready):
+    ready.packages.add("apport")
+    ready.units["apport.service"] = {"LoadState": "loaded", "UnitFileState": "enabled", "ActiveState": "active"}
+    provision.harden(make_config(), FACTS)
+    assert "apport" not in ready.packages
+    assert ready.units["apport.service"]["ActiveState"] == "inactive"
 
 
 @pytest.mark.parametrize("vital", ["openssh-server", "nftables", "linux-image-generic", "systemd-resolved"])

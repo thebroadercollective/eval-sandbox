@@ -87,8 +87,10 @@ def render_all(cfg: Config, facts: Facts) -> tuple[GeneratedFile, ...]:
         GeneratedFile(RESOLVED, fill("resolved.conf", resolvers=" ".join(resolvers)), action="resolved"),
         GeneratedFile(TIMESYNCD, timesyncd, action="timesyncd"),
         GeneratedFile("/etc/apt/apt.conf.d/99eval-sandbox", fill("apt.conf")),
-        _volume("log", "log.img", constants.LOG_ROOT, "loop,nosuid,nodev,noexec"),
-        _volume("agent", "agent.img", constants.AGENT_DATA, "loop,nosuid,nodev"),
+        # noinit_itable: after a volume has grown, ext4 would clear its new parts some time later, and the loop driver
+        # turns that into holes in the image. With it, that happens at once, and `ensure_volumes` can fill them.
+        _volume("log", "log.img", constants.LOG_ROOT, "loop,nosuid,nodev,noexec,noinit_itable"),
+        _volume("agent", "agent.img", constants.AGENT_DATA, "loop,nosuid,nodev,noinit_itable"),
         *(_unit(name, parts) for name, parts in _UNITS.items()),
         GeneratedFile(f"{generated}/agent-resolv.conf", _resolv_conf([constants.HOST_IP])),
         GeneratedFile(f"{generated}/registry-resolv.conf", _resolv_conf(resolvers)),
