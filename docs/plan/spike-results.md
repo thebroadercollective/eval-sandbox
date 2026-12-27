@@ -1,7 +1,7 @@
 # Spike results
 
 Run 2026-12-26 on the test VM: Ubuntu 24.04.5 amd64, kernel 6.8.0-163, nftables 1.0.9, auditd 3.1.2, systemd 255, Python 3.12.3,
-mitmproxy 12.3.2 from PyPI. The sections up to "Not shown yet" are experiments from before the code, the later ones tests of the finished code.
+mitmproxy 12.3.2 from PyPI. The sections up to "Shown later" are experiments from before the code, the later ones tests of the finished code.
 
 ## Network: works as designed
 
@@ -115,13 +115,30 @@ Run with the exact audit rules, agent unit and recorder program of `4-telemetry-
 - The final recorder program passes the kernel's check and records a typed `\x0a` correctly. 80,000 one-byte reads and a 20,017-byte command to dash
   were complete, 0 lost.
 
-## Not shown yet
+## Shown later
 
-- **The directory index under heavy parallel load fails.** In a load test with about 500,000 file events, 26 had a wrong path. This is being fixed; see `docs/status.md`.
-- Anything against real vLLM or a real LXC.
+What was open after these experiments and has been shown since, with the finished code: both volumes are mounted before auditd starts (`tests/vm/installer.py`, stage `reboot`), a
+streamed body reaches the client piece by piece (`test_a_body_passes_piece_by_piece` in `tests/e2e/test_network.py`), and runs against a real vLLM server and real LXC containers (below).
+The directory index under heavy parallel load failed on the VM and has been rewritten; see the next section.
 
-Shown since: both volumes are mounted before auditd starts (`tests/vm/installer.py`, stage `reboot`), and a streamed body reaches the client piece by piece
-(`test_a_body_passes_piece_by_piece` in `tests/e2e/test_network.py`).
+## Directory index (2026-12-27)
+
+`churn` was recorded five times on the VM: 8 processes that create, rename and delete nested directories, about 28,000 file events per second; two of the recordings have 64 busy processes next to it. Each worker
+writes down what it does. The raw logs were converted again on the Mac and every path was compared with these notes, 2.5 million in all. An earlier
+recording with 26 wrong paths and about 8 % unknown ones is lost.
+
+| Recording | Wrong, first index | Without a path, first index | Wrong, new index | Without a path, new index |
+|---|---|---|---|---|
+| 1 | 3 | about 2 % | 0 | 0 |
+| 2 | 4 | 24,429 | 0 | 5 |
+| 3 | 4 | 15,127 | 0 | 0 |
+| 4 | 54 | 34,427 | 0 | 0 |
+| 5 | 2 | 4,474 | 0 | 0 |
+
+- A record can come late by any amount. The longest seen was 11.5 s, under load.
+- In simulations with 34 million paths, also with threads and starved processes, none was wrong. Unknown were 7 % if processes rename and remove each other's directories all the time, 40 % if threads do.
+- In twelve recordings of ordinary agents 1 of 166,000 paths is unknown.
+- **Not shown yet:** the new index on the VM itself, with its speed and its memory there.
 
 ## SSH safety trial (finished code, 2026-12-27)
 

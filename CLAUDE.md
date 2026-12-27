@@ -59,5 +59,5 @@ The agent runs as uid 6100 in its own network namespace. The only thing it can r
 - Standard library only, except `proxy/` (mitmproxy) and `gateway/server.py` (aiohttp). Prefer existing open-source tools; write custom code only for what they do not cover.
 - Opus 5.6 is used for planning, design, review and implementation agents. Sonnet 5.6 is allowed only for very straightforward, well-defined implementation tasks. At most 12 subagents run at once.
 - The owner's addresses, host names and user names never go into the repository. Tests use documentation ranges and never contact public addresses.
-- Commit locally on the branch `build`, cite requirement numbers, push nothing. Subagents do not commit; check their results yourself first.
+- Commit on the local branch `build` and cite requirement numbers. At stable points merge into `main` and push only `main` to the owner's private repository; search the history for private details first. Subagents do not commit; check their results yourself first.
 - `/private/tmp` is cleared by a reboot. Files that must last but do not belong in git go to `build/dev/`.

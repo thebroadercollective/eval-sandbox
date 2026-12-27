@@ -1118,7 +1118,7 @@ No file belongs to two tasks. Every task also: `ruff check`, `ruff format --chec
 | **I6** Provisioning | `provision.py`, `test_provision.py` | I1, I2 | no |
 | **I7** Harnesses | `harness.py`, `test_harness.py` | I1, I2 | **yes** |
 | **I8** Commands | `apply.py`, `update.py`, `cli.py`, `test_apply.py`, `test_cli.py` | I4, I5, I6, I7 | no |
-| **I9** VM acceptance | `tests/vm/installer.sh`, `tests/vm/harness-*/setup.sh` | I3, I8, the VM | no |
+| **I9** VM acceptance | `tests/vm/installer.py`, `tests/vm/harness-*/setup.sh` | I3, I8, the VM | no |
 
 ```
 wave 1: I1  I2  I3      wave 2: I4  I5  I6  I7      wave 3: I8      wave 4: I9

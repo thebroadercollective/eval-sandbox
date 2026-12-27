@@ -1379,15 +1379,14 @@ Plan 4, section 9.3 runs these: `llm-<style>` with `--shell sh`, `pipe`, `pty` a
 ### 8.3 Only with real vLLM
 
 The fixtures already answer the event order, block types, id formats, usage, both error shapes and the handling of unknown
-fields. Still open:
+fields. Claude Code and the official Anthropic SDK have done real work through the gateway (`spike-results.md`, "Acceptance by a new owner").
+No recorded result yet for:
 
 - Closing the connection stops generation (vLLM's running-request metric, read by the owner).
 - A **tool input** cut by `max_tokens` (in `vllm-cut.sse` the cut fell into the thinking), and an `error` after content.
 - The time to `message_start` with a very long prompt and with a full queue.
 - Through the gateway: a request with a thinking budget and one with `effort: max` succeed with this server's
-  `thinking_budget = false` and `max_effort = "xhigh"`; the test agent finishes the sample prompt.
-- A real third-party agent, such as Claude Code or OpenCode, completes a small task; look at `removed`, `llm.denied` and
-  `quality.json`.
+  `thinking_budget = false` and `max_effort = "xhigh"`; the test agent finishes the sample prompt (run `real` of `tests/e2e/run.py`, with `--real-llm`).
 
 ---
 

@@ -98,27 +98,30 @@ At the end a run is **complete** or **incomplete**. This says whether the *logs*
 |---|---|
 | 0, 3 | the run ended, and its logs are complete, or incomplete |
 | 1 | the run could not start |
-| 2 | the configuration or the command line is wrong |
+| 2 | the configuration or the command line is wrong, for example an unknown agent |
+
+The agent's own exit status, or the signal that ended it, is printed below the result and is `exit` in `summary.json`.
 
 `run` prints the id of the run, `RUN` below:
 
 ```sh
 sudo eval-sandbox log                              # the newest run in time order. `log --help` lists the filters
 sudo eval-sandbox log RUN --event "file.*" --since 14:05     # UTC
-sudo eval-sandbox sessions RUN                     # conversations, subagents and their tool calls
+sudo eval-sandbox sessions                         # conversations, subagents and their tool calls of the newest run
 sudo eval-sandbox sessions RUN --out DIR           # the same as files, with transcripts. They belong to root
 sudo ls /var/log/eval-sandbox                      # all runs, named by their start in UTC
 sudo tail -f /var/log/eval-sandbox/RUN/output.log  # watch a run that goes on without you
 ```
 
 Of the files in `DIR`, `tool_calls.jsonl` says which process ran each tool call: `single`, `ambiguous` with all candidates, or `none`, for example when the agent wrote a file itself.
-The transcripts leave out the system prompt and the tool definitions; those are in `llm-bodies/`.
+Each transcript begins with the system prompt and the tools that the agent sent, and says at which requests they changed. Only very long input schemas are left out, with their size and
+the file in `llm-bodies/` that has them. `body` in `edges.jsonl` names that file for every request.
 
 Each run has a directory in `/var/log/eval-sandbox/`:
 
 | File | Content |
 |---|---|
-| `summary.json` | result, reasons, warnings, counts |
+| `summary.json` | result, reasons, warnings, counts, and which agent ran |
 | `run.jsonl` | start, end and warnings of the run |
 | `llm.jsonl`, `llm-bodies/` | every model request and reply, in full. Bodies are gzip files, named by the SHA-256 of their content |
 | `host.jsonl` | programs, files, shell input, package installs, refused connections |
@@ -134,9 +137,9 @@ Each run has a directory in `/var/log/eval-sandbox/`:
 `dirs.json`, `lookups.log`, `hostlog-stats.json` and `agent-exit` are for the sandbox itself.
 
 - Where the logs cannot settle something, they say so: `null`, `ambiguous` or `unsure`. A `pid` belongs to a process only between its start and its end.
-- File events appear about a minute after they happen. `log` sorts them correctly.
-- `shell.input` is what a program read from its standard input. For shells these are commands. Of other programs in a pipe, such as `wc`, only the first 64 KB are kept, so it can be
-  plain data.
+- File events appear about a minute after they happen, and `shell.input` up to 20 seconds. `log` sorts them correctly.
+- `shell.input` is what a program read from its standard input, and `exe` names that program, or is `null` where the log does not say. For shells these are commands. For other
+  programs in a pipe, such as `wc`, it can be plain data, and only the first 64 KB are kept.
 - All events and fields are explained in `docs/plan/4-telemetry-runs.md`, section 8 (programs, files, `summary.json`), and `docs/plan/3-llm.md`, sections 4.5 and 6 (model, sessions).
 - The agent's home directory is kept in `/var/lib/eval-sandbox/agent/RUN/home`. Treat it as untrusted.
 - Copy runs off the VM before the volume is full: `ssh VM sudo tar -C /var/log/eval-sandbox -cz RUN > RUN.tgz`. If `sudo` asks for a password, make the archive on the VM first.
@@ -148,7 +151,7 @@ A fake site is a server of yours that the agent believes to be on the internet. 
 must have no route to your LAN or the internet**, or the agent could use it as a bridge; the sandbox cannot check that.
 
 Each site is a `[[site]]` block with names, address and ports. The address must be private and outside `ssh_from`. Any TCP protocol works. HTTP and HTTPS are recorded as requests,
-everything else byte by byte.
+everything else byte by byte. Agents that speak only HTTP/2, such as gRPC clients, cannot use a site with TLS.
 
 ## Package registries
 
@@ -160,8 +163,10 @@ operator receives those names. If that matters, leave it off and host a mirror a
 
 ## Keep it up to date
 
-`sudo eval-sandbox update` upgrades Ubuntu and runs the setup scripts again. Name exact versions in those scripts, or an update may bring another version of the agent; `summary.json`
-does not say which one ran. `run` warns if the last update is more than 14 days old. Outside `install.sh`, `apply` and `update`, nothing on the VM has internet access, not even
+`sudo eval-sandbox update` upgrades Ubuntu and runs the setup scripts again. Name exact versions in those scripts, or an update may bring another version of the agent.
+`summary.json` says when the agent of a run was installed (`harness_installed`) and has a hash of its installed files (`harness_sha256`). Runs with the same hash had the same files. A
+different hash need not mean another version, because installers can write times into files. Compiled Python has them, unless the setup script begins with
+`export SOURCE_DATE_EPOCH=0`. `run` warns if the last update is more than 14 days old. Outside `install.sh`, `apply` and `update`, nothing on the VM has internet access, not even
 `root`, except the registry proxy if you have turned it on.
 
 For a new version of eval-sandbox, copy the folder to the VM again and run `sudo ./install.sh` without an argument. It keeps your configuration.

@@ -24,7 +24,7 @@ Fixed before planning so that the four plans fit together. Change one only by ag
 `config.load(path) -> Config` (frozen dataclasses mirroring the TOML in `design.md` section 10) raises `ConfigError` with every
 problem found, not only the first. Durations and sizes are parsed to seconds and bytes.
 
-Each service reads one generated JSON file, `generated/{gateway,dns,proxy,registry,hostlog,supervisor}.json`, and never the TOML.
+Each service reads one generated JSON file, `generated/{gateway,dns,proxy,registry,supervisor}.json`, and never the TOML.
 Each is produced by a pure function `render_<name>(Config) -> str` in `render.py`. The plan that owns a service defines its JSON.
 
 ## Events (`src/eval_sandbox/events.py`, standard library only)
@@ -86,7 +86,7 @@ tested without hints. `design.md` sections 2, 6, 7, 8 and 9 are updated. In addi
 - **Reasoning settings per endpoint:** `[[llm]]` has `thinking_budget` (boolean, default true) and `max_effort` (one of `low`, `medium`, `high`,
   `xhigh`, `max`; default `max`). Both are passed to `gateway.json` per endpoint under the same names. See `design.md` section 6.
 - **`eval-shellinput.service`** and the event `shell.input` in `host.jsonl`: `pid` is the reading process, `ts` the time its line was complete,
-  `data` has `text` and `truncated`.
+  `data` has `text`, `truncated` and more (`4-telemetry-runs.md`, section 8).
 - **`[harness.<name>]`** also has `env` and `tty`. The supervisor passes the harness's `model` to the gateway through `EVAL_MODEL` in `run.env`.
 - Package `bpftrace` is installed with `auditd`.
 
@@ -125,7 +125,7 @@ with these decisions:
 - **Finding 3** is fixed at its root instead: the harness's `env` never enters the unit's environment. The agent unit's command is
   `/usr/bin/env NAME=VALUE ... <command> <args>`, so the settings exist only in the agent's own process, and `ExecStopPost` sees only our variables. No `LD_*` name is
   refused. `command[0]` may not contain `=`. The sentence in plan 1 section 3.4 about containment is then true.
-- **Finding 6:** the `seek` line is added to the recorder. T1 proves it on the VM; if the kernel refuses it, the limit is documented.
+- **Finding 6:** the `seek` line is added to the recorder. The kernel accepts it.
 - **Simplification 1 is taken:** at the start of a run, before the free-space check, all rotated `audit.log.N` files are deleted, unless `unfinished()` is not empty. `delete_copied`,
   `copied_inodes`, `Tailer.finished` and assumption A11 are dropped.
 - **Simplification 2 is taken:** no `apply_keys` and no `raw`. The text is kept as received, and `unresolved` is true if it contains any control character other than tab.
@@ -143,7 +143,7 @@ with these decisions:
 - `hostlog`, as built, differs from plan 4 in these signatures: `kmsg.parse_packet(m: Kmsg)`, `kmsg.clock_line(epoch)`, `records.decode_path(rec)`, `Tailer.close()`,
   `rules.BACKLOG_LIMIT`, `rules.syscall_name(audit_arch, number)`. `tail.AUDIT_DIR` is a `Path`.
 - `Assembler`: at most 200,000 events (about 0.7 GB) may wait behind an unfinished one. Beyond that the unfinished event is delivered as partial, which makes the run `incomplete`. While
-  the kernel holds a task back, it holds the others back too, so an ordinary run never gets near this. T7 adds it.
+  the kernel holds a task back, it holds the others back too, so an ordinary run never gets near this.
 
 - The recorder prints `seek` only for moves that succeeded. bpftrace drops its buffers when stopped, so `shellinput.py` first waits until the log has been quiet for 0.5 s.
 - **For I8, from the author of `sshguard.py`:** never delete `/run/eval-sandbox/trial` yourself, `abort_stale()` does it; hold `system.lock()`; call `persist` directly after
@@ -185,7 +185,7 @@ with these decisions:
   internet is blocked. Unit tests never do.
 - **Real downloads**, on the test VM only. The owner has allowed: a few small packages from PyPI and npm through the registry proxy, and (2026-12-27) packages directly from PyPI and npm, without the
   logging proxy, while the sample agents are set up (`tests/vm/harness-*`, `tests/e2e/harness/tools`; options `--downloads` and `--tools`). Only PyPI and npm, no other site. The checks of the online window
-  use the servers that the installer itself uses: pypi.org, the VM's Ubuntu mirror and its DNS servers. Never on the development machine: `tests/e2e/harness/tools/setup.sh` runs only on the VM. Commits go to the local branch `build`; nothing is pushed.
+  use the servers that the installer itself uses: pypi.org, the VM's Ubuntu mirror and its DNS servers. Never on the development machine: `tests/e2e/harness/tools/setup.sh` runs only on the VM. Subagents do not commit.
 
 - **Sessions, as built:** claims never give more than `medium`; a final text under 20 characters gives at most `medium`; where a link or an attachment is `ambiguous`, the files say
   `null` and list every candidate, and only the summary and the program itself use a best guess for the order of the tree.
