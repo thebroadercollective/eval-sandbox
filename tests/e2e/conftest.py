@@ -8,6 +8,9 @@
     @pytest.mark.live                          needs the VM, through `live_run`, `shared_run` or `vm`
     def test_z(live_run): ...
 
+    @pytest.mark.tools                         also needs what the harness `tools` has downloaded. Without --tools the
+    def test_w(run): ...                       test is left out, and run.py lists it as such
+
 By hand: uv run pytest tests/e2e/test_llm_runs.py --collected build/e2e/<time>
 """
 
@@ -31,6 +34,7 @@ from tests.e2e.vm import AGENT_DATA, Recording, Vm, VmError
 SANDBOX = "/usr/local/sbin/eval-sandbox"
 CURRENT = f"{AGENT_DATA}/current"
 COMMANDS = f"{CURRENT}/home/work/commands"  # where execd.py looks, seen from the host
+LEFT_OUT = "left out: "  # how the message of such a skipped test begins. Any other skipped test is a failure
 
 
 # --- which tests ------------------------------------------------------------------------------------------------------
@@ -40,11 +44,18 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--collected", type=Path, help="directory of a pass, with one directory per run")
     parser.addoption("--run", metavar="NAME", help="only tests that look at this run")
     parser.addoption("--rest", action="store_true", help="only tests that are neither live nor about one run")
+    parser.addoption("--tools", action="store_true", help="the harness `tools` was installed")
 
 
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "run(name, ...): looks at these collected runs")
     config.addinivalue_line("markers", "live: needs the VM, one test at a time")
+    config.addinivalue_line("markers", "tools: needs the packages of the harness `tools`")
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    if item.get_closest_marker("tools") and not item.config.getoption("--tools"):
+        pytest.skip(f"{LEFT_OUT}it needs the packages of the harness `tools`")
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
@@ -108,6 +119,7 @@ class LiveRun:
         self.into = into
         self.id = ""
         self.finished: assertions.Run | None = None
+        self.abandoned = False
         self._recording = Recording(vm, name)
         self._poll = poll
         self._numbers = itertools.count(1)
@@ -177,6 +189,8 @@ class LiveRun:
 
     def finish(self) -> assertions.Run:
         """Stop the run, if it has not ended by itself, and collect it. May be called again."""
+        if self.abandoned:
+            raise VmError(f"{self.id} was abandoned, so there is nothing to finish")
         if self.finished is None:
             self.vm.root(f"{SANDBOX} stop", timeout=1200)
             code = self._process.wait(timeout=60)
@@ -184,6 +198,16 @@ class LiveRun:
             self._recording.collect(self.into, exit=code)
             self.finished = assertions.Run(self.into)
         return self.finished
+
+    def abandon(self) -> None:
+        """For a test that has reset the VM: nothing is left that could be stopped, and nobody has sealed the logs.
+
+        The next run finishes this one. After that the test can fetch the logs with `Vm.get_run`.
+        """
+        self.abandoned = True
+        self._recording.__exit__(VmError, None, None)  # the stub servers and the canaries are gone as well
+        self._process.terminate()
+        self._process.wait()
 
 
 def command_script(name: str, seconds: float) -> str:
@@ -203,7 +227,7 @@ def _live(vm: Vm, request: pytest.FixtureRequest, node: str, tmp_path_factory) -
     live = LiveRun(vm, name, folder / name)
     live.start()
     yield live
-    if live.finished is None:
+    if live.finished is None and not live.abandoned:
         # The test did not look at the logs as a whole. They must be in order all the same.
         problems = assertions.every_run(live.finish(), ended_by="stop", status=None)
         assert not problems, "\n".join(problems)

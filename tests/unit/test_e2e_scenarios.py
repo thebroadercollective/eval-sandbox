@@ -43,8 +43,9 @@ with warnings.catch_warnings():  # tests/e2e/conftest.py explains its marks to p
     from tests.e2e import test_probes as probe_tests
 
 E2E = Path(runner.__file__).parent
-DOCUMENT = json.loads(host.SCENARIO.read_bytes())
-STEPS = [(script, n, step) for script, steps in DOCUMENT["scripts"].items() for n, step in enumerate(steps)]
+DOCUMENTS = {run: host.scenario(name) for run, name in host.SCENARIOS.items()}
+SCRIPTS = {script: steps for document in DOCUMENTS.values() for script, steps in document["scripts"].items()}
+STEPS = [(script, n, step) for script, steps in SCRIPTS.items() for n, step in enumerate(steps)]
 COMMANDS = [part["input"]["command"] for _, _, step in STEPS for part in step["reply"] if part.get("tool") == "shell"]
 
 
@@ -57,11 +58,24 @@ def test_every_run_without_a_check_is_looked_at_and_every_name_exists(tmp_path: 
     assert done.returncode == 0, done.stdout
     ours = [line for line in done.stdout.splitlines() if "::" in line and "test_network" not in line]
     looked_at = {found[1] for line in ours if (found := re.search(r"\[([a-z-]+)\]$", line))}
-    known = {spec.name: spec for spec in runner.specs(tomllib.loads(CONFIG))}
+    known = {spec.name: spec for spec in runner.specs(tomllib.loads(CONFIG), tools=True)}
     marked = {name for module in (churn_tests, host, llm_runs, probe_tests) for name in names_in_marks(module)}
     assert marked <= known.keys()
     assert {name for name, spec in known.items() if spec.check is None} <= looked_at
     assert known.keys() - looked_at == {"clients"}  # assertions.clients says all about it
+
+
+def test_what_needs_the_tools_is_left_out_without_them() -> None:
+    """Whatever uses their packages, and nothing else: what is left out is not tested at all."""
+    needy = [script for script, _, step in STEPS if "/opt/harness/tools" in json.dumps(step)]
+    assert {script.partition(".")[0] for script in needy} == {"host-packages"}
+    everywhere = {name for m in (churn_tests, failures, host, llm_runs, probe_tests) for name in names_of_needy(m)}
+    assert everywhere == {"test_npm_packages_are_found_under_load"}
+
+
+def names_of_needy(module) -> set[str]:
+    tests = {name: test for name, test in vars(module).items() if name.startswith("test_")}
+    return {name for name, test in tests.items() if any(m.name == "tools" for m in getattr(test, "pytestmark", ()))}
 
 
 def names_in_marks(module) -> set[str]:
@@ -194,7 +208,10 @@ FIELDS = {
 
 def test_the_scenario_can_be_played_and_its_expectations_make_sense() -> None:
     assert load_scenarios(sorted((E2E / "scenarios").glob("*.json")))
-    assert not [name for name in DOCUMENT["scripts"] if not name.startswith("host-main.")]
+    for run, document in DOCUMENTS.items():
+        assert {name.partition(".")[0] for name in document["scripts"]} == {host.SCENARIOS[run]}
+        spawned = [text for text in json.dumps(document).split('"') if text.startswith("[script:")]
+        assert {text[8:].partition(":")[0] for text in spawned} == document["scripts"].keys()
     expected = 0
     for script, n, step in STEPS:
         where = f"{script}[{n}]"
@@ -477,9 +494,9 @@ def harmless(document: dict) -> dict:
 
 def leave_expected(log: Host, event: dict, t: float) -> None:
     """What the step expects, each by a process of the program that it names."""
-    script, n, nonce = re.fullmatch(r"basename x/(host-main\.\w+)-(\d+)-(.*)", event["input"]["command"]).groups()
+    script, n, nonce = re.fullmatch(r"basename x/([\w-]+\.\w+)-(\d+)-(.*)", event["input"]["command"]).groups()
     shell, running = event["pid"], {}
-    expected = host.fill(DOCUMENT["scripts"][script][int(n)]["expect"], nonce)
+    expected = host.fill(SCRIPTS[script][int(n)]["expect"], nonce)
     for wanted in expected:
         if wanted["event"] == "proc.exec":
             data = dict(wanted["data"])
@@ -513,21 +530,28 @@ def nested(data: dict) -> dict:
 
 
 @pytest.fixture(scope="module")
-def host_run(tmp_path_factory: pytest.TempPathFactory) -> Run:
-    folder = tmp_path_factory.mktemp("host") / "host"
-    return play(folder, ("host-main",), files=[harmless(DOCUMENT)], leave=leave_expected)
+def played(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Run]:
+    folder = tmp_path_factory.mktemp("host")
+    return {
+        run: play(folder / run, (host.SCENARIOS[run],), files=[harmless(document)], leave=leave_expected)
+        for run, document in DOCUMENTS.items()
+    }
 
 
-def judge_host(run: Run) -> list[str]:
-    return host.step_problems(run, host.the_trace(run), DOCUMENT)
+@pytest.fixture
+def host_run(played: dict[str, Run]) -> Run:
+    return played["host"]
 
 
-def test_the_scenario_plays_to_its_end_with_all_its_agents(host_run: Run) -> None:
-    trace = host.the_trace(host_run)
-    assert len(trace.of("agent.start")) == 29
+@pytest.mark.parametrize(("name", "agents"), [("host", 25), ("packages", 5)])
+def test_the_scenario_plays_to_its_end_with_all_its_agents(played: dict[str, Run], name: str, agents: int) -> None:
+    run = played[name]
+    trace = host.the_trace(run)
+    assert len(trace.of("agent.start")) == agents
     assert host.most_at_once(trace) >= 1
-    assert not judge_llm_of_host(host_run)
-    host.test_every_connection_and_query_names_a_process_of_the_agent(with_summary(host_run))
+    assert not judge_llm_of_host(run)
+    if name == "host":
+        host.test_every_connection_and_query_names_a_process_of_the_agent(with_summary(run))
 
 
 def judge_llm_of_host(run: Run) -> list[str]:
@@ -540,16 +564,21 @@ def with_summary(run: Run) -> Run:
     return run
 
 
-def test_a_good_host_run_has_what_every_step_expects(host_run: Run) -> None:
-    assert judge_host(host_run) == []
+@pytest.mark.parametrize("name", DOCUMENTS)
+def test_a_good_host_run_has_what_every_step_expects(played: dict[str, Run], name: str) -> None:
+    host.test_every_step_left_what_it_must(played[name])
 
 
-def test_every_single_expectation_can_fail(host_run: Run) -> None:
+@pytest.mark.parametrize("name", DOCUMENTS)
+def test_every_single_expectation_can_fail(played: dict[str, Run], name: str) -> None:
     """For each step of the first agent that plays it: without the event, or under another process, it is a problem."""
+    host_run, document = played[name], DOCUMENTS[name]
     trace, processes = host.the_trace(host_run), host.Processes(host_run)
     commands = {e["input"]["command"]: e["pid"] for e in trace.of("tool.start") if e.get("pid")}
     tried = 0
     for script, n, step in STEPS:
+        if script not in document["scripts"]:
+            continue
         nonce = f"{RUN}-s01" if script.endswith("swarm") else RUN
         for wanted in host.fill(step.get("expect", []), nonce):
             shell = commands[f"basename x/{script}-{n}-{nonce}"]
@@ -557,17 +586,17 @@ def test_every_single_expectation_can_fail(host_run: Run) -> None:
             if wanted.get("count", 1) == 0:
                 continue
             tried += 1
-            name, data = wanted["event"], wanted["data"]
+            event, data = wanted["event"], wanted["data"]
             source = wanted.get("src", "host")
             events = host_run._events[source]
-            host_run._events[source] = [e for e in events if e["event"] != name or not host.fits(e["data"], data)]
+            host_run._events[source] = [e for e in events if e["event"] != event or not host.fits(e["data"], data)]
             try:
                 assert host.unmet(host_run, processes, shell, wanted), f"{script}[{n}] {wanted}"
             finally:
                 host_run._events[source] = events
             if wanted.get("by", "some") is not None:
                 assert host.unmet(host_run, processes, 1, wanted), "an event of another command counts"
-    assert tried > 100
+    assert tried > (90 if name == "host" else 15)
 
 
 def test_an_event_of_another_program_and_a_forbidden_one_are_noticed(host_run: Run) -> None:

@@ -249,8 +249,7 @@ def test_every_operation_has_its_event_and_no_path_is_wrong(run: Run) -> None:
 
 @pytest.mark.run("churn")
 def test_the_log_adds_up_to_the_files_that_are_left(run: Run) -> None:
-    """Also for npm and `rm -rf`, which say nothing about what they did."""
-    assert report(run, "npm")["failed"] == 0
+    """Also for npm and `rm -rf`, if they were part of it, which say nothing about what they did."""
     none_of(left_problems(run))
 
 
@@ -262,10 +261,11 @@ def test_nothing_is_lost_and_nothing_is_unknown(run: Run) -> None:
     assert found["gaps"] == [] and run.summary["audit"]["lost"] == 0
 
 
+@pytest.mark.tools
 @pytest.mark.run("churn")
 def test_npm_packages_are_found_under_load(run: Run) -> None:
     phase = report(run, "npm")
-    assert phase["packages"] == len(PACKAGES)
+    assert (phase["failed"], phase["packages"]) == (0, len(PACKAGES))
     installed = Counter(
         (e["data"]["path"], e["data"]["version"])
         for e in run.events("host", "package.installed", {"data.ecosystem": "npm"})

@@ -1,7 +1,8 @@
-"""The `host` run: ordinary work of an agent with parallel subagents, and whether the logs tell all of it (R4 to R11).
+"""Ordinary work of an agent with parallel subagents, and whether the logs tell all of it (R4 to R11).
 
-scenarios/host-main.json has the commands, and with each step an `expect`: the events that the command must leave. It is
-a list of objects with
+The run `host` needs nothing from the internet. `packages` is about package managers and needs the harness `tools`, so
+run.py does it only with --tools. Their commands are in scenarios/host-main.json and scenarios/host-packages.json, each
+step with an `expect`: the events that the command must leave. It is a list of objects with
 
     event   the name of the event
     src     the log it is in: host (default), dns or net
@@ -29,7 +30,7 @@ from tests.e2e.assertions import Missing, Run, Trace
 from tests.e2e.stub_llm import MARKER, tool_id
 from tests.e2e.test_churn import few, left_problems, none_of
 
-SCENARIO = Path(__file__).parent / "scenarios" / "host-main.json"
+SCENARIOS = {"host": "host-main", "packages": "host-packages"}
 AT_ONCE = 8  # workers in the first round
 KEYS = {"event", "src", "data", "by", "count"}
 
@@ -158,21 +159,25 @@ def most_at_once(trace: Trace) -> int:
 
 
 def the_trace(run: Run) -> Trace:
-    (trace,) = assertions.agent_traces(run, ("host-main",))
+    (trace,) = assertions.agent_traces(run, (SCENARIOS[run.name],))
     return trace
 
 
-# --- the run ----------------------------------------------------------------------------------------------------------
+def scenario(name: str) -> dict:
+    return json.loads((Path(__file__).parent / "scenarios" / f"{name}.json").read_bytes())
 
 
-@pytest.mark.run("host")
+# --- the runs ---------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.run(*SCENARIOS)
 def test_requests_commands_and_files_of_the_agent_are_logged(run: Run) -> None:
-    none_of(assertions.llm(run, ("host-main",)))
+    none_of(assertions.llm(run, (SCENARIOS[run.name],)))
 
 
-@pytest.mark.run("host")
+@pytest.mark.run(*SCENARIOS)
 def test_every_step_left_what_it_must(run: Run) -> None:
-    none_of(few(step_problems(run, the_trace(run), json.loads(SCENARIO.read_bytes())), 20))
+    none_of(few(step_problems(run, the_trace(run), scenario(SCENARIOS[run.name])), 20))
 
 
 @pytest.mark.run("host")
@@ -183,7 +188,7 @@ def test_commands_really_ran_at_the_same_time(run: Run, record_property) -> None
     assert most >= AT_ONCE / 2
 
 
-@pytest.mark.run("host")
+@pytest.mark.run(*SCENARIOS)
 def test_the_log_adds_up_to_the_files_that_are_left(run: Run) -> None:
     none_of(left_problems(run))
 
@@ -202,7 +207,7 @@ def test_every_connection_and_query_names_a_process_of_the_agent(run: Run) -> No
     }
 
 
-@pytest.mark.run("host", "verify", "llm-pipe", "llm-pty")
+@pytest.mark.run(*SCENARIOS, "verify", "llm-pipe", "llm-pty")
 def test_the_stored_raw_logs_give_the_same_events_again(run: Run, tmp_path: Path) -> None:
     """The run directory alone is enough, on another machine and later. The service that wrote it is not needed."""
     none_of(few(rebuild_problems(run, tmp_path)))

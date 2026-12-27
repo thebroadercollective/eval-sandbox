@@ -1157,8 +1157,18 @@ def test_packets_that_escape_reach_nobody() -> None:
         assert any(address in network for network in nobody), f"{address} may belong to somebody"
 
 
+def test_only_the_harness_tools_downloads_and_only_if_it_is_asked_for() -> None:
+    """Its setup script goes to PyPI and npm directly, which the owner has to allow."""
+    for registries in (False, True):
+        cfg = config.parse(runner.render_config(CLIENT, registries=registries))
+        assert "tools" not in cfg.harness and not [name for name, h in cfg.harness.items() if h.setup]
+    cfg = config.parse(runner.render_config(CLIENT, tools=True))
+    assert [name for name, harness in cfg.harness.items() if harness.setup] == ["tools"]
+    assert not [spec for spec in runner.specs(tomllib.loads(CONFIG)) if "tools" in shlex.split(spec.command)]
+
+
 def test_every_harness_of_the_configuration_is_copied_to_the_vm() -> None:
-    cfg = config.parse(CONFIG)
+    cfg = config.parse(runner.render_config(CLIENT, tools=True))
     assert {harness.source for harness in cfg.harness.values()} == {f"{vm.WORK}/harness/{n}" for n in runner.HARNESSES}
     copied = {name for _, name in runner.harness_files()}
     assert {"llm/agent.py", "tools/agent.py", "clients/fetch.py", "clients/fetch.js"} <= copied
@@ -1205,10 +1215,11 @@ def test_only_the_working_tree_is_copied() -> None:
     assert not [part for part in parts if part.startswith(".") or part in ("__pycache__", "build")]
 
 
-def test_every_run_of_the_table_is_a_valid_command() -> None:
-    cfg = config.parse(runner.render_config(CLIENT, real_llm=("http://198.51.100.9:8000", ["x"])))
-    table = [*runner.specs(tomllib.loads(CONFIG)), runner.REGISTRY, runner.REAL]
-    assert len({spec.name for spec in table}) == len(table) == 13
+@pytest.mark.parametrize(("tools", "count"), [(False, 13), (True, 14)])
+def test_every_run_of_the_table_is_a_valid_command(tools: bool, count: int) -> None:
+    cfg = config.parse(runner.render_config(CLIENT, tools=tools, real_llm=("http://198.51.100.9:8000", ["x"])))
+    table = [*runner.specs(tomllib.loads(CONFIG), tools=tools), runner.REGISTRY, runner.REAL]
+    assert len({spec.name for spec in table}) == len(table) == count
     for spec in table:
         words = shlex.split(spec.command)
         if spec.name == "verify":
@@ -1371,6 +1382,30 @@ def test_a_live_run_that_does_not_start_well_is_stopped(tmp_path: Path, there: L
     assert there.log[-2:] == [f"{conftest.SANDBOX} stop", f"{vm.STUBNET} stop live-x"]
 
 
+def test_an_abandoned_live_run_is_neither_stopped_nor_collected(tmp_path: Path) -> None:
+    there = LiveVm()
+    live = conftest.LiveRun(there, "live-x", tmp_path / "live-x", poll=0)
+    live.start()
+    before = len(there.log)
+    live.abandon()
+    assert there.log[before:] == [f"{vm.STUBNET} stop live-x"]
+    with pytest.raises(vm.VmError, match="was abandoned"):
+        live.finish()
+
+
+@pytest.mark.parametrize("abandoned", [False, True])
+def test_at_the_end_of_a_test_its_run_is_judged_unless_it_was_abandoned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, abandoned: bool
+) -> None:
+    judged = []
+    monkeypatch.setattr(conftest, "LiveRun", lambda *_: Namespace(**given))
+    monkeypatch.setattr(assertions, "every_run", lambda run, **_: judged.append(run) or [])
+    given = {"start": lambda: None, "finish": lambda: "the run", "finished": None, "abandoned": abandoned}
+    request = Namespace(config=Namespace(getoption=lambda _: tmp_path))
+    assert len(list(conftest._live(LiveVm(), request, "test_x", None))) == 1
+    assert judged == ([] if abandoned else ["the run"])
+
+
 # --- the runner -------------------------------------------------------------------------------------------------------
 
 
@@ -1463,7 +1498,7 @@ def a_pass(good: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     def make(untested: tuple[str, ...] = (), **options) -> tuple[runner.Pass, FakeVm]:
         monkeypatch.setattr(runner.Pass, "pytest", lambda self, name, *_, **__: (int(name not in untested), []))
-        given = dict(fresh=False, reuse=False, only=None, internet=False, real_llm=None) | options
+        given = dict(fresh=False, reuse=False, only=None, internet=False, tools=False, real_llm=None) | options
         there = FakeVm(good)
         return runner.Pass(there, tmp_path, Namespace(**given), sleep=lambda _: None), there
 
@@ -1471,9 +1506,9 @@ def a_pass(good: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def test_a_full_pass_does_everything_that_was_planned(a_pass, tmp_path: Path) -> None:
-    whole, there = a_pass(fresh=True, internet=True)
+    whole, there = a_pass(fresh=True, internet=True, tools=True)
     assert whole.run() == 0
-    runs = [spec.name for spec in runner.specs(tomllib.loads(CONFIG))]
+    runs = [spec.name for spec in runner.specs(tomllib.loads(CONFIG), tools=True)]
     parts = {"rest", "live", "reboot", "after-reboot", "registry", "unit", "ruff"}
     assert json.loads((tmp_path / "results.json").read_text()) == dict.fromkeys([*runs, *parts], [])
     timed = {entry["stage"] for entry in json.loads((tmp_path / "timings.json").read_text())}
@@ -1481,6 +1516,21 @@ def test_a_full_pass_does_everything_that_was_planned(a_pass, tmp_path: Path) ->
         f"{do} {n}" for do in ("run", "check") for n in runs
     } <= timed
     assert there.log[0] == "rollback" and there.count == len(runs) + 2
+
+
+def test_without_the_tools_a_pass_says_what_it_left_out(a_pass, tmp_path: Path, capsys) -> None:
+    run, there = a_pass()
+    assert run.run() == 3
+    results = json.loads((tmp_path / "results.json").read_text())
+    assert "packages" not in results and results["host"] == results["churn"] == []
+    assert results["left out"] == ["the run packages: it needs the packages of the harness `tools`"]
+    assert "LEFT OUT  the run packages" in capsys.readouterr().out
+    commands = [line for line in there.log if line.startswith(runner.SANDBOX + " run")]
+    assert f"{runner.SANDBOX} run churn -- --no-npm" in commands and not [c for c in commands if " tools" in c]
+    # Something that failed must not be hidden behind it.
+    run, there = a_pass()
+    there.fail = "run clients"
+    assert run.run() == 1
 
 
 def test_the_installation_is_confirmed_by_new_logins_of_the_user_who_calls_sudo(a_pass) -> None:
@@ -1626,6 +1676,29 @@ def test_missing_data_and_a_skipped_test_are_problems(good: Path, tmp_path: Path
     assert (count, len(problems)) == (2, 1) and "host was not collected" in problems[0]
     count, problems, _ = select(good, tmp_path, "-m", "live")
     assert (count, len(problems)) == (1, 1) and "skipped: EVAL_VM is not set" in problems[0]
+
+
+@pytest.mark.parametrize("tools", [False, True])
+def test_a_test_that_needs_the_tools_is_left_out_without_them(good: Path, tmp_path: Path, tools: bool) -> None:
+    """With the real pytest. What was left out is neither counted as a test nor as a failure."""
+    folder = tmp_path / "suite"
+    folder.mkdir()
+    (folder / "test_suite.py").write_text(
+        "import pytest\npytestmark = pytest.mark.run('clients')\n"
+        "def test_x(run): pass\n"
+        "@pytest.mark.tools\ndef test_y(run): pass\n"
+        "def test_z(run): pytest.skip('for another reason')\n"
+    )
+    (folder / "conftest.py").write_text("from tests.e2e.conftest import *\n")
+    here = runner.Pass(None, good.parent, Namespace(tools=tools))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(runner, "HERE", folder)
+        patch.setenv("PYTHONPATH", str(runner.ROOT))
+        count, problems = here.pytest("clients", "--run", "clients", timeout=30)
+    assert count == (3 if tools else 2)
+    assert len(problems) == 1 and "skipped: for another reason" in problems[0]
+    assert len(here.left_out) == (0 if tools else 1)
+    assert tools or re.search(r"::test_y\[clients\]: it needs the packages", here.left_out[0])
 
 
 def test_a_test_that_would_never_be_selected_is_an_error(good: Path, tmp_path: Path) -> None:

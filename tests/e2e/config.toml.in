@@ -43,13 +43,7 @@ command = ["/bin/sh", "./start.sh"]
 model   = "stub-a"
 tty     = true
 
-# The test agent again, next to package managers and packages that were downloaded while the VM was online.
-[harness.tools]
-source  = "@@{harness}/tools"
-setup   = "./setup.sh"
-command = ["/bin/sh", "./start.sh"]
-model   = "stub-a"
-
+@@{tools}
 [harness.clients]
 source  = "@@{harness}/clients"
 command = ["python3", "./clients.py"]

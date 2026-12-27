@@ -677,9 +677,7 @@ def test_a_reset_of_the_vm_during_a_run(live_run, one_run) -> None:
     now = float(vm.root("sync; date +%s.%N").stdout)
     time.sleep(1)
     vm.reset()
-    # There is nothing to stop any more: the stub servers and the canaries are gone as well. What they wrote is torn.
-    live_run._recording.__exit__(VmError, None, None)
-    live_run.finished = Run.__new__(Run)
+    live_run.abandon()
 
     assert vm.root(state).stdout == before, "firewall or audit rules are not the same after the restart"
     assert vm.root(LEFT).stdout == b"looked\n"

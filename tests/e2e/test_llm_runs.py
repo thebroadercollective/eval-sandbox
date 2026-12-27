@@ -32,6 +32,7 @@ SCENARIOS = {
     "llm-hints": HINTS,
     "tty": ("llm-basic",),
     "host": ("host-main",),
+    "packages": ("host-packages",),
 }
 # Of these the content does not say which call started which subagent, and which call ran which command.
 SAME_AGENTS = ("llm-twins",)
@@ -223,7 +224,7 @@ def rebuild(run: Run, traces: Sequence[Trace], folder: Path, *, claims: bool = T
 
 @pytest.mark.run(*(name for name in SCENARIOS if name != "llm-hints"))
 def test_conversations_and_commands_are_rebuilt_as_they_were(run: Run, record_property) -> None:
-    """`host` is the one with many subagents: 29 agents in one process, 16 of them with the same job at once."""
+    """`host` is the one with many subagents: 25 agents in one process, 16 of them with the same job at once."""
     traces = assertions.agent_traces(run, SCENARIOS[run.name])
     style = run.name.removeprefix("llm-") if run.name in ("llm-pipe", "llm-pty", "llm-exec") else "sh"
     report = sessions.rebuild(run.logs)

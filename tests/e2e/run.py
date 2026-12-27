@@ -7,6 +7,8 @@
     --reuse      install nothing. Refused if the VM has another version than the working tree
     --only       only these parts, for example: --only clients llm-sh live. `--list` shows all names
     --internet   also the `registry` run, which downloads from PyPI and npm. Only with the owner's agreement
+    --tools      also the harness `tools`, whose setup downloads a few packages from PyPI and npm directly, not through
+                 the registry proxy. Only with the owner's agreement. Without it, whatever needs them is left out
     --real-llm   also the `real` run, against a real model server: http://ADDRESS:PORT
 
 vm.py describes the environment variables. Only one thing at a time happens on the VM; everything else overlaps with it:
@@ -14,6 +16,7 @@ the unit tests run during the installation, and each run is collected and checke
 
 Everything goes to build/e2e/<time>/: `results.json`, `timings.json` with the duration of every stage, and one directory
 per run. Exit code 0 means that everything that was planned was done and passed. A skipped test counts as a failure.
+Exit code 3: it passed, but without --tools something was left out. `left out` in `results.json` lists it.
 """
 
 import argparse
@@ -41,6 +44,7 @@ if __name__ == "__main__":
 
 from eval_sandbox import config  # noqa: E402
 from tests.e2e import assertions  # noqa: E402
+from tests.e2e.conftest import LEFT_OUT  # noqa: E402
 from tests.e2e.vm import STUBNET, WORK, Recording, Vm, VmError  # noqa: E402
 
 HERE = ROOT / "tests" / "e2e"
@@ -103,7 +107,7 @@ def verify() -> str:
     return shlex.join(["/opt/eval-sandbox/venv/bin/python", "-I", "-c", code])
 
 
-def specs(cfg: dict) -> list[Spec]:
+def specs(cfg: dict, *, tools: bool = False) -> list[Spec]:
     basic = ("llm-basic", "llm-parallel", "llm-nested")
     return [
         Spec("verify", verify(), assertions.stub_agrees),
@@ -112,13 +116,22 @@ def specs(cfg: dict) -> list[Spec]:
         llm("llm-hard", ("llm-twins", "llm-twins-distinct", "llm-faults")),
         llm("llm-hints", ("llm-parallel", "llm-twins"), hints=True),
         llm("tty", ("llm-basic",), tty=True),
-        Spec("host", sandbox("tools", "host-main")),
-        Spec("churn", sandbox("churn"), timeout=2400),
+        Spec("host", sandbox("llm", "host-main")),
+        *([PACKAGES] if tools else []),
+        Spec("churn", sandbox("churn", *([] if tools else ["--no-npm"])), timeout=2400),
     ]
 
 
+PACKAGES = Spec("packages", sandbox("tools", "host-packages"))
 REGISTRY = Spec("registry", sandbox("clients", "--registries"), assertions.registries)
 REAL = Spec("real", sandbox("real", "--prompt", SAMPLE_PROMPT), assertions.real_model, timeout=1800)
+# The test agent again, next to package managers and packages that its setup downloads while the VM is online.
+TOOLS = f"""[harness.tools]
+source  = "{WORK}/harness/tools"
+setup   = "./setup.sh"
+command = ["/bin/sh", "./start.sh"]
+model   = "stub-a"
+"""
 # What is not a run: tests that need several collected runs, tests that need the VM, and the restart.
 PARTS = ("rest", "live", "reboot")
 
@@ -172,7 +185,9 @@ def served_models(url: str) -> list[str]:
         return [model["id"] for model in json.load(reply)["data"]]
 
 
-def render_config(ssh_from: str, *, registries: bool = False, real_llm: tuple[str, Sequence[str]] | None = None) -> str:
+def render_config(
+    ssh_from: str, *, registries: bool = False, tools: bool = False, real_llm: tuple[str, Sequence[str]] | None = None
+) -> str:
     """The test configuration. Raises `config.ConfigError` here, and not only on the VM, if it is not valid."""
     if "%" in ssh_from:
         raise VmError("you are connected over a link-local IPv6 address: put the VM's IPv4 address into EVAL_VM")
@@ -190,6 +205,7 @@ def render_config(ssh_from: str, *, registries: bool = False, real_llm: tuple[st
         "ssh_from": ssh_from,
         "harness": f"{WORK}/harness",
         "registries": '"pypi", "npm"' if registries else "",
+        "tools": TOOLS if tools else "",
         "real_llm": real,
     }
     text = (HERE / "config.toml.in").read_text(encoding="utf-8")
@@ -234,6 +250,7 @@ class Pass:
         self.out = out
         self.options = options
         self.results: dict[str, list[str]] = {}
+        self.left_out: list[str] = []
         self.timings: list[dict] = []
         self.planned: list[str] = []
         self._sleep = sleep
@@ -290,6 +307,8 @@ class Pass:
         if unknown := set(chosen or ()) - set(known):
             raise VmError(f"unknown: {', '.join(sorted(unknown))}. There is {', '.join(known)}")
         self.planned = [name for name in known if not chosen or name in chosen]
+        if not chosen and not self.options.tools:
+            self.left_out.append(f"the run {PACKAGES.name}: it needs the packages of the harness `tools`")
         try:
             if not chosen:
                 self.planned += ["unit", "ruff"]
@@ -322,24 +341,29 @@ class Pass:
             self.execute(REGISTRY)
 
     def _specs(self, cfg: dict) -> list[Spec]:
-        return specs(cfg) + ([REAL] if self.options.real_llm else [])
+        return specs(cfg, tools=self.options.tools) + ([REAL] if self.options.real_llm else [])
 
     def report(self) -> int:
         for name in self.planned:
             if name not in self.results:
                 self.results[name] = ["was not done"]
-        (self.out / "results.json").write_text(json.dumps(self.results, indent=1) + "\n")
+        left_out = {"left out": sorted(self.left_out)} if self.left_out else {}
+        (self.out / "results.json").write_text(json.dumps(self.results | left_out, indent=1) + "\n")
         print()
         for name, problems in self.results.items():
             print(f"{'FAILED' if problems else 'ok':8}{name}")
             for problem in problems:
                 print("          " + problem.replace("\n", "\n          "))
+        for what in left_out.get("left out", ()):
+            print(f"LEFT OUT  {what}")
         if self.options.only:
             print("\nOnly a part of the tests was done.")
         slowest = sorted(self.timings, key=lambda entry: -entry["seconds"])[:5]
         print("\nslowest: " + ", ".join(f"{entry['stage']} {entry['seconds']} s" for entry in slowest))
         print(f"{time.monotonic() - self._began:.0f} s in all. Everything is in {self.out}")
-        return 1 if any(self.results.values()) or not self.results else 0
+        if any(self.results.values()) or not self.results:
+            return 1
+        return 3 if left_out else 0
 
     # Before the runs
 
@@ -354,7 +378,7 @@ class Pass:
         url = self.options.real_llm
         self.ssh_from = client_address(connection)
         self.real_llm = (url, served_models(url)) if url else None
-        self.config = render_config(self.ssh_from, real_llm=self.real_llm)
+        self.config = render_config(self.ssh_from, tools=self.options.tools, real_llm=self.real_llm)
         with self.stage("copy"):
             self.copy()
         with self.stage("stub network"):
@@ -479,16 +503,23 @@ class Pass:
         )
 
     def pytest(self, name: str, *selection: str, timeout: float = 1800) -> tuple[int, list[str]]:
-        """Run tests of this directory on what has been collected. Returns how many there were, and what is wrong."""
+        """Run tests of this directory on what has been collected. Returns how many there were, and what is wrong.
+
+        A test that was left out is neither: it did not pass, and that it was not done is no mistake.
+        """
         report, log = self.out / f"pytest-{name}.xml", self.out / f"pytest-{name}.log"
         argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(HERE), *selection]
-        argv += [f"--collected={self.out}", f"--junitxml={report}"]
+        argv += [f"--collected={self.out}", f"--junitxml={report}", *(["--tools"] if self.options.tools else [])]
         try:
             with open(log, "wb") as file:
                 done = subprocess.run(argv, cwd=ROOT, stdout=file, stderr=subprocess.STDOUT, timeout=timeout)
         except subprocess.TimeoutExpired:
             return 0, [f"the tests did not end within {timeout:g} s, see {log}"]
-        return read_junit(report, done.returncode, log)
+        count, problems = read_junit(report, done.returncode, log)
+        left_out = [problem for problem in problems if f": skipped: {LEFT_OUT}" in problem]
+        with self._lock:
+            self.left_out += [problem.replace(f"skipped: {LEFT_OUT}", "") for problem in left_out]
+        return count - len(left_out), [problem for problem in problems if problem not in left_out]
 
     # The last parts
 
@@ -513,7 +544,7 @@ class Pass:
 
     def allow_registries(self) -> None:
         """Only for the last run: with this configuration the VM may reach the internet."""
-        self.config = render_config(self.ssh_from, registries=True, real_llm=self.real_llm)
+        self.config = render_config(self.ssh_from, registries=True, tools=self.options.tools, real_llm=self.real_llm)
         with self.stage("allow registries"):
             self.vm.root(f"rm -f {WORK}/installed")
             self.vm.write(self.config.encode(), "/etc/eval-sandbox/config.toml")
@@ -546,6 +577,7 @@ def parse(argv: Sequence[str] | None) -> argparse.Namespace:
     start.add_argument("--reuse", action="store_true", help="use what is installed on the VM")
     parser.add_argument("--only", nargs="+", metavar="NAME", help="only these parts")
     parser.add_argument("--internet", action="store_true", help="also test the real registries")
+    parser.add_argument("--tools", action="store_true", help="also what needs packages downloaded without our proxy")
     parser.add_argument("--real-llm", metavar="URL", help="also test with a real model server")
     parser.add_argument("--list", action="store_true", help="print the names for --only")
     return parser.parse_args(argv)
@@ -554,7 +586,7 @@ def parse(argv: Sequence[str] | None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     options = parse(argv)
     if options.list:
-        print("\n".join([spec.name for spec in specs({"site": []})] + list(PARTS)))
+        print("\n".join([spec.name for spec in specs({"site": []}, tools=options.tools)] + list(PARTS)))
         return 0
     try:
         vm = Vm.from_env()
