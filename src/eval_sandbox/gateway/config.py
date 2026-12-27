@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
+from eval_sandbox.constants import EFFORTS
+
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _TOP_KEYS = {"listen", "endpoints"}
 _ENDPOINT_KEYS = {"name", "url", "models", "thinking_budget", "max_effort"}
@@ -27,10 +28,11 @@ class GatewayConfig:
     host: str
     port: int
     endpoints: tuple[Endpoint, ...]
-    # The unit may use 2 GiB of memory and 16,384 descriptors. Together these limits keep the worst case below both.
+    # The unit may use 2 GiB of memory and 65,536 descriptors. What these add up to: docs/plan/3-llm.md, section 3.4.
     max_body: int = 16 * 1024 * 1024
     max_held: int = 256 * 1024 * 1024  # all request bodies in memory. Each one leaves it once the model server has it
-    max_connections: int = 256  # from the harness. The firewall counts too, but not connections that were reset
+    max_held_headers: int = 8 * 1024 * 1024  # the same for headers. In memory they take up to 8 times as much
+    max_connections: int = 1024  # from the harness. The firewall counts too, but not connections that were reset
     max_headers: int = 64  # per request
     max_header_size: int = 4096  # of one header, and of the request line
     body_timeout: float = 300  # for the harness to finish sending a request body

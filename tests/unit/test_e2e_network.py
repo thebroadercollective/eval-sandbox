@@ -563,63 +563,97 @@ def test_the_largest_message_fills_a_datagram_and_is_answered() -> None:
 SMALL = {  # a load that is over quickly. The limits of the gateway below are as small
     "host": "127.0.0.1",
     "alone": 0.3,
-    "together": 1.2,
+    "together": 1.7,
+    "values": 5_000,
     "body": 200_000,
-    "queued": 20_001,
+    "small": 20_000,
     "part": 60_000,
-    "connections": {"lists": (1, 0.1), "objects": (1, 0.1), "small": (1, 0.1)}
-    | {"ordinary": (1, 0.1), "waiting": (2, 0.5), "unfinished": (8, 0.5)},
+    "repeated": 100_000,
+    "connections": {
+        "checked": (1, 0.1, 0),
+        "small": (1, 0.1, 0),
+        "ordinary": (1, 0.1, 0),
+        "unread": (4, 0.1, 0),
+        "unfinished": (18, 0.1, 0.4),  # more than fit into 1,000,000 bytes
+        "quiet": (4, 0.1, 0.5),
+        "headers": (6, 0.1, 0.6),  # two of them fit into 700,000 bytes
+        "late": (20, 0.1, 0.7),
+    },
 }
+SMALL_LIMITS = {"max_body": 200_000, "max_held": 1_000_000, "max_held_headers": 700_000, "max_connections": 40}
 
 
-@pytest.fixture(scope="module")
-def load_and_log(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict, list[dict]]:
-    """What the program says after it has met the real gateway, and the directory with the gateway's log."""
-    folder = tmp_path_factory.mktemp("greedy")
-    (folder / "meta.json").write_text(json.dumps({"run": "test-run"}))
-    scenario = SOURCE.parent / "harness/verify.json"
+def greedy(folder: Path, load: dict, **limits: int) -> tuple[Path, dict, list[dict]]:
+    """What the program says after it has met the real gateway, and the gateway's log."""
+    folder.mkdir(exist_ok=True)
+    scenarios = [SOURCE.parent / f"scenarios/{name}.json" for name in ("llm-parallel", "llm-twins")]
     with (
-        StubServer([scenario], models=("stub-a",)) as stub,
-        GatewayThread(folder / "run", endpoint(stub.url, "stub-a"), max_body=200_000, max_held=400_000) as gateway,
+        StubServer(scenarios, models=("stub-a",)) as stub,
+        GatewayThread(folder / "run", endpoint(stub.url, "stub-a"), **limits) as gateway,
     ):
-        load = json.dumps(network.AT_THE_LIMITS | SMALL | {"port": gateway.port})
+        load = json.dumps(network.AT_THE_LIMITS | SMALL | load | {"port": gateway.port})
         argv = [sys.executable, "-c", network.GREEDY, load]
         env = {"EVAL_MODEL": "stub-a"}
         done = subprocess.run(argv, env=env, cwd=folder, capture_output=True, text=True, timeout=60)
+        ended = lambda: len(gateway.events("llm.request")) == len(gateway.events("llm.response"))  # noqa: E731
+        gateway.wait_for(ended)
     assert (done.returncode, done.stderr) == (0, "")
     assert (folder / "load-ended").exists()
-    last, *lines = map(json.loads, done.stdout.splitlines())
-    return folder / "run" / "llm.jsonl", last, lines
+    said, *lines = map(json.loads, done.stdout.splitlines())
+    return folder / "run" / "llm.jsonl", said, lines
 
 
-def test_whoever_is_refused_must_be_in_the_log(load_and_log, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    path, last, lines = load_and_log
+def logged(path: Path) -> list[tuple[str, dict, dict]]:
+    events = map(json.loads, path.read_text().splitlines())
+    return [(event["event"], event["data"], {"conn": event["conn"], "ts": event["ts"]}) for event in events]
+
+
+def test_a_load_must_reach_every_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path, said, lines = greedy(tmp_path / "gateway", {}, **SMALL_LIMITS)
     monkeypatch.setattr(network, "AT_THE_LIMITS", network.AT_THE_LIMITS | SMALL)
-    events = [
-        (event["event"], event["data"], {"conn": event["conn"]}) for event in map(json.loads, path.open()) if event
-    ]
-    # The gateway closes such a connection without a reply. Here there are not enough connections for that.
-    cut = {"exchange_id": "x", "rule": "busy", "message": "llm-gateway: 256 connections are in use", "http": None}
-    events.append(("llm.denied", cut, {"conn": "tcp:10.200.0.2:1>10.200.0.1:8100#1"}))
-    lines = [{"kind": "waiting", "port": 1, "status": None, "id": None, "left": False}, *lines]
+    events = logged(path)
 
-    def judge(changed: list | None = None, last: dict = last, lines: list[dict] = lines) -> str:
+    def judge(changed: list | None = None, said: dict = said, lines: list[dict] = lines) -> str:
         run = write_run(tmp_path, {"llm": events if changed is None else changed})
-        return problems(lambda: network.refusal_problems(run, last, lines))
+        return problems(
+            lambda: network.account_problems(run, said, lines) + network.limit_problems(run, said, lines),
+        )
+
+    assert judge() == "", network.outcomes(lines)
+    for message in ("connections are in use", "too many large requests", "too many large headers", "must be a boolean"):
+        assert "did not reach" in judge([e for e in events if message not in e[1].get("message", "")])
+    complete = [(e, d | {"end_reason": "complete"} if e == "llm.response" else d, more) for e, d, more in events]
+    assert "did not reach: replies that nobody reads" in judge(complete)
+    assert "not every kind" in judge(lines=[line for line in lines if line["kind"] != "quiet"])
+    assert "an ordinary request" in judge(said=said | {"answered_after": 25})
+    assert "an ordinary request" in judge(lines=[*lines, lines[-1] | {"status": None, "id": None, "port": None}])
+
+
+def test_whoever_is_not_served_must_be_in_the_log(tmp_path: Path) -> None:
+    count = 40
+    load = {"alone": 0, "together": 0, "connections": {"ordinary": (count, 60, 0)}}
+    path, said, lines = greedy(tmp_path / "gateway", load)
+    events = logged(path)
+    asked = [n for n, (event, *_) in enumerate(events) if event == "llm.request"]
+    assert len(asked) == count + 1
+
+    def judge(changed: list | None = None, said: dict = said, lines: list[dict] = lines, count: int = count) -> str:
+        run = write_run(tmp_path, {"llm": events if changed is None else changed})
+        return problems(lambda: network.at_once_problems(run, said, lines, count))
 
     assert judge() == ""
-    assert {400, 529, None} <= {line["status"] for line in lines}
-    denied = [n for n, (event, *_) in enumerate(events) if event == "llm.denied"]
-    assert len(denied) > 10
-    for n in (denied[0], denied[len(denied) // 2]):
-        assert "1 of" in judge(events[:n] + events[n + 1 :])
-    assert "limit on connections" in judge(events[:-1])
-    for message, name in (("too many large", "bodies in memory"), ("must be a boolean", "check of a large body")):
-        assert name in judge([event for event in events if message not in event[1].get("message", "")])
-    assert "no llm.denied" in judge([])
-    assert "not every kind" in judge(lines=[line for line in lines if line["kind"] != "objects"])
-    assert "an ordinary request" in judge(last={"answered_after": 25})
-    assert "an ordinary request" in judge(lines=[*lines, lines[-1] | {"status": None, "port": None}])
+    for n in (asked[0], asked[-1]):
+        assert "the log does not know" in judge(events[:n] + events[n + 1 :])
+    first, *others = lines
+    silent = first | {"status": None, "id": None}  # closed without a reply
+    assert "not all were served" in judge(lines=[silent, *others])
+    n = next(n for n in asked if events[n][1]["exchange_id"] == first["id"])
+    assert "1 of 41 requests are not in the log" in judge(events[:n] + events[n + 1 :], lines=[silent, *others])
+    assert "no request was made" in judge(said=said | {"began": said["began"] + 3600})
+    assert "no connection" in judge(lines=[silent | {"port": None, "error": "reset"}, *others])
+    assert "no end" in judge(lines=[silent | {"left": True}, *others])
+    assert "nobody was refused" in judge([*events] * 40, lines=[*others] * 40, count=1500)
+    assert "only 40" in judge(lines=others)
 
 
 @pytest.fixture
@@ -638,13 +672,23 @@ def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]
     (group / "memory.events").write_text("low 0\nmax 3\noom 0\noom_kill 0\n")
     (process / "status").write_text("Name:\tpython\nVmHWM:\t  700000 kB\n")
     script = network.MEMORY.replace('"/sys/fs/cgroup"', f'"{tmp_path}"').replace("/proc/", f"{tmp_path}/")
-    return tmp_path, script
+    pause = "time.sleep(0.05)"
+    assert script.count(pause) == 1
+    return tmp_path, script.replace(pause, f"{pause}; open('{tmp_path}/seen', 'w').close()")
+
+
+def wait_for_sample(folder: Path) -> None:
+    """Until the program has read all files at least once."""
+    deadline = time.monotonic() + 15
+    while not (folder / "seen").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
 
 
 def test_cached_files_do_not_count_as_used(service: tuple[Path, str], box: network.Sandbox) -> None:
     folder, script = service
     talk = box.begin(box.agent_python, script, "eval-gateway", folder / "ended")
-    time.sleep(0.4)
+    wait_for_sample(folder)
     assert not talk.done()
     (folder / "ended").touch()
     _, [found] = talk.result()
@@ -657,7 +701,7 @@ def test_cached_files_do_not_count_as_used(service: tuple[Path, str], box: netwo
 def test_a_service_that_ends_is_reported(service: tuple[Path, str], box: network.Sandbox) -> None:
     folder, script = service
     talk = box.begin(box.agent_python, script, "eval-gateway", folder / "ended")
-    time.sleep(0.4)
+    wait_for_sample(folder)
     (folder / "group" / "memory.stat").unlink()
     _, [found] = talk.result()
     assert not found["whole"] and found["samples"]

@@ -106,7 +106,8 @@ record() {
 
   local n
   for n in 1 2; do
-    start "stub-llm-$n" --service-type=exec -p NetworkNamespacePath=$NETNS -- \
+    # The usual limit of 1,024 descriptors would end the tests with a thousand connections.
+    start "stub-llm-$n" --service-type=exec -p NetworkNamespacePath=$NETNS -p LimitNOFILE=8192 -- \
       "${python[@]}" "$SRC/tests/e2e/stub_llm.py" \
       --scenario "$SRC"/tests/e2e/scenarios/*.json "$SRC/tests/e2e/harness/verify.json" \
       --host "10.99.0.$((9 + n))" --port 8000 --record "$dir/llm-$n.jsonl" \

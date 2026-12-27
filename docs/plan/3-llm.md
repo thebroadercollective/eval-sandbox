@@ -1,5 +1,8 @@
 # Plan 3: LLM gateway, sessions, stub model server, test agent
 
+**Implemented.** The reference for the request policy (2), forwarding and limits (3), the output of `sessions` (4.5), the stub and the test agent (5), and the events (6).
+Overtaken by the code: the matching rules (4.6; `toolmatch.py` is stricter, and commands in plain text are not matched, so D14 is dropped). Section 7 is history.
+
 Implements R3 (LLM half), R6b, and the LLM side of R8 and R10. Based on `docs/design.md`, `docs/research/llm-gateway.md`
 ("the spec") and `contracts.md`. Places where this plan differs from them are marked **[D1]**, **[D2]** … and listed in
 section 9 with the reason.
@@ -59,7 +62,8 @@ class GatewayConfig:
     endpoints: tuple[Endpoint, ...]
     max_body: int = 16 * 1024 * 1024
     max_held: int = 256 * 1024 * 1024     # all request bodies in memory
-    max_connections: int = 256            # from the harness
+    max_held_headers: int = 8 * 1024 * 1024      # the same for headers
+    max_connections: int = 1024           # from the harness
     max_headers: int = 64                 # per request
     max_header_size: int = 4096           # of one header, and of the request line
     body_timeout: float = 300      # for the harness to finish sending a request body
@@ -72,7 +76,7 @@ def load(path: Path) -> GatewayConfig      # raises ValueError
 ```
 
 - The JSON holds only `listen` and `endpoints`, and every key shown is required. The limits are constants; tests set them
-  through the dataclass. Together they keep the worst case below `MemoryMax=2G` and `LimitNOFILE=16384` (3.4).
+  through the dataclass. Together they keep the worst case below `MemoryMax=2G` and `LimitNOFILE=65536` (3.4).
 - `ValueError` for: unknown or missing keys, a scheme other than `http` or `https`, a host that is not an IP literal, a path,
   query or user info in the URL, no endpoints, an endpoint without models, a model listed twice, an unknown `max_effort`. A
   missing port becomes 80 or 443.
@@ -266,18 +270,19 @@ _Server(self, handler_cancellation=True, auto_decompress=False, access_log=None,
         max_headers=…, max_field_size=…, max_line_size=…)            # web.Server with our _Protocol
 aiohttp.ClientSession(connector=TCPConnector(force_close=True, limit=0), cookie_jar=DummyCookieJar(),
            timeout=ClientTimeout(total=None, sock_connect=cfg.connect_timeout),
-           auto_decompress=False, trust_env=False, skip_auto_headers=("User-Agent",), read_bufsize=65536)
+           auto_decompress=False, trust_env=False, skip_auto_headers=("User-Agent",), read_bufsize=16384)
 ```
 
 | Setting | Why |
 |---|---|
 | `handler_cancellation=True` | off by default; without it a harness that disconnects during a long silence is noticed only at the next write **[src]** |
 | `request_factory` | the only place that sees malformed HTTP. For unparseable requests aiohttp calls it with method `UNKNOWN` and then sends its own 400 without calling the handler **[src]**. The factory emits `llm.denied` with rule `http_malformed` in that case. It returns `web.BaseRequest(…)`, as aiohttp's own factory does, but with `/` as the parsed URL: nothing uses it, and reading the host of `http://xn--/` raises. An exception here would end the task that serves the connection and leave the socket open, so every one is caught, logged as `http_malformed`, and closes the connection |
-| `_Protocol`, a subclass of aiohttp's `RequestHandler` | the limits and checks of 3.2 that aiohttp lacks. It uses `_current_request`, `_messages`, `_message_tail` and `_request_in_progress`, which are private: look at them when aiohttp is upgraded |
+| `_Protocol`, a subclass of aiohttp's `RequestHandler` | the limits and checks of 3.2 that aiohttp lacks. It uses `_current_request`, `_messages`, `_message_tail`, `_parser`, `_request_count` and `_task_handler`, which are private. A test fails when an upgrade changes how aiohttp uses them |
 | no `sock_read` | aiohttp may let it run out while a slow harness holds us up **[run]**, and starts it only when the request is sent. `_forward` puts `idle_timeout` around each wait instead |
 | `force_close=True` upstream | vLLM closes idle connections after 5 s **[src]**, and aiohttp does not retry a POST that lands on one **[src]**. Reuse would cause random 502s to save under a millisecond on a LAN. Closing is also how vLLM learns that a request was abandoned |
 | `limit=0` | the default of 100 connections would queue subagents silently |
-| `read_bufsize` | the default is 256 KiB per stream **[src]** |
+| `backlog=1024` | how many connections the kernel keeps for us until we accept them. The kernel allows at most `net.core.somaxconn`, 4,096 on Ubuntu 24.04. See 3.2 for a burst that is larger |
+| `read_bufsize`, and `max_size` of each transport | how much is held and read at a time. The defaults are 256 KiB each **[src]** |
 | server `keepalive_timeout` | left at aiohttp's 3630 s, so an idle harness connection is not closed under it while a tool runs |
 
 **`handle`**, in order. Every step that touches the log or the store goes through `_emit` or `_stored`, which call `on_fatal`
@@ -388,7 +393,7 @@ first**: `json.loads(bytes)` also accepts UTF-16 and UTF-32 **[run]**.
 | Same key twice in any object. Compared after unescaping, so `"a"` and `"\u0061"` are the same key | refused in `object_pairs_hook`; `path` is null, the message names the key | `json_duplicate_key` |
 | `NaN`, `Infinity`, `-Infinity`; a float that overflows, such as `1e999`, which Python turns into `inf` **[run]**; an integer over 4300 digits **[run]** | refused | `json_number` |
 | Nesting so deep that the parser raises `RecursionError` (between 5,000 and 20,000 levels **[run]**), or more than 64 levels inside a free-form value | refused | `json_depth` |
-| More than 2,000,000 opening braces. 16 MiB of nothing but objects would take 800 MB to check **[run]** | refused | `json_size` |
+| More than 1,000,000 of the characters `,`, `[` and `{`, counted in the raw bytes, strings included. Each value but the first follows one. 16 MiB of nested lists would take 760 MiB to check, a million values take at most 320 **[run]**. Code has 2 % of them, JSON 6 to 10 %, a table of small numbers 33 %, so honest text reaches the limit at 2.9 MiB at the earliest, and is then longer than a model can read | refused | `json_size` |
 | Top level is not an object | refused | `field_type` |
 | Lone surrogate escapes such as `"\ud800"` | accepted | – |
 
@@ -541,15 +546,33 @@ What the harness gets when it fails:
 - **A request that comes before the reply to the last one** ends the connection and what is going on there. aiohttp would
   queue up to 32 of them and then stop reading, so that it neither notices a reset nor tells vLLM **[run]**. No client of
   the Messages API does this.
+- **Every connection that we accept and that sends something is in the record.** One that ends before the headers of a
+  request are complete, or that is reset before anything could be read from it, is logged as `client_gone` with `status` and
+  `http` null. The only connection without an event is one that is closed in the normal way without having sent a byte, or
+  after its last request: nothing was said on it. macOS refuses to set options on a connection that was reset before we
+  accept it **[run]**; aiohttp then never begins to serve it, so `connection_made` logs it.
+- **A connection that we have not accepted cannot be in the record.** It waits in the kernel's queue (`backlog`). If the
+  queue is full, Linux drops the client's packets, and they are sent again, the first time after about 1 s: the harness sees
+  a slow connection, not an error. It would be reset only with `net.ipv4.tcp_abort_on_overflow`, which is off by default
+  **[src]**. macOS has a queue of 128 and resets what does not fit **[run]**, so a burst can be judged only on the VM.
 - **The label**, `tcp:<peer ip>:<peer port>><local ip>:<local port>#<n>`, belongs to the connection. `n` counts connections
   in this process.
 - **The owner** is looked up for every request, because a connection can be handed to another process, and one failed lookup
   says nothing about the next request. `lookup("tcp", peername, sockname)`: the gateway's port is not redirected, so
   `sockname` is the original destination. The lookup waits at most 200 ms and happens while the harness waits for its reply,
   so the socket is still open. `llm.response` carries the owner that was found for its request.
-- **At most `max_connections`.** One more closes the oldest connection on which no request is going on, because harnesses
-  forget connections they no longer use. If there is none, the new one is closed and logged as `busy`. The firewall's cap of
-  4,096 cannot replace this: the kernel stops counting a connection when it is reset.
+- **At most `max_connections`.** One more is closed and logged as `busy`. No connection is ever closed to make room for
+  another: nobody can tell whether a request has just arrived on it. The number may be high, because a connection itself costs
+  little; what is sent on it is limited in bytes (3.4). The firewall's cap of 4,096 cannot replace this one: the kernel stops
+  counting a connection when it is reset.
+- **Headers count from their first byte** until aiohttp drops them, which is when the next request on the connection is
+  complete or the connection ends. `_Protocol` counts them after each read. Beyond `max_held_headers` the connection is
+  closed and logged as `busy`, and what was parsed is dropped at once (`forget`): a thousand connections can become
+  readable at the same moment, parsed headers take up to eight times as much as what arrived, and `abort()` alone keeps
+  them until the event loop comes round to it (800 connections: 450 MiB instead of 120 **[run]**). Bodies never count,
+  however little room the headers of others leave: 300 bodies of 100 to 200 kB that arrive at the same moment are all
+  served **[run]**. In a body that comes in chunks, what follows the last chunk counts, because trailers are headers and
+  aiohttp keeps them **[src]**; the framing of the chunks does not.
 - If the transport is already gone, `conn` and `pid` are null.
 - An owner with one process gives `pid`; with several, `pid=None, pids=[…]`; with none, `pid=None`.
 
@@ -575,17 +598,29 @@ What the harness gets when it fails:
 ### 3.4 Memory and descriptors
 
 An agent decides what arrives here, so the worst case is limited as a whole. All limits are fields of `GatewayConfig`, except
-those on the content of a body, which are constants in `policy.py`.
+those on the content of a body, which are constants in `policy.py`, and the sizes of single reads in `server.py`.
 
-| What | Limit | At most, about |
+| What | Limited by | At most, in MiB |
 |---|---|---|
-| Request bodies, from their first byte until vLLM has them | `max_held` | 256 MiB |
-| The one large and the one small check that run at a time | `max_body`, `MAX_OBJECTS` | 450 MB |
-| Headers: of the request that is going on and of the next one, not yet complete | `max_connections`, `max_headers`, `max_header_size` | 500 MB |
-| Descriptors: per connection one socket from the harness, one to vLLM, one `.part`, one for the lookup | `max_connections` | 1,100 |
+| The process itself | – | 45 |
+| Request bodies, from their first byte until vLLM has them, and what their buffers have in reserve | `max_held` = 256 MiB | 290 |
+| What was read of a body before it was counted: one read per connection | `max_connections` = 1,024, `READ_BYTES` = 64 KiB | 64 |
+| The one large check and the one small one that run at a time. The worst body is objects inside objects, each with a key of its own that has a character beyond U+FFFF: 402 **[run]** | `max_body`, `MAX_VALUES` | 430 |
+| The four bodies that are compressed at a time | `max_body` | 65 |
+| Headers, up to eight times their size | `max_held_headers` = 8 MiB | 64 |
+| Connections that wait for the model, 45 KiB each if they have 64 tiny headers | `max_connections`, `max_headers` | 45 |
+| Replies that nobody reads, 210 KiB each | `max_connections`, `REPLY_BYTES` = 16 KiB | 215 |
+| **Together** | | **1,220** |
 
-All of it at once came to 1.6 GB on macOS **[run]**. An honest agent stays far below: 100 subagents that send 2 MB each at the
-same moment and then all wait for the model work with these limits **[run]**.
+Descriptors: for each connection its socket, one to vLLM, one `.part` and one for the lookup, so about 4,100.
+
+That is what is in use. The allocator keeps a part of what a check has freed: on macOS, checking the worst body again and
+again brought the process to between 690 and 870 MiB instead of 440, and then no further **[run]**. With that, the sum is
+1,470 to 1,650 MiB, and the unit may have 2,048. The number that counts is the one from the VM (8.2).
+
+Everything at once, with 840 connections but without the worst body, came to 930 to 970 MiB on macOS **[run]**. An honest
+agent stays far below: 300 subagents that start at the same moment are all served, and so are 100 that send 2 MB each and
+then all wait for the model **[run]**.
 
 ---
 
@@ -927,7 +962,7 @@ Result: `{"status","decided_by","conflict","ancestry":"checked"|"unknown","hits"
 `{"pid","start","kind":"exec"|"input","ts","match","programs":[{"pid","start"}],"programs_unsure":[…]}`. With several hits
 all are listed and none is chosen.
 
-**Commands in plain text.** Some agents do not use tools: the model writes a command into its reply and the agent runs it.
+**Commands in plain text** (not built, see `contracts.md`). Some agents do not use tools: the model writes a command into its reply and the agent runs it.
 For a reply without `tool_use`, take every shell `-c` command string and every line read by a known shell in the window that
 occurs in the reply text, if it has at least 8 characters or is a whole line of the text. If there are any, write one entry
 with `tool_use_id`, `name` and `input` null and `status: "possible"`, listing all. It is never `single` **[D14]**.
@@ -1257,7 +1292,12 @@ delta. Every split of a fixture at every byte offset neither raises nor reports 
 | Every stub fault | status, `end_reason` and truncated body as in 3.1; `error` as the only event under HTTP 200 |
 | `idle_timeout` 0.5 s | 504 before headers, closed connection after |
 | Keep-alive | three requests on one connection: one label, three lookups, and each request has the owner found for it; a second connection gets another label |
-| Odd targets, bugs in the parser or the factory, resets with and without queued requests, too many connections | logged, closed, nothing left open, vLLM told; the oldest idle connection gives way |
+| Odd targets, bugs in the parser or the factory, resets with and without queued requests, more connections than allowed | logged, closed, nothing left open, vLLM told. Each connection that is not served is in the log, by its port |
+| 300 connections that all send their first request at the same moment | all are answered, nothing is denied |
+| Connections that are closed or reset after nothing, a byte, part of a request, a whole one or part of a second, also before the gateway has looked at them | each that sent something is in the record; an unfinished request once, as `client_gone` |
+| Headers | counted exactly, however requests are cut into pieces; dropped as soon as they are too much: 800 connections with 64 KiB each at the same moment add less than 130 MiB. Trailers count, the framing of chunks does not |
+| 300 bodies of 100 to 200 kB at the same moment, while headers leave less room than one read | all are served; nothing is `busy` |
+| Memory of one check | the worst bodies, each in a process of its own: under 420 MiB |
 | Budget for bodies | 529 beyond it, accepted again later, nothing stays counted; 100 subagents with long histories at once |
 | Large bodies | others are served while they are checked, one at a time; abandoned bodies do not delay the end |
 | Slow client | 20 MB reply, client stops reading: the `.part` stays far below 20 MB, then completes when reading resumes |
@@ -1337,7 +1377,7 @@ fields. Still open:
 |---|---|---|
 | A 200 ms owner lookup per request is enough | 8.2 | longer timeout; every request waits for its own |
 | aiohttp's private fields that `_Protocol` reads keep their meaning | `test_server.py`, at every upgrade | adapt `_Protocol` |
-| The worst case in 3.4 is not higher on Linux | 8.2 | lower `max_connections` or `max_held` |
+| The worst case in 3.4 is not higher on Linux | 8.2 | lower `max_held` or `max_connections` |
 | Audit time of a fork is not later than that of the child's exec | 8.2 | widen the tie in `load_processes` |
 | Audit times lag by less than 6 ms | 8.2 | raise `AUDIT_LAG`; more programs become `programs_unsure`, none become wrong |
 | Refusing unknown blocks does not stop ordinary agents | first real use | each refusal names the block; decide per block |
@@ -1367,7 +1407,7 @@ New in this revision, **to confirm**:
 |---|---|---|
 | D12 | "A `thinking` object that has `budget_tokens` becomes `adaptive`" would switch thinking *on* for `{"type": "disabled", "budget_tokens": …}`, where vLLM ignores the budget | only `type: enabled` is replaced; elsewhere the key is removed |
 | D13 | Design section 8: "the programs that shell starts before its next input line belong to that command". Too narrow for `dash`, and wrong for fast programs because audit times lag | the rule in 4.6, with `programs_unsure` |
-| D14 | Agents that write commands into plain text have no tool calls to match | entries with `status: "possible"`, never more |
+| D14 | Agents that write commands into plain text have no tool calls to match | dropped: such commands are in `host.jsonl`, but not matched |
 
 ### Needed from the other plans
 

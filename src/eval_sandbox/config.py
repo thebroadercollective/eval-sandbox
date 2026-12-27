@@ -27,7 +27,6 @@ REMOVED_PACKAGES = (
     "apport-core-dump-handler",
     "python3-apport",
 )
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 _UNITS = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
 _SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -405,8 +404,8 @@ class _Parser:
 
             thinking = t.boolean("thinking_budget", True)
             effort = t.string("max_effort", "max")
-            if effort is not None and effort not in EFFORTS:
-                self.problem(t.key("max_effort"), f"must be one of {', '.join(EFFORTS)}")
+            if effort is not None and effort not in constants.EFFORTS:
+                self.problem(t.key("max_effort"), f"must be one of {', '.join(constants.EFFORTS)}")
 
             endpoints.append(
                 dict(

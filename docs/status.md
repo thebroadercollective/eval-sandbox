@@ -26,8 +26,8 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 
 - **Wrong paths under heavy load (R9).** In load tests with about 500,000 file events, 26 had a wrong path and about 8 % had none; in a second recording it was 3 and about 2 %. The kernel writes some audit records up to half a second late. A wrong path is
   worse than none: the fix must give 0 wrong paths, and `null` where the log leaves it open. (`hostlog/dirindex.py`, `hostlog/converter.py`)
-- **Gateway (R6b).** More than 256 new connections at once were partly dropped without a log entry, and memory came close to its limit. A fix is written but not committed: in a burst test on macOS a few
-  connections still failed without a log entry, and the cause is not settled.
+- **Gateway (R6b).** Connections could be dropped without a log entry, and memory came close to its limit. Fixed: every accepted connection that sends something is answered or logged. The memory test and a burst of
+  1,500 connections on the VM are still to come.
 
 - **A fake site could end a run (R6).** An endless head of a site's answer slowed every other connection, and then its text in the log stopped the proxy. Fixed and tested on the development machine; the test
   with a real container on the VM is still to come.

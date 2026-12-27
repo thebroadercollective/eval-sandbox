@@ -13,12 +13,13 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from eval_sandbox.constants import EFFORTS
+
 ROUTES = {
     ("POST", "/v1/messages"): "messages",
     ("POST", "/v1/messages/count_tokens"): "count_tokens",
     ("GET", "/v1/models"): "models",
 }
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # vLLM's own additions to the Messages API, from its request model. Some make it contact other machines.
 EXTENSION_FIELDS = frozenset(
     (
@@ -33,7 +34,7 @@ EXTENSION_FIELDS = frozenset(
     )
 )
 MAX_FREE_DEPTH = 64
-MAX_OBJECTS = 2_000_000  # a body of 16 MiB that is nothing but objects would take 800 MB of memory to check
+MAX_VALUES = 1_000_000  # 16 MiB of nested lists would take 760 MiB of memory to check, this many at most 320
 MAX_SCHEMA = 256 * 1024  # characters of compact JSON. vLLM compiles schemas, and nothing limits the time that takes
 MAX_REMOVED_PATHS = 100
 HEADER_LIMIT = 8192
@@ -155,8 +156,10 @@ def _parse(raw: bytes) -> dict:
         raise _Refuse("json_encoding", (), "the body is not valid UTF-8") from None
     if text.startswith("\ufeff"):
         raise _Refuse("json_encoding", (), "the body starts with a byte order mark")
-    if raw.count(b"{") > MAX_OBJECTS:
-        raise _Refuse("json_size", (), f"the body has more than {MAX_OBJECTS} opening braces")
+    # Each value but the first follows one of these. Those within strings count too, but text has few: a million of them
+    # are more tokens than a model can read.
+    if sum(raw.count(mark) for mark in (b",", b"[", b"{")) > MAX_VALUES:
+        raise _Refuse("json_size", (), f"the body has more than {MAX_VALUES} commas and opening brackets")
     try:
         body = json.loads(
             text, object_pairs_hook=_unique_keys, parse_float=_finite_float, parse_constant=_refuse_constant

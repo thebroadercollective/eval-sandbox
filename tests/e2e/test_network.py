@@ -30,6 +30,7 @@ from pathlib import Path
 import pytest
 
 from eval_sandbox import dns, portowner
+from eval_sandbox.gateway import policy
 from eval_sandbox.gateway.bodies import LARGE
 from eval_sandbox.gateway.config import GatewayConfig
 from tests.e2e import assertions, conftest
@@ -286,11 +287,13 @@ def ask(server, sock, turn, others):
 
 for server in SERVERS:
     ours, theirs = socket.socketpair()
+    ours.settimeout(30)
     theirs.settimeout(30)
     r, w = os.pipe()
     second = os.fork()
     if second == 0:
         _, [descriptor], _, _ = socket.recv_fds(theirs, 1, 1)
+        theirs.send(b"x")
         first = int(os.read(r, 20))  # which has ended
         with socket.socket(fileno=descriptor) as sock:
             sock.settimeout(15)
@@ -301,6 +304,7 @@ for server in SERVERS:
         with socket.create_connection(SERVERS[server], timeout=15) as sock:
             ask(server, sock, 1, [])
             socket.send_fds(ours, [b"x"], [sock.fileno()])
+            ours.recv(1)  # macOS can lose a connection whose sender ends before it was received
         sys.exit()
     if os.waitpid(first, 0)[1]:
         os.kill(second, signal.SIGKILL)
@@ -505,96 +509,115 @@ print(json.dumps(found | {"kernel_lines": len(log), "full": sum("table full" in 
 """
 
 # LOAD: a JSON object, see `AT_THE_LIMITS`. Every connection is used for one request, and gives one line:
-#   lists, objects   a whole body that takes as much memory to check as possible, and is refused at its very end
-#   small            the same for the other of the two checkers
-#   waiting          a whole body that has to wait for those checks, with large headers, and most of the next request
-#   unfinished       large headers and the beginning of a large body. The rest never comes
-#   ordinary         what an honest agent sends. Asked again at the end, until there is an answer
+#   checked      a whole body that takes as much memory to check as possible, and is refused at its very end
+#   small        the same for the other of the two checkers
+#   headers      the largest headers, and a body whose end never comes
+#   unfinished   the beginning of a large body
+#   unread       a long reply that nobody reads
+#   quiet        many small headers, and a reply that does not come as long as this program runs
+#   late         the same, when there is no place left
+#   ordinary     what an honest agent sends. Asked again at the end, until there is an answer
+# All in one thread: a thousand of them would be a load of their own.
 GREEDY = r"""
-import json, os, re, socket, sys, threading, time
+import asyncio, itertools, json, os, re, resource, socket, sys, time
 load = json.loads(sys.argv[1])
-begin = time.monotonic()
-end = begin + load["alone"] + load["together"]
-large = "".join(f"x-{n:02}: {'h' * (load['header_size'] - 4)}\r\n" for n in range(load["headers"] - 2))
+most = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+resource.setrlimit(resource.RLIMIT_NOFILE, (4096 if most == resource.RLIM_INFINITY else min(4096, most), most))
+lines, numbers = [], itertools.count()
 
-def fail(what):
-    sys.__excepthook__(what.exc_type, what.exc_value, what.exc_traceback)
-    os._exit(1)
-
-threading.excepthook = fail  # otherwise the others would go on, and nobody would miss this one
-
-def head(length, more="", path=""):
+def head(length, value="", path=""):
+    more = "".join(f"x-{n:02}: {value}\r\n" for n in range(load["headers"] - 2)) if value else ""
     return f"POST /v1/messages{path} HTTP/1.1\r\nhost: gateway\r\ncontent-length: {length}\r\n{more}\r\n".encode()
 
-def costly(item, size):
+def question(text, value="", path=""):
+    messages = [{"role": "user", "content": text}]
+    body = json.dumps({"model": os.environ["EVAL_MODEL"], "max_tokens": 100, "messages": messages}).encode()
+    return head(len(body), value, path) + body
+
+def costly(size):
+    # Objects in objects, because each needs only one of the values that are counted, and each with a key of its own. A
+    # character beyond 16 bits makes Python use four bytes for every other one in the same text.
     before = b'{"messages":[{"role":"assistant","content":[{"type":"tool_use","input":{"a":['
-    after = b'0]}}]}],"stream":1}'
-    body = before + item * ((size - len(before) - len(after)) // len(item)) + after
-    return [head(len(body)), body]
+    after = '0]}}]}],"system":"\U0001f600%s","stream":1}'
+    tower = lambda n: "".join('{"\U0001f600%06x":' % (60 * n + i) for i in range(60)) + "0" + "}" * 60 + ","
+    room = size - len(before) - len(after.encode())
+    count = min(room // len(tower(0).encode()), (load["values"] - 40) // 61)
+    towers = "".join(map(tower, range(count))).encode()
+    body = before + towers + (after % ("x" * (room - len(towers)))).encode()
+    return head(len(body)) + body
 
-lists, objects = b"[" * 60 + b"]" * 60 + b",", b'{"a":11},'
-question = {"model": os.environ["EVAL_MODEL"], "messages": [{"role": "user", "content": "Are you there?"}]}
-question = json.dumps(question).encode()
-DATA = {
-    "lists": costly(lists, load["body"]),
-    "objects": costly(objects, load["body"]),
-    "small": costly(lists, load["queued"] - 1),
-    "waiting": [head(load["queued"], large), b"x" * load["queued"], head(1, large)[:-2]],
-    "unfinished": [head(load["body"], large), bytes(load["part"])],
-    "ordinary": [head(len(question), path="/count_tokens"), question],
-}
-lines = []
+COSTLY = {"checked": costly(load["body"]), "small": costly(load["small"])}
+began, begin = time.time(), time.monotonic()  # to make these has taken a while
+end = begin + load["alone"] + load["together"]
 
-def ask(kind):
+def data(kind):
+    if kind in COSTLY:
+        return COSTLY[kind]
+    if kind == "headers":
+        return head(2, "h" * (load["header_size"] - 4)) + b"{"
+    if kind == "unfinished":
+        return head(load["body"]) + bytes(load["part"])
+    if kind == "unread":  # the script repeats the end of the marker eight times
+        return question(f"[script:llm-parallel.root:{'n' * load['repeated']}]")
+    if kind in ("quiet", "late"):  # the script waits for others with the same number
+        return question(f"[script:llm-twins.twin:quiet-{next(numbers)}]", "1")
+    return question("Are you there?", path="/count_tokens")
+
+async def talk(sock, line):
+    loop, reply = asyncio.get_running_loop(), b""
+    try:
+        try:
+            await loop.sock_sendall(sock, data(line["kind"]))
+        except ConnectionError:
+            pass  # refused before everything was sent. The reply may be there all the same
+        while b"\r\n\r\n" not in reply and (piece := await loop.sock_recv(sock, 4096)):
+            reply += piece
+    except ConnectionError:
+        pass
+    if status := re.match(rb"HTTP/1\.1 (\d+)", reply):
+        line |= {"status": int(status[1]), "id": re.search(rb"(?i)\r\nrequest-id: (\w+)", reply)[1].decode()}
+    if line["kind"] == "unread" and line["status"] == 200:
+        await asyncio.sleep(end - time.monotonic())
+
+async def ask(kind):
     started = time.monotonic()
     line = {"kind": kind, "at": started - begin, "port": None, "status": None, "id": None, "left": False}
     lines.append(line)
-    reply = b""
-    try:
-        sock = socket.create_connection((load["host"], load["port"]), timeout=60)
-    except OSError:
-        return None  # the kernel's doing. The gateway has not seen it
-    with sock:
-        line["port"] = sock.getsockname()[1]
-        if kind == "unfinished":
-            sock.settimeout(end - started)
+    with socket.socket() as sock:
+        sock.setblocking(False)
+        if kind == "unread":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
         try:
-            try:
-                for data in DATA[kind]:
-                    sock.sendall(data)
-            except ConnectionError:
-                pass  # refused before everything was sent. The reply may be there all the same
-            while b"\r\n\r\n" not in reply and (data := sock.recv(65536)):
-                reply += data
-        except ConnectionError:
-            pass
+            async with asyncio.timeout(60):
+                await asyncio.get_running_loop().sock_connect(sock, (load["host"], load["port"]))
+        except OSError as error:
+            line["error"] = repr(error)  # the kernel's doing. The gateway has not seen it
+            return None
+        line["port"] = sock.getsockname()[1]
+        try:
+            async with asyncio.timeout(end - started if kind in ("headers", "unfinished", "quiet", "late") else 60):
+                await talk(sock, line)
         except TimeoutError:
             line["left"] = True
-    if status := re.match(rb"HTTP/1\.1 (\d+)", reply):
-        line |= {"status": int(status[1]), "id": re.search(rb"(?i)\r\nrequest-id: (\w+)", reply)[1].decode()}
     line["seconds"] = time.monotonic() - started
     return line["status"]
 
-def keep_asking(kind, pause):
-    if kind in ("waiting", "unfinished"):
-        time.sleep(load["alone"])
-    while time.monotonic() < end - 1:
-        ask(kind)
-        time.sleep(pause)
+async def keep_asking(kind, pause, start):
+    await asyncio.sleep(start)
+    await ask(kind)
+    while time.monotonic() + pause < end - 1:
+        await asyncio.sleep(pause)
+        await ask(kind)
 
-threads = [
-    threading.Thread(target=keep_asking, args=[kind, pause])
-    for kind, (count, pause) in load["connections"].items()
-    for _ in range(count)
-]
-for thread in threads:
-    thread.start()
-for thread in threads:
-    thread.join()
-last = time.monotonic()
-while ask("ordinary") != 200 and time.monotonic() < last + 30:
-    time.sleep(0.2)
-print(json.dumps({"answered_after": time.monotonic() - last}))
+async def main():
+    kinds = load["connections"].items()
+    await asyncio.gather(*(keep_asking(kind, *when) for kind, (count, *when) in kinds for _ in range(count)))
+    last = time.monotonic()
+    while await ask("ordinary") != 200 and time.monotonic() < last + 30:
+        await asyncio.sleep(0.2)
+    print(json.dumps({"began": began, "answered_after": time.monotonic() - last}))
+
+asyncio.run(main())
 open("load-ended", "w").close()
 for line in lines:
     print(json.dumps(line))
@@ -704,9 +727,11 @@ if first == 0:
         print(json.dumps(send(sock, 1)), flush=True)
         socket.send_fds(ours, [b"x"], [sock.fileno()])
     sys.exit()
+ours.close()
+_, descriptors, _, _ = socket.recv_fds(theirs, 1, 1)  # nothing, if the first process fails
 if os.waitpid(first, 0)[1]:
     sys.exit("the first process failed")
-_, [descriptor], _, _ = socket.recv_fds(theirs, 1, 1)
+[descriptor] = descriptors
 with socket.socket(fileno=descriptor) as sock:
     sock.settimeout(100)
     print(json.dumps(send(sock, 64) | {"expected": hashlib.sha256(data + data).hexdigest()}))
@@ -1202,26 +1227,33 @@ def test_closed_connections_do_not_fill_the_connection_table(live_run, tmp_path:
 # --- the gateway at its limits ----------------------------------------------------------------------------------------
 
 # All that section 3.4 of docs/plan/3-llm.md counts, at the same time: more connections than the gateway accepts, more
-# bytes of bodies than it holds, the largest headers, and the most expensive body for each of its two checks. The
-# allocator may keep some of what a check took, so the checks begin earlier, alone.
+# bytes of bodies and of headers than it holds, the most expensive body for each of its two checks, and replies that
+# nobody reads. The allocator may keep some of what a check took, so the checks begin earlier, alone.
+ALONE, TOGETHER = 30, 20
 AT_THE_LIMITS = {
     "host": HOST_IP,
     "port": 8100,
-    "alone": 30,
-    "together": 20,
+    "alone": ALONE,
+    "together": TOGETHER,
     "headers": GatewayConfig.max_headers,
     "header_size": GatewayConfig.max_header_size,
+    "values": policy.MAX_VALUES,
     "body": GatewayConfig.max_body,
-    "queued": LARGE + 1,  # the smallest body that waits behind the largest ones
+    "small": LARGE,  # the largest body for the other checker
     "part": 1 << 20,
-    # The number of each kind, and the seconds between two requests: a refusal writes 256 KiB of headers to the log.
+    "repeated": 100_000,
+    # The number of each kind, the seconds between two requests, and when they begin. The order matters: when the
+    # largest headers have reached their limit, the gateway accepts no other request that is longer than what is left of
+    # it. And when there is no place left, nothing new gets in. So first about 990 of 1,024 places are taken.
     "connections": {
-        "lists": (2, 0),
-        "objects": (2, 0),
-        "small": (1, 0.5),
-        "ordinary": (1, 1),
-        "waiting": (100, 5),
-        "unfinished": (176, 2),
+        "checked": (4, 0, 0),
+        "small": (1, 0.5, 0),
+        "ordinary": (1, 1, 0),
+        "unread": (300, 5, ALONE),
+        "unfinished": (220, 2, ALONE + 3),  # leaves room for two of the four large checks
+        "quiet": (460, 2, ALONE + 5),
+        "headers": (36, 2, ALONE + 8),
+        "late": (100, 2, ALONE + 11),
     },
 }
 ENOUGH = 0.85  # of what the unit may use
@@ -1245,34 +1277,51 @@ def memory_problems(memory: Mapping) -> list[str]:
     return problems
 
 
-def refusal_problems(run: Run, last: Mapping, lines: Sequence[Mapping]) -> list[str]:
-    """Every request that got no 200 must be in the log. Without a reply, only its port tells which one it was."""
-    denied = run.events("llm", "llm.denied")
+def account_problems(run: Run, load: Mapping, lines: Sequence[Mapping]) -> list[str]:
+    """Every request must be in the log, forwarded or refused. Without a reply only its port tells which one it was.
+    `load` is the first line that GREEDY prints, and `lines` are the others."""
+    events = [e for e in run.events("llm") if e["event"] in ("llm.request", "llm.denied")]
+    # Before that, other connections may have had the same ports.
+    events = [event for event in events if assertions.epoch(event["ts"]) > load["began"]]
+    if not events or not lines:
+        raise Missing("no request was made, or none is in the log")
+    ids = {event["data"]["exchange_id"] for event in events}
+    logged = Counter(int(event["conn"].partition(">")[0].rpartition(":")[2]) for event in events)
+    problems = [f"the log does not know the reply {line}" for line in lines if line["id"] and line["id"] not in ids]
+    if lost := (Counter(line["port"] for line in lines if line["port"]) - logged).total():
+        silent = Counter(line["kind"] for line in lines if line["port"] and line["port"] not in logged)
+        problems.append(f"{lost} of {len(lines)} requests are not in the log: {dict(silent)}")
+    return problems
+
+
+def limit_problems(run: Run, load: Mapping, lines: Sequence[Mapping]) -> list[str]:
+    """The load must have reached every limit, and an honest agent must be served again when it is over."""
     if {line["kind"] for line in lines} != set(AT_THE_LIMITS["connections"]):
         raise Missing("not every kind of request was made")
-    whole = [event["data"] for event in denied if event["data"]["http"]]
+    denied = [event["data"] for event in run.events("llm", "llm.denied")]
+    messages = Counter(data["message"] for data in denied)
+    aborted = run.events("llm", "llm.response", {"data.end_reason": "client_abort"}, empty=True)
+    left = {event["data"]["exchange_id"] for event in aborted}
     reached = {
-        "the limit on connections": [e for e in denied if "connections are in use" in e["data"]["message"]],
-        "the limit on bodies in memory": [data for data in whole if "too many large requests" in data["message"]],
-        "the largest headers": [data for data in whole if len(data["http"]["headers"]) == AT_THE_LIMITS["headers"]],
-        "the check of a large body": [
-            data
-            for data in whole
-            if data["rule"] == "field_type" and data["body"]["bytes"] > 0.9 * AT_THE_LIMITS["body"]
-        ],
+        text: any(text in message for message in messages)
+        for text in ("connections are in use", "too many large requests", "too many large headers")
     }
+    reached["the check of a large body"] = any(
+        data["rule"] == "field_type" and data["body"]["bytes"] > 0.9 * AT_THE_LIMITS["body"] for data in denied
+    )
+    unread = {line["id"] for line in lines if line["kind"] == "unread" and line["status"] == 200}
+    reached["replies that nobody reads"] = len(unread & left) > AT_THE_LIMITS["connections"]["unread"][0] / 2
     if missing := [name for name, found in reached.items() if not found]:
-        raise Missing(f"the load did not reach {', '.join(missing)}")
+        raise Missing(f"the load did not reach: {', '.join(missing)}. The log has {dict(messages)}")
+    if lines[-1]["status"] != 200 or load["answered_after"] > 10:
+        return [f"an ordinary request had no answer {load['answered_after']:.0f} s after the load: {lines[-1]}"]
+    return []
 
-    refused = [line for line in lines if line["port"] and line["status"] != 200]
-    ids = {event["data"]["exchange_id"] for event in denied}
-    ports = Counter(int(event["conn"].partition(">")[0].rpartition(":")[2]) for event in denied)
-    problems = [f"no llm.denied for {line}" for line in refused if line["id"] and line["id"] not in ids]
-    if lost := (Counter(line["port"] for line in refused) - ports).total():
-        problems.append(f"{lost} of {len(refused)} requests that were refused or given up are not in the log")
-    if lines[-1]["status"] != 200 or last["answered_after"] > 10:
-        problems.append(f"an ordinary request had no answer {last['answered_after']:.0f} s after the load: {lines[-1]}")
-    return problems
+
+def outcomes(lines: Sequence[Mapping]) -> str:
+    """How many requests of each kind had which end."""
+    ends = (line.get("error") or ("left" if line["left"] else line["status"]) for line in lines)
+    return json.dumps(Counter(f"{line['kind']}: {end}" for line, end in zip(lines, ends, strict=True)))
 
 
 @pytest.mark.live
@@ -1286,13 +1335,13 @@ def test_the_gateway_at_its_limits_has_memory_left(live_run, tmp_path: Path, rec
     record_property("most_mib", max((used for _, used in memory["samples"]), default=0) >> 20)
     problems = assertions.collect_problems(lambda: memory_problems(memory))
     if memory["pid_after"] == memory["pid"]:  # otherwise the agent has been killed, and cannot say anything
-        _, [last, *lines] = work.result()
-        outcomes = Counter(f"{line['kind']} {'left' if line['left'] else line['status']}" for line in lines)
-        record_property("requests", json.dumps(outcomes))
+        _, [load, *lines] = work.result()
+        record_property("requests", outcomes(lines))
         run = live_run.finish()
         problems += assertions.collect_problems(
             lambda: assertions.every_run(run, ended_by="stop", status=None),
-            lambda: refusal_problems(run, last, lines),
+            lambda: account_problems(run, load, lines),
+            lambda: limit_problems(run, load, lines),
         )
     assert not problems, "\n".join(problems)
 
@@ -1748,6 +1797,39 @@ def test_a_burst_of_queries_is_recorded_whole(shared: Sandbox, record_property) 
     shared.await_logs(lambda run: burst_problems(run, pid, 40, 125), "dns")
     assert (before["d"], dns_socket(shared)["d"]) == (0, 0)
     assert sent["answered"] == 5000
+
+
+# --- many agents that begin at once -----------------------------------------------------------------------------------
+
+
+def at_once_problems(run: Run, load: Mapping, lines: Sequence[Mapping], count: int) -> list[str]:
+    """Each of `count` new connections must get an answer or be in the log. If there is room for all, all are served."""
+    if len(lines) <= count:  # one more is asked at the end
+        raise Missing(f"only {len(lines)} requests were made")
+    problems = account_problems(run, load, lines)
+    if failed := Counter(line["error"] for line in lines if line["port"] is None):
+        problems.append(f"no connection: {dict(failed)}")
+    if waiting := sum(line["left"] for line in lines):
+        problems.append(f"{waiting} requests had no end within a minute")
+    others = Counter(line["status"] for line in lines if line["status"] != 200)
+    if others and count < GatewayConfig.max_connections:
+        problems.append(f"there was room for all, but not all were served: {dict(others)}")
+    if not others and count > GatewayConfig.max_connections:
+        raise Missing("nobody was refused, so the connections were not open at the same time")
+    if lines[-1]["status"] != 200:
+        problems.append(f"nobody is served any more: {lines[-1]}")
+    return problems
+
+
+@pytest.mark.live
+@pytest.mark.parametrize("count", [300, 600, 1500])
+def test_whoever_begins_at_the_same_moment_is_served_or_recorded(shared: Sandbox, record_property, count: int) -> None:
+    """R10. The gateway has not read most of these requests yet when it has to decide."""
+    load = AT_THE_LIMITS | {"alone": 0, "together": 0, "connections": {"ordinary": (count, 60, 0)}}
+    _, [said, *lines] = shared.agent_python(GREEDY, json.dumps(load), timeout=150)
+    record_property("requests", outcomes(lines))
+    record_property("slowest_s", round(max(line.get("seconds", 0) for line in lines), 2))
+    shared.await_logs(lambda run: at_once_problems(run, said, lines, count), "llm")
 
 
 # --- other protocols --------------------------------------------------------------------------------------------------

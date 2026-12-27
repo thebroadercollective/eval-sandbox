@@ -7,6 +7,7 @@ to the harness before that part is on disk. If either cannot be written, the pro
 import asyncio
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -20,6 +21,7 @@ from typing import Any, NoReturn
 
 import aiohttp
 from aiohttp import web
+from aiohttp.streams import EMPTY_PAYLOAD
 from aiohttp.web_protocol import ERROR, RequestHandler
 from yarl import URL
 
@@ -33,7 +35,10 @@ from eval_sandbox.gateway.config import Endpoint, GatewayConfig
 PATHS = {kind: path for (_method, path), kind in policy.ROUTES.items()}
 KEPT_HEADERS = ("Content-Type", "Content-Length", "Content-Encoding", "Retry-After")
 VERSION_BYTES = 64 * 1024
-READ_BYTES = 64 * 1024  # aiohttp holds up to twice as much of a stream before it stops reading
+# At most this much is read at a time. aiohttp stops reading when it holds more than twice as much of a stream.
+READ_BYTES = 64 * 1024  # of a request
+REPLY_BYTES = 16 * 1024  # of a reply, because there may be one for each connection that nobody reads
+LAST_CHUNK = re.compile(rb".*\n0+[ \t]*(;[^\r\n]*)?\r", re.DOTALL)  # up to its size, 0. No trailer looks like this
 ERROR_TAIL = 64 * 1024  # an error event is the last one of a stream
 
 # What the harness gets if no reply had begun.
@@ -83,34 +88,61 @@ class _Exchange:
     forwarded_body: dict | None = None
 
 
+class _Budget:
+    """Limits how much of what the agent has sent is in memory. A holder has the attribute `held`."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.used = 0
+
+    def hold(self, holder: Any, size: int) -> bool:
+        """Count `size` bytes for the holder, instead of what it held before. False if that is too much for now."""
+        if size > holder.held and self.used + size - holder.held > self.limit:
+            return False
+        self.used += size - holder.held
+        holder.held = size
+        return True
+
+
 class _Protocol(RequestHandler):
     """aiohttp's end of a connection, with what aiohttp leaves unlimited or unnoticed."""
 
-    __slots__ = ("gateway", "conn", "broken")
+    __slots__ = ("gateway", "conn", "broken", "begun", "payload", "chunked", "head", "rest", "held")
 
     def __init__(self, gateway: "Gateway", *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
         self.gateway = gateway
         self.conn = _Conn()
         self.broken = False  # nothing that still arrives can be understood
-
-    @property
-    def idle(self) -> bool:
-        """Whether no request would be lost if this connection were closed now."""
-        open_ = self.transport is not None and not self.transport.is_closing()
-        return open_ and not self._request_in_progress and not self._messages
+        self.begun = False  # a request has begun, and its headers are not complete
+        # Bytes of headers in memory, see `data_received`.
+        self.payload = EMPTY_PAYLOAD  # the body of the last request
+        self.chunked = (
+            False  # whether that body comes in chunks, and may be followed by trailers, which are headers too
+        )
+        self.head = 0  # the headers of the last request
+        self.rest = 0  # what came after that request: its trailers, and the next one, not yet complete
+        self.held = 0  # what is counted for this connection
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.conn = self.gateway.connection(transport)
         try:
             super().connection_made(transport)
-        except OSError:  # an option cannot be set, because the connection was reset before it was accepted
-            transport.abort()
+        except OSError:  # an option cannot be set. Only macOS does this
+            self.gateway.cut(self, policy.refusal("client_gone", "the connection was reset before it was accepted"))
         else:
-            self.gateway.connected(self)
+            transport.max_size = READ_BYTES  # asyncio's default is 256 KiB
+            self.gateway.limit_connections(self)
 
     def data_received(self, data: bytes) -> None:
-        if self.broken:
+        # Headers in memory are limited for all connections together, and aiohttp neither limits nor tells how much it
+        # has. So it is calculated after each read. `head` is the last request's headers, which aiohttp keeps until the
+        # next request is complete. `rest` is what has arrived since and is not body: trailers and the beginning of the
+        # next request. For that, what the body has grown is subtracted from the size of the read, and the framing of
+        # chunks is left out. `held` is the sum of both. Bodies are counted where they are read, in `_read_body`.
+        if self.broken or self.transport is None:
             return
+        requests, body, unfinished = self._request_count, self.payload.total_bytes, not self.payload.is_eof()
         try:
             super().data_received(data)
         except Exception as exc:
@@ -118,22 +150,61 @@ class _Protocol(RequestHandler):
             self.gateway.cut(self, policy.refusal("http_malformed", f"the request cannot be read: {_describe(exc)}"))
             return
         request, waiting = self._current_request, len(self._messages)
-        if request is None:
-            too_early = waiting > 1
-        elif request.content.is_eof():
-            too_early = waiting > 0 or bool(self._message_tail)
-        else:
-            too_early = False
-            if waiting:
-                # No request can follow a body that has not ended. This is the error that aiohttp queues when chunked
-                # framing breaks. It does not tell the reader of the body, who would wait for the rest.
-                self.broken = True
-                self._messages.clear()
-                request.content.feed_eof()
-        if too_early:
+        if request is not None and waiting and not request.content.is_eof():
+            # No request can follow a body that has not ended. This is the error that aiohttp queues when chunked
+            # framing breaks. It does not tell the reader of the body, who would wait for the rest.
+            self.broken = True
+            self._messages.clear()
+            request.content.feed_eof()
+            return
+        if waiting > (1 if request is None else 0) or self._message_tail:
             # aiohttp would queue the requests, stop reading when the queue is full, and then not notice a reset. No
-            # client of the Messages API does this.
+            # client of the Messages API does this. The tail is what follows a request to change the protocol.
             self.gateway.cut(self, policy.refusal("http_malformed", "a request came before the reply to the last one"))
+            return
+        complete = self._request_count > requests
+        if complete:
+            self.begun = False
+        elif not unfinished and data.strip(b"\r\n"):  # empty lines between requests mean nothing
+            self.begun = True
+        if not self._count_headers(data, self.payload.total_bytes - body, complete):
+            self.gateway.cut(self, policy.refusal("busy", "too many large headers at once, try again"))
+
+    def _count_headers(self, data: bytes, in_body: int, complete: bool) -> bool:
+        """Count what arrived outside of a body. `in_body` bytes were added to the last one. `complete`: the headers of
+        a request are now complete. False if that is too much for now."""
+        if not data:
+            return True  # aiohttp goes on with chunks that it held back of the last read. They were counted then
+        size = len(data) - in_body
+        if complete:
+            message, self.payload = self._messages[-1]
+            self.chunked = getattr(message, "chunked", False)
+            in_body = self.payload.total_bytes
+            size -= in_body
+            self.head = sum(len(name) + len(value) for name, value in getattr(message, "raw_headers", ()))
+            self.rest = min(size, self.rest + size - self.head)
+        else:
+            self.rest += size
+        if self.chunked and in_body:  # everything before the last chunk was framing, which is not kept
+            last = LAST_CHUNK.match(data)
+            self.rest = min(size, len(data) - last.end()) if last else 0
+        return self.gateway.headers.hold(self, self.head + self.rest)
+
+    def forget(self) -> None:
+        """Drop the headers that were read. aiohttp does it when the event loop reports the end of the connection. Until
+        then a thousand others may be read, and parsed headers take many times the memory of what arrived."""
+        self._messages.clear()
+        self._parser = None
+        if self._task_handler is not None:
+            self._task_handler.cancel()  # it may be about to take a message
+
+    def connection_lost(self, exc: BaseException | None) -> None:
+        super().connection_lost(exc)
+        self.gateway.headers.hold(self, 0)
+        # The end of a request that is complete is recorded where it is handled. Nobody else sees one that is not, nor a
+        # connection that is reset before anything could be read from it.
+        if not self.broken and (self.begun or (exc is not None and not self._request_count)):
+            self.gateway.lost(self)
 
 
 class _Server(web.Server):
@@ -213,9 +284,10 @@ class Gateway:
         self._on_fatal = on_fatal
         self._limits = {m: policy.Limits(e.thinking_budget, e.max_effort) for e in cfg.endpoints for m in e.models}
         self._conn_count = 0
-        self._held = 0  # bytes of request bodies in memory
+        self._bodies = _Budget(cfg.max_held)
+        self.headers = _Budget(cfg.max_held_headers)
         # In threads, because work on bodies would hold up every stream. One worker each for small and large bodies: a
-        # check can take seconds and, for a moment, 25 times the memory of the body.
+        # check can take a second and, for a moment, 20 times the memory of the body.
         self._writers = ThreadPoolExecutor(4)
         self._small, self._large = ThreadPoolExecutor(1), ThreadPoolExecutor(1)
         self._active: set[asyncio.Task] = set()
@@ -237,7 +309,7 @@ class Gateway:
             auto_decompress=False,
             trust_env=False,
             skip_auto_headers=("User-Agent",),
-            read_bufsize=READ_BYTES,
+            read_bufsize=REPLY_BYTES,
         )
         # Not web.Application: its router would normalise the path before our exact match.
         self._server = _Server(
@@ -252,7 +324,8 @@ class Gateway:
         )
         self._runner = web.ServerRunner(self._server, shutdown_timeout=1)
         await self._runner.setup()
-        self._site = web.TCPSite(self._runner, self._cfg.host, self._cfg.port)
+        # With the default backlog, some of 300 subagents that start at once would wait a second for their connection.
+        self._site = web.TCPSite(self._runner, self._cfg.host, self._cfg.port, backlog=1024)
         await self._site.start()
         found = await asyncio.gather(*(self._probe(endpoint) for endpoint in self._cfg.endpoints))
         for endpoint, (version, error) in zip(self._cfg.endpoints, found, strict=True):
@@ -356,17 +429,9 @@ class Gateway:
     # Bodies in memory. What runs in a thread gets the exchange, not the body: otherwise its place in the queue would
     # keep the body in memory after the harness has left, when it is no longer counted.
 
-    def _hold(self, x: _Exchange, size: int) -> bool:
-        """Count the body of `x` as `size` bytes. False if that is too much for now."""
-        if size > x.held and self._held + size - x.held > self._cfg.max_held:
-            return False
-        self._held += size - x.held
-        x.held = size
-        return True
-
     def _release(self, x: _Exchange) -> None:
-        self._held -= x.held
-        x.held, x.raw = 0, b""
+        self._bodies.hold(x, 0)
+        x.raw = b""
 
     async def _store_body(self, x: _Exchange) -> dict:
         def store() -> dict:
@@ -389,26 +454,30 @@ class Gateway:
 
     # Connections and requests
 
-    def connected(self, protocol: _Protocol) -> None:
-        src, dst = protocol.peername, protocol.sockname
-        if src and dst:
-            self._conn_count += 1
-            label = f"tcp:{src[0]}:{src[1]}>{dst[0]}:{dst[1]}#{self._conn_count}"
-            protocol.conn = _Conn(label, src[:2], dst[:2])
-        connections = self._server.connections
-        if len(connections) > self._cfg.max_connections:
-            # Harnesses may forget connections that they no longer use, so the oldest of those goes first.
-            if idle := next((c for c in connections if c.idle and c is not protocol), None):
-                idle.transport.close()
-            else:
-                self.cut(protocol, policy.refusal("busy", f"{self._cfg.max_connections} connections are in use"))
+    def connection(self, transport: asyncio.BaseTransport) -> _Conn:
+        src, dst = transport.get_extra_info("peername"), transport.get_extra_info("sockname")
+        if not src or not dst:
+            return _Conn()
+        self._conn_count += 1
+        label = f"tcp:{src[0]}:{src[1]}>{dst[0]}:{dst[1]}#{self._conn_count}"
+        return _Conn(label, src[:2], dst[:2])
+
+    def limit_connections(self, protocol: _Protocol) -> None:
+        if len(self._server.connections) > self._cfg.max_connections:
+            self.cut(protocol, policy.refusal("busy", f"{self._cfg.max_connections} connections are in use"))
 
     def cut(self, protocol: _Protocol, refusal: policy.Refusal) -> None:
         """Close a connection without a reply, and end what is going on there."""
         protocol.broken = True
         self._emit_denial(_Exchange(protocol.conn), refusal, None)
+        protocol.forget()
         if protocol.transport is not None:
             protocol.transport.abort()
+
+    def lost(self, protocol: _Protocol) -> None:
+        why = "the gateway was stopped" if self._stopping else "the connection was closed"
+        refusal = policy.refusal("client_gone", f"{why} before the headers of a request were complete")
+        self._emit_denial(_Exchange(protocol.conn), refusal, None)
 
     def make_request(self, message, payload, protocol, writer, task) -> web.BaseRequest:
         """Called by aiohttp for each request, outside of every `try`: an exception would end the task that serves the
@@ -512,7 +581,7 @@ class Gateway:
         verdict = await self._check_body(x)
         if isinstance(verdict, policy.Refusal) or verdict.forward is None:
             return verdict
-        if not self._hold(x, len(verdict.forward)):
+        if not self._bodies.hold(x, len(verdict.forward)):
             return self._busy()
         x.raw = verdict.forward
         x.forwarded_body = await self._store_body(x)
@@ -546,7 +615,7 @@ class Gateway:
             async with asyncio.timeout(self._cfg.body_timeout):
                 while len(x.raw) <= self._cfg.max_body and (chunk := await request.content.readany()):
                     x.raw += chunk
-                    if not self._hold(x, len(x.raw)):
+                    if not self._bodies.hold(x, len(x.raw)):
                         return self._busy()
         except TimeoutError:
             raise _ClientGone(f"the body did not arrive within {self._cfg.body_timeout:g} s") from None
@@ -580,6 +649,8 @@ class Gateway:
             async with asyncio.timeout(self._cfg.idle_timeout):
                 url = endpoint.url + PATHS[x.kind]
                 up = await self._session.post(url, data=self._upload(x), allow_redirects=False, headers=headers)
+            if up.connection is not None:  # otherwise the reply is already complete
+                up.connection.transport.max_size = REPLY_BYTES
             kept = {name: up.headers[name] for name in KEPT_HEADERS if name in up.headers}
             resp = web.StreamResponse(status=up.status, headers={**kept, "request-id": x.id})
             await _to_client(resp.prepare(request))

@@ -422,10 +422,19 @@ def test_the_size_of_a_schema(place):
     assert (refusal.rule, refusal.path, refusal.status) == ("schema_size", path, 400)
 
 
-def test_the_number_of_objects():
-    body = json.dumps(request()).encode()
-    many = body[:-1] + b',"x":[' + b"{}," * 2_000_000 + b"0]}"
-    assert check(many).rule == "json_size"
+@pytest.mark.parametrize("item", [b"[" * 50 + b"]" * 50 + b",", b"{},", b'{"a":' * 50 + b"0" + b"}" * 50 + b",", b"0,"])
+def test_the_number_of_values(item):
+    """Lists in lists take 90 bytes of memory for 2 bytes of JSON."""
+
+    def body(marks):
+        per_item = sum(item.count(mark) for mark in (b",", b"[", b"{"))
+        begin, end = b'{"messages":[],"id":[', b"0]}"
+        free = marks - sum((begin + end).count(mark) for mark in (b",", b"[", b"{"))
+        return begin + item * (free // per_item) + b"0," * (free % per_item) + end
+
+    assert isinstance(check(body(1_000_000)), Accepted)
+    refusal = check(body(1_000_001))
+    assert (refusal.rule, refusal.path, refusal.status) == ("json_size", None, 400)
 
 
 # ---- refused ----
