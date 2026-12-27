@@ -473,6 +473,9 @@ chain, the agent unit's properties together, gap-free audit serials, and accepta
     which give their reason. Error pages name neither mitmproxy nor a private address.
 16. An agent can slow the model server for its other users, with many or expensive requests. Use a server of its own for evaluations if that matters.
 17. A harness's setup script runs without root, but it can reach services on the VM itself, such as SSH, and the internet while the online window is open.
+18. A file's path can be wrong, not only unknown, if one thread uses a directory while another thread renames or removes it, and the log shows no overlap. In simulations of programs that do
+    this all the time it happened to 0.3 % of the paths; programs that wait for their own calls had none among 10 million. Two files or directories of the same name that are
+    exchanged in one step (`RENAME_EXCHANGE`) are logged as a rename of the wrong one.
 
 ## 14. Review outcome
 
