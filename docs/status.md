@@ -15,7 +15,7 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 | Four implementation plans, adversarial plan review | done |
 | Implementation | all 38 tasks done; one fix is being finished, see below |
 | Three adversarial code reviews (`research/code-review.md`) | done, findings fixed |
-| Installer suite on the VM | passed twice in a row from a clean snapshot, 74 of 74 checks; 7 more need direct downloads, allowed since, not run yet |
+| Installer suite on the VM | passed, also with the sample agents that download packages; to be repeated once with the final code |
 | Network suite on the VM | passed, all 33 live tests |
 | Complete runs and attacks on the VM | passed; no attack succeeded (`plan/spike-results.md`). `churn` fails for wrong paths, see below |
 | Failure tests on the VM | passed (`plan/spike-results.md`) |

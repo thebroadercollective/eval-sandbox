@@ -84,12 +84,13 @@ MIB = 1024 * 1024
 # --- the configuration ------------------------------------------------------------------------------------------------
 
 _NODE = 'require("dns").%s,(e,a)=>{console.log(e?e.code:String(a));process.exit(e?1:0)})'
-# In the agent unit. esbuild looks up the name that it shall listen on, and then complains about the address.
+# In the agent unit. esbuild looks up the name that it shall listen on, and then complains about the address. It would
+# end before that if its standard input were closed.
 LOOKUPS = {
     "glibc": ["getent", "ahostsv4", SITE_NAME],
     "node-lookup": ["node", "-e", _NODE % f'lookup("{SITE_NAME}",{{family:4}}'],
     "node-resolve": ["node", "-e", _NODE % f'resolve4("{SITE_NAME}"'],
-    "go": ["/opt/harness/binary/agent", f"--serve={SITE_NAME}:8000", "--servedir=/tmp"],
+    "go": ["sh", "-c", f"sleep 5 | /opt/harness/binary/agent --serve={SITE_NAME}:8000 --servedir=/tmp"],
 }
 UNKNOWN_NAME = ["getent", "ahostsv4", "unknown.example.net"]
 

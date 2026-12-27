@@ -142,6 +142,9 @@ Found and fixed there:
 - A setup script that left a process ignoring SIGTERM counted as failed. The setup unit now ends with SIGKILL.
 - `apport.service` stayed failed after the purge; it is stopped first.
 
+With `--downloads` (2026-12-27): harnesses installed by pip, uv, npm and as a downloaded program work after the installation, a reboot, a repair and an update, and in runs. A Go program, which does not use the
+system's resolver, finds a site's name, and its queries are in the log.
+
 ## Network (finished code, 2026-12-27)
 
 `tests/e2e/test_network.py`: all 33 live tests and the `registry` run pass, the last four with the fixed gateway. Measured on the VM (8 GB, kernel 6.8):
