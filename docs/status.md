@@ -62,6 +62,7 @@ restores the test VM's hardware too, so its second network card has to be added 
 | Development machine | The heaviest and most extreme tests run only on the VM. Everything else may run here |
 | Git | Local commits on the branch `build`. Nothing is pushed |
 | Fake-site containers | The main session creates and configures them itself, through `tests/proxmox/eval-site`: a script on the Proxmox host that one SSH key can start, for the ids 9100 to 9119 on the isolated bridge only |
+| Second network card of the test VM | Approved (2026-12-27): the main session and its subagents may add it on the isolated bridge whenever the site tests need it, again after each rollback |
 | Downloads for tests | Only on the test VM, only from PyPI and npm: through the logging proxy in a run, and directly while the sample agents are set up (test options `--downloads` and `--tools`) |
 | Models for the work | Opus 5.6 for everything; Sonnet 5.6 only for very simple, well-defined tasks. At most 12 subagents at once |
 
