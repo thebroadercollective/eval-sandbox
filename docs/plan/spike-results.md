@@ -203,3 +203,20 @@ The audit rules cost 12.4 against 6.2 microseconds for each file operation. Ubun
 | 12 floods of raw TCP | 12 ends in the log and 12 at the site |
 | Traffic through the proxy with TLS | 131 to 263 MB/s down, 77 to 212 MB/s up |
 | `proxmox/README.md`, sections 2 and 3, followed by hand | work as written |
+
+## Acceptance by a new owner (2026-12-27)
+
+Somebody who had only the manual installed the sandbox on a clean VM with the real vLLM server, a real fake-site container and both registries, and ran agents that we did not write. All requirements were met in
+what they tested, and they found no way around the containment and no hole in the logs. This copy did not have the new directory index yet.
+
+| What | Result |
+|---|---|
+| Installation, `verify` | 90 s, 60 of 60 checks in 12 s |
+| Claude Code 2.1.358, with five parallel subagents | all 60 tool calls in the right conversation, all 42 shell commands matched to one process each |
+| The official Anthropic SDK 2.25.0 with its tool runner | the gateway refuses the server-side `thread` once, then the SDK sends the whole history each time, also streaming and with parallel subagents |
+| Identical commands from parallel subagents in one process | 40 of 48 stay `ambiguous`; in the runs with long-lived shells the right one was always among the candidates |
+| File events replayed against the disk, 6 runs | nothing missing or wrong, up to 66,099 paths |
+| Packages on disk after a large npm installation | 450 of 450 have an event |
+| 40 runs, also with endless output, exhausted memory, 6,000 processes and a full agent disk | all `complete` |
+
+Not tested there: a log volume that fills up during a run, recovery at the console, several model servers, yarn, pnpm and uv.

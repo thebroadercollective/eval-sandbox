@@ -35,8 +35,8 @@ The agent needs no changes and does not have to cooperate. Use a VM for nothing 
    sudo ./install.sh my-config.toml
    ```
 
-3. **Confirm your access.** When the installer asks for it, log in to the VM from a second terminal within 110 seconds, with the command that it shows. This proves that the new
-   firewall does not lock you out. If you do not, the old settings come back by themselves.
+3. **Confirm your access.** Stay at the terminal: after a minute or two, below a long listing, the installer asks you to log in to the VM from a second terminal within 110 seconds,
+   with the command that it shows. This proves that the new firewall does not lock you out. If you do not, the old settings come back by themselves; run the command again.
 
 4. Reboot if it says so, then check that everything works:
 
@@ -106,8 +106,13 @@ At the end a run is **complete** or **incomplete**. This says whether the *logs*
 sudo eval-sandbox log                              # the newest run in time order. `log --help` lists the filters
 sudo eval-sandbox log RUN --event "file.*" --since 14:05     # UTC
 sudo eval-sandbox sessions RUN                     # conversations, subagents and their tool calls
-sudo eval-sandbox sessions RUN --out DIR           # the same as files, with transcripts
+sudo eval-sandbox sessions RUN --out DIR           # the same as files, with transcripts. They belong to root
+sudo ls /var/log/eval-sandbox                      # all runs, named by their start in UTC
+sudo tail -f /var/log/eval-sandbox/RUN/output.log  # watch a run that goes on without you
 ```
+
+Of the files in `DIR`, `tool_calls.jsonl` says which process ran each tool call: `single`, `ambiguous` with all candidates, or `none`, for example when the agent wrote a file itself.
+The transcripts leave out the system prompt and the tool definitions; those are in `llm-bodies/`.
 
 Each run has a directory in `/var/log/eval-sandbox/`:
 
@@ -130,6 +135,9 @@ Each run has a directory in `/var/log/eval-sandbox/`:
 
 - Where the logs cannot settle something, they say so: `null`, `ambiguous` or `unsure`. A `pid` belongs to a process only between its start and its end.
 - File events appear about a minute after they happen. `log` sorts them correctly.
+- `shell.input` is what a program read from its standard input. For shells these are commands. Of other programs in a pipe, such as `wc`, only the first 64 KB are kept, so it can be
+  plain data.
+- All events and fields are explained in `docs/plan/4-telemetry-runs.md`, section 8 (programs, files, `summary.json`), and `docs/plan/3-llm.md`, sections 4.5 and 6 (model, sessions).
 - The agent's home directory is kept in `/var/lib/eval-sandbox/agent/RUN/home`. Treat it as untrusted.
 - Copy runs off the VM before the volume is full: `ssh VM sudo tar -C /var/log/eval-sandbox -cz RUN > RUN.tgz`. If `sudo` asks for a password, make the archive on the VM first.
 - Nothing is deleted by itself, and `run` refuses to start when space is short. To delete a run: `sudo rm -r /var/log/eval-sandbox/RUN /var/lib/eval-sandbox/agent/RUN`
@@ -152,15 +160,16 @@ operator receives those names. If that matters, leave it off and host a mirror a
 
 ## Keep it up to date
 
-`sudo eval-sandbox update` upgrades Ubuntu and runs the setup scripts again. `run` warns if the last update is more than 14 days old. Outside `install.sh`, `apply` and `update`, nothing
-on the VM has internet access, not even `root`, except the registry proxy if you have turned it on.
+`sudo eval-sandbox update` upgrades Ubuntu and runs the setup scripts again. Name exact versions in those scripts, or an update may bring another version of the agent; `summary.json`
+does not say which one ran. `run` warns if the last update is more than 14 days old. Outside `install.sh`, `apply` and `update`, nothing on the VM has internet access, not even
+`root`, except the registry proxy if you have turned it on.
 
 For a new version of eval-sandbox, copy the folder to the VM again and run `sudo ./install.sh` without an argument. It keeps your configuration.
 
 ## Limits
 
 - **Not possible in a run:** `sudo`, containers, bubblewrap, io_uring, and debuggers such as `gdb` and `strace`. They would weaken containment or falsify the logs.
-- **Images** in model requests are refused.
+- **Images, PDF documents and tools that run on the model's server** are refused in model requests.
 - **OpenAI's API** is not supported, only Anthropic Messages.
 - **Commands that a shell reads from a script file** are not logged as text. The programs they start, their files and their connections are.
 - **A kernel exploit** defeats both containment and logging. So does a fake site with a way out.

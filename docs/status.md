@@ -20,7 +20,7 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 | Complete runs and attacks on the VM | passed; no attack succeeded (`plan/spike-results.md`). `churn` fails for wrong paths, see below |
 | Failure tests on the VM | passed (`plan/spike-results.md`) |
 | Tests with real fake-site containers | passed, 36 of 36 |
-| Final acceptance | not started |
+| Final acceptance with real model, real site and foreign agents | passed (`plan/spike-results.md`); to be repeated briefly with the final code |
 
 ### Open faults
 
@@ -29,8 +29,7 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 ### Still to do
 
 1. Finish the fix of the wrong paths: speed, memory, a last large simulation, then `churn` on the VM.
-2. Final acceptance: a run with the real vLLM server, a real fake-site container on Proxmox, and an agent that we did not write. Also the real Anthropic SDK
-   (`tests/unit/llm/sdk_thread_check.py`).
+2. Small improvements from the acceptance: transcripts with system prompt and tools, the installed agent's fingerprint in the summary, the program's name in `shell.input`, clearer messages and exit codes of `run`.
 3. Repeat the installer suite with the final code and `--downloads`, and all end-to-end tests with `--tools`.
 4. A last review of the whole project for correctness. The review for unnecessary complexity is done (`research/code-review.md`); its findings 1 to 6 and 11 are carried out, 7 to 10 wait until after
    delivery.
