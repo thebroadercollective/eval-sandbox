@@ -168,3 +168,21 @@ Found and fixed there:
 | Fill the log volume while 512 MiB of raw audit log still wait | the raw log is kept, survives the next run, and its hashes are right |
 
 The last one showed that a full volume left no room even for the directory that keeps the raw log. Nothing was lost, but the run stayed open. 1 MiB of the reserve is now set aside for it.
+
+## Failures (2026-12-27)
+
+`tests/e2e/test_failures.py`, all live tests pass:
+
+| What fails | Result |
+|---|---|
+| Proxy, gateway, DNS, hostlog or shell recorder dies | the agent is gone within 0.7 s |
+| The gateway cannot store a request | the request is not forwarded, the run stops |
+| The audit log stands still | noticed after 70 s |
+| The supervisor is killed and the agent ignores SIGTERM | the agent is gone after 10.2 s, the next run finishes the old one |
+| The agent fills the log volume through the gateway | stopped after 0.31 s and 42 MiB, run complete |
+| The log volume has 0 bytes left | the agent is gone after 33 ms, the next run is complete |
+| Fork bomb, memory, output flood | the limits hold; an SSH login during the fork bomb took 0.26 s |
+| The VM is reset during a run | the next run finishes the old one. Before the fix it also took over 37 events of the run before |
+| systemd cannot set up the agent's unit | incomplete, `agent_start_failed`. Before the fix such a run was complete |
+
+The audit rules cost 12.4 against 6.2 microseconds for each file operation. Ubuntu's weekly `fstrim` leaves the volume images alone, as long as `/etc/fstab` is not empty; `apply` refills them otherwise.

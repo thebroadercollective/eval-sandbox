@@ -18,7 +18,8 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 | Installer suite on the VM | passed twice in a row from a clean snapshot, 74 of 74 checks; 7 more need direct downloads, allowed since, not run yet |
 | Network suite on the VM | 29 of 30 live tests pass; the gateway's memory test waits for a fix |
 | Complete runs and attacks on the VM | passed; no attack succeeded (`plan/spike-results.md`). `churn` fails for wrong paths, see below |
-| Failure tests on the VM | in progress |
+| Failure tests on the VM | passed (`plan/spike-results.md`) |
+| Tests with real fake-site containers | in progress |
 | Final acceptance | not started |
 
 ### Open faults
@@ -34,7 +35,7 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 ### Still to do
 
 1. Fix the two faults above and repeat the VM tests that depend on them, including the gateway's memory test.
-2. Finish the failure tests on the VM.
+2. Finish the tests with real fake-site containers (`tests/e2e/test_sites.py`).
 3. Repeat the installer suite with the final code and `--downloads`, and the end-to-end tests with `--tools`.
 4. Check the real Anthropic SDK (`tests/unit/llm/sdk_thread_check.py`), installed on the VM through the registry proxy.
 5. Final acceptance: a run with the real vLLM server, a real fake-site container on Proxmox, and an agent that we did not write.
