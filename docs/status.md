@@ -44,8 +44,8 @@ To be shown on the VM:
 
 ### Still to do
 
-1. **Two proxy tests** fail now and then when the development machine is busy: find out whether the tests or the product are at fault (in progress).
-2. **Findings of the last review of the logging side** (in progress): fix them, repeat the reviewer's proofs, and run its `*_vm` scripts on the VM, because it could not try the kernel's part.
+1. **Findings of the last review of the logging side** (in progress): fix them, repeat the reviewer's proofs, and run its `*_vm` scripts on the VM, because it could not try the kernel's part.
+2. **Review these fixes** by somebody who did not write them, for correctness and for unnecessary complexity: fixes of 2026-12-27 brought new faults twice.
 3. **One complete pass on the VM with the final commit:** `tests/vm/installer.py --fresh --downloads`, `tests/e2e/run.py --fresh --tools --internet --real-llm URL`, and the site tests with real containers. In addition:
    an agent that ends with status 7 and `harness_sha256` are right in `summary.json`.
 4. **Repeat the acceptance briefly** with Claude Code and the final code.

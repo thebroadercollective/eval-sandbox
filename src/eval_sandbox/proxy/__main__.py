@@ -6,6 +6,7 @@ from the home directory and load many addons.
 
 import asyncio
 import contextlib
+import gc
 import logging
 import os
 import signal
@@ -110,6 +111,7 @@ async def _serve(sandbox: SandboxAddon, options: dict[str, object]) -> None:
     master.options.update(**options)  # raises on a name mitmproxy does not know
     for number in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(number, master.shutdown)
+    gc.freeze()  # what is there now stays, and need not be looked at each time `_Garbage` in engine.py collects
     await master.run()
     # Not a normal return: asyncio would end the remaining connections first, and their hooks would write after the end.
     os._exit(0)

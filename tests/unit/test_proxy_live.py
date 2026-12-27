@@ -1108,6 +1108,12 @@ def test_every_websocket_message_names_the_process_that_sent_it(sites):
     assert [e["pid"] for e in events if e["event"] == "ws.message" and e["data"]["from"] == "client"] == [1111, 2222]
 
 
+def lookups(proxy: Proxy) -> int:
+    """How many have begun. The first one when the connection was accepted."""
+    path = proxy.run_dir / "lookups"
+    return len(path.read_text()) if path.exists() else 0
+
+
 @pytest.mark.parametrize("ending", ["client", "proxy"])
 def test_request_that_ends_during_the_lookup_is_recorded(failing, backends, ending):
     proxy = failing[f"slow lookup, {ending} ends"]
@@ -1115,7 +1121,7 @@ def test_request_that_ends_during_the_lookup_is_recorded(failing, backends, endi
     port = port_of(sock)
     proxy.events(port, "conn.open")
     sock.sendall(b"GET /during-lookup HTTP/1.1\r\nHost: x\r\n\r\n")
-    time.sleep(0.1)
+    until(lambda: lookups(proxy) == 2)
     assert "http.request" not in names(proxy.events(port, "conn.open"))  # or this test proves nothing
     if ending == "client":
         reset(sock)
@@ -1173,9 +1179,13 @@ def broken_off(proxy: Proxy, sock: socket.socket) -> list[dict]:
         for _ in range(3):
             sock.sendall(b"x")
     assert drain(sock) is not None
-    settled = len(proxy.records())
+
+    def recorded() -> int:  # late records can name only the client, not the connection
+        return sum(f"127.0.0.1:{port}" in line for line in proxy.log.read_text().splitlines())
+
+    settled = recorded()
     time.sleep(0.05)
-    assert len(proxy.records()) == settled
+    assert recorded() == settled
     return events
 
 
@@ -1391,7 +1401,9 @@ def test_deadline_does_not_count_the_time_in_which_we_were_busy():
         time.sleep(0.3)  # the loop stands still
         await asyncio.sleep(0.02)
         early = list(fired)
-        await asyncio.sleep(1)
+        end = time.monotonic() + SECONDS
+        while not fired and time.monotonic() < end:
+            await asyncio.sleep(0.01)
         return early, fired
 
     assert asyncio.run(scenario()) == ([], [1])
@@ -1435,10 +1447,9 @@ def test_client_that_resets_is_noticed_although_the_site_is_silent(sites, backen
 
 def test_client_that_resets_during_the_first_lookup_is_recorded(failing, backends):
     proxy = failing["slow lookup, reset"]
-    settle(proxy)  # it is busy right after the start, and must have accepted the next connection when it is reset
     sock = proxy.connect(WEB)
     port = port_of(sock)
-    time.sleep(0.1)  # until the proxy has accepted it. The lookup takes 0.4 s
+    until(lambda: lookups(proxy) == 1)
     reset(sock)
     proxy.events(port, "conn.close")
     assert proxy.stop() == 0
@@ -1628,7 +1639,7 @@ def test_what_came_with_one_read_costs_one_lookup(failing):
         port = port_of(sock)
         assert ask(sock, "POST", body=b"in one piece with the head").status == 200
     proxy.events(port)
-    assert (proxy.run_dir / "lookups").read_text() == ".."  # the first when the connection was accepted
+    assert lookups(proxy) == 2
 
 
 @pytest.mark.parametrize("destination", [WEB, SECURE])
@@ -1732,11 +1743,22 @@ def test_connections_to_a_flooding_site_are_closed_with_that_of_the_client(sites
     assert max(peer.sent for peer in backends[FLOODING].peers) < BIG
 
 
+def fill(proxy: Proxy, sock: socket.socket) -> None:
+    """Send until the proxy waits for the site. For `flood` alone, a proxy that is only slow looks the same."""
+    port, before, taken = port_of(sock), None, 0
+    while not taken or taken != before:
+        before = taken
+        flood(sock)
+        settle(proxy)  # it has time for others, and takes nothing from this client
+        events = [e for e in proxy.records() if e["event"] == "tcp.data" and f":{port}>" in e["conn"]]
+        taken = sum(e["data"]["bytes"] for e in events)
+
+
 def test_connection_counts_as_closed_only_after_the_site_has_got_everything(failing, backends):
     proxy = failing["disconnects on a signal"]
     with proxy.connect(HOLDING) as sock:
         port = port_of(sock)
-        flood(sock)
+        fill(proxy, sock)
         proxy.process.send_signal(signal.SIGUSR1)
         passed = data(proxy.events(port, "tcp.end"), "tcp.end")["client_body"]["bytes"]
         settle(proxy)
@@ -1752,7 +1774,8 @@ def test_site_that_takes_nothing_is_given_up(failing):
     proxy = failing["idle"]
     sock = proxy.connect(HOLDING)
     port = port_of(sock)
-    flood(sock)
+    with contextlib.suppress(ConnectionError):  # on a slow machine the connection is idle for too long before the reset
+        fill(proxy, sock)
     reset(sock)
     events = proxy.events(port)
     assert names(events)[-2:] == ["tcp.end", "conn.close"]
@@ -2323,13 +2346,14 @@ def test_registry_handshake_byte_by_byte(registry):
 # Failures: an exception anywhere ends the process with status 70, and what caused it does not pass.
 
 LIMIT = 4000
-SLOW_LOOKUP = """
+COUNTED_LOOKUP = """
 search = addon.alookup
 async def alookup(*args):
-    await asyncio.sleep(0.4)
+    with open(os.environ["RUN_DIR"] + "/lookups", "a") as f: f.write(".")
     return await search(*args)
 addon.alookup = alookup
 """
+SLOW_LOOKUP = COUNTED_LOOKUP.replace("    return", "    await asyncio.sleep(0.4)\n    return")
 SABOTAGES = {
     "hook": "def fail(*args): raise ValueError('boom')\naddon.BodySink = fail",
     "async hook": "async def fail(*args): raise ValueError('boom')\naddon.alookup = fail",
@@ -2370,13 +2394,7 @@ asyncio.open_connection = open_connection
     "disconnects on a signal": "import signal\n"
     "signal.signal(signal.SIGUSR1, lambda *_: [addon.disconnect(client) for client in list(addon.client_reads)])",
     "110 descriptors": "import resource; resource.setrlimit(resource.RLIMIT_NOFILE, (110, 110))",
-    "counted lookups": """
-search = addon.alookup
-async def alookup(*args):
-    with open(os.environ["RUN_DIR"] + "/lookups", "a") as f: f.write(".")
-    return await search(*args)
-addon.alookup = alookup
-""",
+    "counted lookups": COUNTED_LOOKUP,
     "option changed": "run = entry.SandboxMaster.run\n"
     "entry.SandboxMaster.run = lambda self: (self.options.update(validate_inbound_headers=False), run(self))[1]",
 }
