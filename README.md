@@ -83,6 +83,9 @@ setup   = "./setup.sh"                 # optional
   terminal, set `tty = true`.
 - **Home:** it is empty at the start of every run. If the agent needs a settings file there, let `command` name a script that writes it and then starts the agent.
 - **Time:** a run ends after `max_runtime` under `[agent]`, by default 4 hours. `run --max-runtime 90m` makes it shorter.
+- **Too much work for the logs:** if the log volume gets full (`ended by: log_space`), or more than ten minutes of work on the logs are waiting (`log_behind`), the agent is ended at
+  once, so that its logs can still be completed. For `log_behind` it must create, delete or start several thousand things per second for minutes, which ordinary builds and
+  installations do not.
 - **HTTPS:** the sandbox's own certificate authority is trusted by the system, and the usual variables point Python, Node and others to it.
 
 One run is active at a time. It goes on if your SSH connection drops or you press Ctrl-C; `sudo eval-sandbox stop` ends it.

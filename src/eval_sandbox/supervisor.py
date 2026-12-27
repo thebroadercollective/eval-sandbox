@@ -5,6 +5,7 @@ in `Supervisor.run` in a fixed order. A run is `complete` if nothing gave a reas
 did well does not matter.
 """
 
+import contextlib
 import dataclasses
 import fcntl
 import hashlib
@@ -22,6 +23,7 @@ import termios
 import threading
 import time
 from codecs import getincrementaldecoder
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -48,17 +50,30 @@ RUN_UNITS = (*WRITERS, PORTOWNER, NETNS)
 AGENT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Its processes. The shell of ExecStopPost runs in a group below, so this group may be killed only once.
 AGENT_CGROUP = "/sys/fs/cgroup/system.slice/eval-agent.service"
+HOSTLOG_CGROUP = "/sys/fs/cgroup/system.slice/eval-hostlog.service"
 AGENT_VOLUME_FREE = 1024**3
 FILES_FREE = 20_000  # a million small requests use up the inodes long before the bytes
 # Bytes that hostlog still writes for each byte of raw audit log: its copy, and events of up to half that size.
 BACKLOG_COST = 2
+INPUT_COST = 40  # the same for recorded shell input, which can consist of lines of one letter
 AUDITD_SUSPENDS = 64 * 1024**2  # `admin_space_left` in auditd.conf
+# Long paths can make events twenty times as large as their records. hostlog has to end before they fill the volume.
+HOSTLOG_NEEDS_FREE = 2 * AUDITD_SUSPENDS
 OUTPUT_LIMIT = 256 * 1024**2
 OLD_UPDATE_DAYS = 14
 
 GENTLE = ("exit", "stop")  # any other end means that logs may be missing, so the agent gets no time to finish
 SPACE_INTERVAL = 0.25
 UNITS_INTERVAL = 1.0
+BEHIND_INTERVAL = 1.0
+# Seconds of hostlog's processor time. An agent can make events five times as fast as hostlog converts them, and what is
+# left at its end must be done within DRAIN_LIMIT and the ten minutes that the unit then has to stop.
+BEHIND_LIMIT = 10 * 60
+PACE_SECONDS = 60  # without a break, before its speed says anything
+# hostlog can hold back 200,000 events and then converts them without reading on, which takes half a minute or more.
+PACE_BYTES = 200 * 1024**2
+KEEPS_UP = 1024**2  # bytes; with less than this waiting it keeps up
+READ_BYTES = 256 * 1024  # what hostlog reads at once
 TICK = 1.0
 POLL = 0.2
 AUDIT_INTERVAL = 10  # seconds between heartbeats
@@ -528,6 +543,7 @@ class _Run:
         self.stats: dict | None = None
         self.raw_log: dict[str, str] | None = None  # where the raw audit log was kept, and why
         self.raw_at_risk = False  # it holds something that the run does not have yet
+        self.no_room = False  # hostlog had to be ended, or it would have filled the log volume
         self.counted: dict = {}
 
     def note(self, event: str, data: dict, ts: str) -> None:
@@ -622,6 +638,9 @@ class _Run:
             stats = None
         if stats is None or not stats.get("end_seen"):
             try:
+                if self.no_room:
+                    self.because("log_volume_full")
+                    raise SandboxError("the events of this run do not fit on the log volume")
                 stats = _rebuild(self.directory)
                 if stats["first_serial"] is None:  # then its zeros mean "nothing read", not "nothing wrong"
                     raise SandboxError("the audit log does not hold this run")
@@ -869,6 +888,44 @@ class _Guard:
                 self._report(f"{type(e).__name__}: {e}")
 
 
+@dataclass(frozen=True)
+class _Backlog:
+    """Bytes of the raw logs."""
+
+    audit: int  # not read by hostlog yet
+    typed: int
+    done: int | None  # read, of both. None if hostlog is not running
+
+
+class _Pace:
+    """How long hostlog still needs, if it goes on as it has lately: for PACE_SECONDS and PACE_BYTES, or since it last
+    kept up.
+
+    Measured in its processor time: a busy agent or a slow disk makes it wait, but that ends with the agent.
+    """
+
+    def __init__(self) -> None:
+        self._seen: deque[tuple[float, int]] = deque()  # processor time, and bytes done by then
+
+    def seconds_left(self, used: float, backlog: _Backlog) -> float | None:
+        """None if it keeps up, or if it is too early to tell. `used` is its processor time so far."""
+        assert backlog.done is not None
+        waiting = backlog.audit + backlog.typed
+        if waiting < KEEPS_UP:
+            self._seen.clear()
+            return None
+        self._seen.append((used, backlog.done))
+        while len(self._seen) > 1:
+            began, done = self._seen[1]
+            if used - began < PACE_SECONDS or backlog.done - done < PACE_BYTES:
+                break
+            self._seen.popleft()
+        began, done = self._seen[0]
+        if used - began < PACE_SECONDS:
+            return None
+        return waiting * (used - began) / max(backlog.done - done, READ_BYTES)
+
+
 class Supervisor(_Run):
     def __init__(self, limits: Limits, req: Request) -> None:
         super().__init__(req.run)
@@ -880,7 +937,10 @@ class Supervisor(_Run):
         self.guards = {
             "log_space": _Guard(self._is_space_low, SPACE_INTERVAL, self._kill_agent, self.report),
             "service_failed": _Guard(self._is_unit_down, UNITS_INTERVAL, self._kill_agent, self.report),
+            "log_behind": _Guard(self._is_hostlog_behind, BEHIND_INTERVAL, self._kill_agent, self.report),
         }
+        self.pace = _Pace()
+        self.volume = _Guard(self._is_volume_full, SPACE_INTERVAL, _kill_hostlog, self.report)
         self.unit_killed = False
         self.raw_before = 0  # bytes of raw audit log that are older than the run
         self.stop_asked = False
@@ -909,6 +969,7 @@ class Supervisor(_Run):
             self.attempt("agent_stop_failed", self._kill_agent)
         self.attempt("agent_stop_failed", self._stop_agent)  # 8
         self.attempt("summary_partial", self.make_room)
+        self.volume.start()  # hostlog goes on writing, and nobody knows how much
         self.attempt("summary_partial", self._note_exit)
         self.attempt("summary_partial", self._describe_leftovers)  # 9
         self.attempt("leftover_processes", self._kill_leftovers)
@@ -920,6 +981,8 @@ class Supervisor(_Run):
         self.attempt("service_failed", lambda: self._stop_units(*self.limits.services, timeout=90))  # 12
         self.attempt(f"service_failed:{HOSTLOG}", self._await_hostlog)  # 13
         self.attempt(f"service_failed:{HOSTLOG}", lambda: self._stop_units(HOSTLOG, timeout=HOSTLOG_STOP_LIMIT))
+        self.volume.end()
+        self.no_room = self.volume.tripped
         self.attempt("host_log_missing", self.complete_host_log)
         self.attempt(f"service_failed:{PORTOWNER}", lambda: self._stop_units(PORTOWNER, timeout=60))
         self.attempt(f"service_failed:{NETNS}", lambda: self._stop_units(NETNS, timeout=60))
@@ -1082,9 +1145,26 @@ class Supervisor(_Run):
     def _is_space_low(self) -> bool:
         free, files = _room(constants.LOG_ROOT)
         self.least_free = min(free, self.least_free)
-        backlog = _raw_bytes() - self.raw_before - (self.directory / "audit.log").stat().st_size
-        needed = self.limits.stop_run_free + BACKLOG_COST * max(0, backlog)
+        backlog = self._backlog()
+        needed = self.limits.stop_run_free + BACKLOG_COST * backlog.audit + INPUT_COST * backlog.typed
         return free < needed or files < FILES_FREE
+
+    def _is_hostlog_behind(self) -> bool:
+        used, backlog = _hostlog_seconds(), self._backlog()
+        if used is None or backlog.done is None:
+            return False  # the guard of the units looks after that
+        left = self.pace.seconds_left(used, backlog)
+        return left is not None and left > BEHIND_LIMIT
+
+    def _backlog(self) -> _Backlog:
+        copied = (self.directory / "audit.log").stat().st_size  # hostlog copies what it reads
+        audit = max(0, _raw_bytes() - self.raw_before - copied)
+        typed = self.directory / "shellinput.log"
+        read = _read_by_hostlog(typed)
+        return _Backlog(audit, 0, None) if read is None else _Backlog(audit, typed.stat().st_size - read, copied + read)
+
+    def _is_volume_full(self) -> bool:
+        return _room(constants.LOG_ROOT)[0] < HOSTLOG_NEEDS_FREE
 
     def _is_unit_down(self) -> bool:
         # systemd stops the agent as well, but gives it ten seconds.
@@ -1218,6 +1298,33 @@ def _raw_bytes() -> int:
             continue
         sizes[found.st_ino] = found.st_size
     return sum(sizes.values())
+
+
+def _hostlog_seconds() -> float | None:
+    """Its processor time. None if it is not running."""
+    try:
+        words = Path(HOSTLOG_CGROUP, "cpu.stat").read_text().split()
+    except OSError:
+        return None
+    return int(words[words.index("usage_usec") + 1]) / 1e6
+
+
+def _read_by_hostlog(path: Path) -> int | None:
+    """Up to where hostlog has read this file. None if it is not running."""
+    try:
+        pid = Path(HOSTLOG_CGROUP, "cgroup.procs").read_text().split()[0]
+        for fd in os.listdir(Path(system.PROC, pid, "fd")):
+            with contextlib.suppress(FileNotFoundError):  # it opens and closes others all the time
+                if os.readlink(Path(system.PROC, pid, "fd", fd)) == str(path):
+                    return int(Path(system.PROC, pid, "fdinfo", fd).read_text().split()[1])  # "pos: 4096"
+    except (OSError, IndexError):
+        pass
+    return None
+
+
+def _kill_hostlog() -> None:
+    with contextlib.suppress(OSError):  # it has ended
+        Path(HOSTLOG_CGROUP, "cgroup.kill").write_text("1")
 
 
 def _rebuild(run_dir: Path) -> dict:

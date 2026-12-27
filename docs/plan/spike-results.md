@@ -222,6 +222,13 @@ The last one showed that a full volume left no room even for the directory that 
 | The VM is reset during a run | the next run finishes the old one. Before the fix it also took over 37 events of the run before |
 | systemd cannot set up the agent's unit | incomplete, `agent_start_failed`. Before the fix such a run was complete |
 
+Too much work for the logs, tried on a log volume of 10 GB:
+
+| What the agent does | Result |
+|---|---|
+| `churn` with 2,000,000 files, and a limit of 2 instead of 10 minutes for the work that waits | `log_behind` after 63 s; the logs are finished 3 min 53 s later, the run is `complete` |
+| Files below names of 3,800 control characters, which make the events 28 times as large as their records | `log_space` after 43 s. hostlog is stopped, never less than 96 MiB are free, the whole raw log is kept, the run is `incomplete` and says why, and the next run refuses to start |
+
 The audit rules cost 12.4 against 6.2 microseconds for each file operation. Ubuntu's weekly `fstrim` leaves the volume images alone, as long as `/etc/fstab` is not empty; `apply` refills them otherwise.
 
 ## Real fake-site containers (2026-12-27)

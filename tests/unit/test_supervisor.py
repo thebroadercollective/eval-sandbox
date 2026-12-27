@@ -94,6 +94,8 @@ class Machine:
         self.counters = {"agent_denied": 100, "agent_on_host": 0, "service_denied": 7}
         self.stats = good_stats()
         self.hostlog_hangs = False
+        self.hostlog_fills = 0.0  # bytes per second that it writes when the agent is dead
+        self.least = 1 << 60  # bytes that were left on the log volume since then
         self.dropped: int | None = 0
         self.free = {constants.LOG_ROOT: 10 * GIB, constants.AGENT_DATA: 10 * GIB}
         self.files = self.agent_files = 1_000_000
@@ -128,6 +130,9 @@ class Machine:
             self.now += passed
             if self.states.get("eval-agent") == "active":
                 self.free[constants.LOG_ROOT] = max(0, self.free[constants.LOG_ROOT] - int(self.fills * passed))
+            elif self.states.get("eval-hostlog") == "active" and self.died and self.hostlog_fills:
+                self.free[constants.LOG_ROOT] -= int(self.hostlog_fills * passed)
+                self.least = min(self.least, self.room())
             self.progress()
 
     # interference
@@ -275,8 +280,10 @@ class Machine:
                     self.end_agent(*(("timeout killed KILL", 1) if self.saves_for > 10 else ("success exited 0", 0)))
                 elif self.asked_at is None and self.now >= self.agent.started + self.agent_seconds:
                     self.end_agent(*self.agent_exit)
-            if self.states.get("eval-hostlog") == "active" and not self.hostlog_hangs:
-                if self.marked("end"):
+            if self.states.get("eval-hostlog") == "active":
+                if Path(supervisor.HOSTLOG_CGROUP, "cgroup.kill").exists():
+                    self.end("eval-hostlog", "signal", 9)
+                elif self.marked("end") and not self.hostlog_hangs:
                     self.end("eval-hostlog")
 
     # files
@@ -322,6 +329,37 @@ class Machine:
             files = [path for path in self.rotated() if path.stat().st_size < MIB]  # the others are only big
             self.raw = found, "".join(path.read_text() for path in [*files, self.audit_log])
         return self.raw[1]
+
+    def hostlog_has(self, used: float, read: int) -> None:
+        """What the kernel says about hostlog: its processor time, and up to where it has read the shell input."""
+        group, process = Path(supervisor.HOSTLOG_CGROUP), Path(system.PROC, "4242")
+        for path in (group, process / "fd", process / "fdinfo"):
+            path.mkdir(parents=True, exist_ok=True)
+        (group / "cgroup.procs").write_text("4242\n")
+        (group / "cpu.stat").write_text(f"usage_usec {used * 1e6:.0f}\nuser_usec 1\nsystem_usec 1\n")
+        for fd, target in (("3", "/dev/kmsg"), ("7", str(self.directory / "shellinput.log"))):
+            if not (process / "fd" / fd).is_symlink():
+                (process / "fd" / fd).symlink_to(target)
+            (process / "fdinfo" / fd).write_text(f"pos:\t{read if fd == '7' else 0}\nflags:\t02100000\nmnt_id:\t29\n")
+
+    def flood(self, made: int, converted: int, *, typed: bool = False) -> None:
+        """From now on, the agent makes so many bytes of raw log in a second, and hostlog converts so many."""
+        raw = self.directory / "shellinput.log" if typed else self.audit_log.with_name("audit.log.9")
+        raw.touch()
+        seconds = 0
+
+        def second() -> None:
+            nonlocal seconds
+            seconds += 1
+            if self.states.get("eval-agent") == "active":
+                os.truncate(raw, made * seconds)
+            if self.states.get("eval-hostlog") == "active":
+                if not typed:
+                    os.truncate(self.directory / "audit.log", converted * seconds)
+                self.hostlog_has(seconds, converted * seconds if typed else 0)
+                self.events_at.append((self.now + 1, second))
+
+        second()
 
     def rotate(self) -> None:
         for path in self.rotated():
@@ -482,6 +520,7 @@ def new_machine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Mac
     monkeypatch.setattr(os, "statvfs", statvfs)
     monkeypatch.setattr(os, "posix_fallocate", lambda fd, _, size: os.ftruncate(fd, size), raising=False)
     monkeypatch.setattr(supervisor, "AGENT_CGROUP", str(root / "cgroup/eval-agent.service"))
+    monkeypatch.setattr(supervisor, "HOSTLOG_CGROUP", str(root / "cgroup/eval-hostlog.service"))
     monkeypatch.setattr(
         supervisor._Guard, "start", lambda guard: now["machine"].guards.update({guard: now["machine"].now})
     )
@@ -1579,6 +1618,191 @@ def test_what_hostlog_has_copied_or_never_needs_does_not_count(machine: Machine)
     assert run._is_space_low()
     os.truncate(run.directory / "audit.log", 3 * GIB)
     assert not run._is_space_low()
+
+
+def test_shell_input_that_hostlog_has_not_read_counts_forty_times(machine: Machine) -> None:
+    """Lines of one letter become events forty times as large. 9 GiB may be used."""
+    run = Supervisor(LIMITS, REQUEST)
+    run.directory.mkdir()
+    (run.directory / "audit.log").touch()
+    typed = run.directory / "shellinput.log"
+    typed.touch()
+    run.raw_before = supervisor._raw_bytes()
+    machine.audit("type=USER msg=audit({ts}:{n}): pid=1 uid=0 msg='text=eval-sandbox start " + RUN + " exe='")
+    machine.hostlog_has(1, 0)
+    os.truncate(typed, 200 * MIB)
+    assert not run._is_space_low()
+    os.truncate(typed, 240 * MIB)
+    assert run._is_space_low()
+    machine.hostlog_has(2, 40 * MIB)
+    assert not run._is_space_low()
+
+
+# --- hostlog falls behind ---------------------------------------------------------------------------------------------
+
+SPEED = 5_500 * 835  # bytes of raw log that hostlog converts in a second of processor time on the VM
+CHURN = 28_000 * 835  # that the load test makes in a second
+
+
+def ends_after(
+    made: Callable[[int], float], share: Callable[[int], float] = lambda _: 1.0, hours: float = 4
+) -> int | None:
+    """The second in which the agent would be stopped. It makes `made(t)` bytes in a second. hostlog converts them at
+    `share(t)` of its ordinary speed."""
+    pace, raw, done, used = supervisor._Pace(), 0.0, 0.0, 0.0
+    for t in range(int(hours * 3600)):
+        raw += made(t)
+        step = min(raw - done, SPEED * share(t))
+        done += step
+        used += step / (SPEED * share(t)) + 0.02  # it also looks for new lines five times a second
+        left = pace.seconds_left(used, supervisor._Backlog(int(raw - done), 0, int(done)))
+        if left is not None and left > supervisor.BEHIND_LIMIT:
+            return t
+    return None
+
+
+def test_an_agent_that_makes_too_much_for_minutes_is_stopped_in_time() -> None:
+    t = ends_after(lambda _: CHURN)
+    assert t is not None and 140 < t < 160
+    left = (CHURN - SPEED) * t / SPEED
+    assert left < supervisor.BEHIND_LIMIT * 1.02 < supervisor.DRAIN_LIMIT  # so everything can still be converted
+
+
+@pytest.mark.parametrize(
+    "made",
+    [
+        lambda t: 0.9 * SPEED,  # all the time
+        lambda t: 500_000 * 835 / 18 if 60 <= t < 78 else 0,  # `churn`
+        lambda t: 500_000 * 835 / 18 if t < 18 else 0,  # and at once
+        lambda t: CHURN if t % 600 < 100 else 0,  # again every ten minutes
+        lambda t: 1.5 * SPEED if t < 15 * 60 else 0.5 * SPEED,  # a build that is faster than hostlog for 15 minutes
+        lambda t: CHURN if t < 120 else 0,
+        lambda t: {0: 2 * SPEED}.get(t, 500_000 * 835 / 18 if 10_000 <= t < 10_018 else 0),
+    ],
+    ids=[
+        *("busy for hours", "burst", "burst at the beginning", "bursts", "long build", "two minutes at full speed"),
+        "burst after hours in which nothing happened",
+    ],
+)
+def test_an_honest_agent_is_not_stopped(made: Callable[[int], float]) -> None:
+    assert ends_after(made) is None
+
+
+@pytest.mark.parametrize(
+    "share",
+    [
+        lambda t: 0.1 if t < 20 else 1.0,  # expensive at first
+        lambda t: 0.2 if t % 40 < 8 else 1.0,  # and now and then
+    ],
+    ids=["slow at first", "slow now and then"],
+)
+def test_an_honest_burst_survives_when_some_of_it_is_expensive(share: Callable[[int], float]) -> None:
+    assert ends_after(lambda t: 500_000 * 835 / 18 if t < 18 else 0, share) is None
+
+
+def test_few_bytes_that_are_expensive_are_noticed() -> None:
+    """45 ms for each event, which was the worst case known, and 200 of them in a second."""
+    t = ends_after(lambda _: 200 * 835, lambda _: 0.004)
+    assert t is not None and t < 90
+
+
+def test_what_hostlog_does_now_counts_and_not_what_it_did_an_hour_ago() -> None:
+    """Seven minutes of work are waiting all the time. Then all of it costs four times as much."""
+    slow = 3700
+    t = ends_after(
+        lambda t: CHURN if t < 100 else SPEED * (1.0 if t < slow else 0.25), lambda t: 1.0 if t < slow else 0.25
+    )
+    assert t is not None and slow < t < slow + 200
+
+
+def test_work_that_costs_four_times_as_much_as_usual_can_still_be_completed() -> None:
+    """At the highest rate that was measured. If it costs much more, the first minute makes too much already, and then
+    only the limits in hostlog help."""
+    t = ends_after(lambda _: CHURN, lambda _: 0.25)
+    assert t is not None
+    left = (CHURN - 0.25 * SPEED) * t / (0.25 * SPEED)
+    assert left < supervisor.DRAIN_LIMIT + 600  # the time in which the unit has to stop
+
+
+@pytest.mark.parametrize("speed", [1.0, 0.3])
+def test_a_burst_survives_when_hostlog_does_not_read_for_a_while(speed: float) -> None:
+    """200,000 events wait behind one that is not finished. They are read fast, and then converted without reading on:
+    on the VM in half a minute, on a slow machine in two."""
+    held, raw = 200_000 * 835, 500_000 * 835
+    pace, done = supervisor._Pace(), 0.0
+    reading = held / (3 * speed * SPEED)
+    converted = held / (speed * SPEED)
+    for used in range(1, int(raw / (speed * SPEED))):
+        done = used * 3 * speed * SPEED if used < reading else max(held, used * speed * SPEED - held / 3)
+        left = pace.seconds_left(used, supervisor._Backlog(int(raw - done), 0, int(done))) or 0
+        assert left < supervisor.BEHIND_LIMIT * 0.8, (used, reading, converted)
+
+
+def test_waiting_for_the_processor_or_the_disk_does_not_count() -> None:
+    pace = supervisor._Pace()
+    for second in range(3600):  # hostlog gets a hundredth of the processor, and 80 seconds of work are waiting
+        used = second / 100
+        assert (pace.seconds_left(used, supervisor._Backlog(80 * SPEED, 0, int(used * SPEED))) or 0) < 90
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_a_run_ends_while_its_logs_can_still_be_completed(machine: Machine, typed: bool) -> None:
+    machine.agent_seconds, machine.saves_for = 3600, 60
+    machine.events_at.append((machine.now + 5, lambda: machine.flood(500_000, 100_000, typed=typed)))
+    start = machine.now
+    summary = finish(machine)
+    assert (summary["ended_by"], summary["result"]) == ("log_behind", "complete")
+    assert summary["exit"] == {"result": "signal", "code": "killed", "status": "KILL"}
+    assert machine.died is not None and 150 < machine.died[0] - start < 170
+
+
+def test_a_hostlog_that_is_gone_is_not_behind(machine: Machine) -> None:
+    """The guard of the units says what happened."""
+    machine.agent_seconds, machine.saves_for = 3600, 60
+
+    def dies() -> None:
+        shutil.rmtree(supervisor.HOSTLOG_CGROUP)
+        shutil.rmtree(Path(system.PROC, "4242"))
+        machine.end("eval-hostlog", "exit-code", 1)
+
+    machine.events_at.append((machine.now + 5, lambda: machine.flood(500_000, 100_000)))
+    machine.events_at.append((machine.now + 100, dies))
+    assert finish(machine)["ended_by"] == "service_failed"
+
+
+def test_a_descriptor_that_hostlog_closes_meanwhile_does_not_matter(
+    machine: Machine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    machine.audit("type=USER msg=audit({ts}:{n}): pid=1 uid=0 msg='text=eval-sandbox start " + RUN + " exe='")
+    typed = machine.directory / "shellinput.log"
+    assert supervisor._read_by_hostlog(typed) is None and supervisor._hostlog_seconds() is None
+    machine.hostlog_has(1.5, 4096)
+    assert supervisor._hostlog_seconds() == 1.5
+    listdir = os.listdir
+    monkeypatch.setattr(os, "listdir", lambda path: ["5", *listdir(path)])
+    assert supervisor._read_by_hostlog(typed) == 4096
+
+
+# --- hostlog after the end of the agent -------------------------------------------------------------------------------
+
+
+def test_hostlog_cannot_fill_the_volume_after_the_agent_has_ended(machine: Machine) -> None:
+    """What it writes for a record can be more than twenty times as long, so what it needs is not known before."""
+    machine.hostlog_hangs, machine.hostlog_fills = True, 120 * MIB
+    Path(supervisor.HOSTLOG_CGROUP).mkdir(parents=True)
+    summary = finish(machine)
+    assert summary["reasons"] == ["service_failed:eval-hostlog", "log_volume_full", "host_log_missing"]
+    assert summary["ended_by"] == "exit" and summary["audit"]["raw_log"]["directory"] == "raw-audit"
+    assert machine.least > supervisor.AUDITD_SUSPENDS  # so auditd goes on
+    assert "rebuild" not in machine.steps  # it would need even more
+
+
+def test_hostlog_may_use_the_space_that_there_is(machine: Machine) -> None:
+    machine.hostlog_hangs, machine.hostlog_fills = True, 90 * MIB
+    Path(supervisor.HOSTLOG_CGROUP).mkdir(parents=True)
+    machine.events_at.append((machine.now + 100, lambda: setattr(machine, "hostlog_hangs", False)))
+    assert finish(machine)["result"] == "complete"
+    assert machine.least < 2 * GIB
 
 
 def test_warnings_about_versions_and_updates(machine: Machine) -> None:

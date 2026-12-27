@@ -171,10 +171,12 @@ with these decisions:
 
 - **Supervisor, as built:** a run is not sealed while a unit that writes to its directory is active; new reasons `host_log_missing`, `auditd_restarted`, `run_log_failed`,
   `supervisor_error`, `dns_dropped_unknown`, `unexpected_file:<path>`; new `ended_by` values `output_failed` and `supervisor_error`. `constants.VERSION` equals pyproject.toml.
-- **When the logs are in danger** (`log_space`, a dead service, `audit_stalled`, `output_failed`, `supervisor_error`, a failed start) the agent is killed with SIGKILL at once; `stop`, the time
+- **When the logs are in danger** (`log_space`, `log_behind`, a dead service, `audit_stalled`, `output_failed`, `supervisor_error`, a failed start) the agent is killed with SIGKILL at once; `stop`, the time
   limit and a VM shutdown give it ten seconds. Each run holds a 256 MiB file `reserve` that makes room for the end of the logs. A run needs twice `stop_run_free` plus 256 MiB and
   40,000 inodes free. Below 64 MiB auditd stops writing until `auditctl --signal resume`; such a run gets the reason `log_volume_full`.
-  The space guard counts two bytes for each byte of raw audit log that hostlog has not copied yet. `rebuild` runs in a process of its own for at most 15 minutes; if it fails, the raw files are
+  The space guard counts two bytes for each byte of raw audit log that hostlog has not copied yet, and 40 for each byte of `shellinput.log` that it has not read. `log_behind`: hostlog
+  needs more than 10 minutes of processor time for what is waiting; such a run is normally `complete`. After the agent's end hostlog is killed if less than 128 MiB are left on the
+  volume, also with the reason `log_volume_full`, and `rebuild` is not tried. `rebuild` runs in a process of its own for at most 15 minutes; if it fails, the raw files are
   linked into `<run>/raw-audit/` and `audit.raw_log` in the summary says why. A run whose raw log cannot be kept is not sealed, and then nothing is deleted.
 - **Port owner, as built:** looked up for every request and DNS message, not once per connection; `alookup_many(lookups, timeout)` answers up to 256 with one search. The services wait 200 ms.
   If the kernel replaced the source port, the candidates are the agent's connections to the same destination (site and registry proxies, DNS over TCP).
