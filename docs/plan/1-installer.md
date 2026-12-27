@@ -677,7 +677,7 @@ it needs is already invalid. `bool` is not accepted where an integer is expected
 | `agent.disk`, `logging.*` | size | `must be a size such as "20G"` |
 | `agent.disk` | at least 1G | `must be at least 1G` |
 | `logging.volume_size` | at least 2G | `must be at least 2G` |
-| `logging.stop_run_free` | 256M to half of `volume_size` | `must be between 256M and half of volume_size` |
+| `logging.stop_run_free` | at least 256M; `volume_size` at least twice as much plus 512M | `must be at least 256M, and volume_size must be at least twice as much plus 512M` |
 | `agent.packages[i]` | `^[a-z0-9][a-z0-9+.-]+$` | `not a Debian package name: "<v>"` |
 | | not one we remove (4.3) | `"<v>" is removed by eval-sandbox and cannot be installed` |
 | any `name`, harness key | `^[a-z0-9-]{1,32}$`, unique per kind | `must match [a-z0-9-]{1,32}` / `"<v>" is used twice` |

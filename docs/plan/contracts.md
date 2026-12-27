@@ -166,6 +166,9 @@ with these decisions:
 
 - **Supervisor, as built:** a run is not sealed while a unit that writes to its directory is active; new reasons `host_log_missing`, `auditd_restarted`, `run_log_failed`,
   `supervisor_error`, `dns_dropped_unknown`, `unexpected_file:<path>`; new `ended_by` values `output_failed` and `supervisor_error`. `constants.VERSION` equals pyproject.toml.
+- **When the logs are in danger** (`log_space`, a dead service, `audit_stalled`, `output_failed`, `supervisor_error`, a failed start) the agent is killed with SIGKILL at once; `stop`, the time
+  limit and a VM shutdown give it ten seconds. Each run holds a 256 MiB file `reserve` that makes room for the end of the logs. A run needs twice `stop_run_free` plus 256 MiB and
+  40,000 inodes free. Below 64 MiB auditd stops writing until `auditctl --signal resume`; such a run gets the reason `log_volume_full`.
 - **For I8:** call `supervisor.recover()` while holding `system.lock()`, and only after refusing if a run is active.
 - **`verify`** also opens every configured site (R4 to R6). A site that does not answer fails the check with a message of its own.
   The README must say what a pass means: the site's name, address, routing and connections are logged. HTTP requests, bodies and TLS are not covered by `verify`, because it sends

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from eval_sandbox import constants, rundir, system
+from eval_sandbox import config, constants, rundir, system
 from eval_sandbox.events import EventWriter
 
 RUN = "20261226t230210z-7f3a"
@@ -55,6 +55,7 @@ def rm(root: Path, monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 
     monkeypatch.setattr(system, "run", run)
     monkeypatch.setattr(rundir, "SHM", str(root / "shm"))
+    monkeypatch.setattr(os, "posix_fallocate", lambda fd, _, size: os.ftruncate(fd, size), raising=False)  # macOS
     (root / "shm").mkdir()
     return calls
 
@@ -109,6 +110,8 @@ def test_create_gives_each_service_its_own_files(
 ) -> None:
     run_dir.rmdir()
     rundir.create(run_dir, registry)
+    assert (run_dir / "reserve").stat().st_size == rundir.RESERVE_BYTES
+    rundir.release_reserve(run_dir)
     root_files = {"run.jsonl": 0, "host.jsonl": 0, "audit.log": 0, "shellinput.log": 0, "output.log": 0}
     files = root_files | {"dns.jsonl": 6104, "net.jsonl": 6102, "llm.jsonl": 6101}
     directories = {"net-bodies": 6102, "llm-bodies": 6101}
@@ -121,6 +124,18 @@ def test_create_gives_each_service_its_own_files(
     assert {stat.S_IMODE((run_dir / name).stat().st_mode) for name in files} == {0o600}
     assert {stat.S_IMODE((run_dir / name).stat().st_mode) for name in directories} == {0o700}
     assert stat.S_IMODE(run_dir.stat().st_mode) == 0o711
+
+
+def test_the_reserve_is_given_back_in_parts(run_dir: Path, owned: dict[Path, tuple[int, int]]) -> None:
+    run_dir.rmdir()
+    rundir.create(run_dir, False)
+    reserve = run_dir / "reserve"
+    for keep, left in ((1000, 1000), (5000, 1000), (10, 10)):  # it never grows again
+        rundir.release_reserve(run_dir, keep)
+        assert reserve.stat().st_size == left
+    rundir.release_reserve(run_dir)
+    rundir.release_reserve(run_dir)
+    assert not reserve.exists()
 
 
 def test_create_never_uses_an_existing_directory(run_dir: Path) -> None:
@@ -275,7 +290,8 @@ def test_a_sealed_run_belongs_to_root_and_can_be_checked(
     (run_dir / "net-bodies/below").mkdir(parents=True)
     for name in ("run.jsonl", "net-bodies/ab.gz", "net-bodies/below/cd.gz"):
         (run_dir / name).write_text(name)
-    (run_dir / "SHA256SUMS.new").write_text("left by an interrupted call")
+    for name in ("SHA256SUMS.new", "host.jsonl.new", "audit.log.new"):
+        (run_dir / name).write_text("left by an interrupted call")
     rundir.seal(run_dir, {"result": "complete", "command": ["\udcff"]})
 
     listed = [line.split("  ")[1] for line in (run_dir / "SHA256SUMS").read_text().splitlines()]
@@ -337,3 +353,10 @@ def test_a_directory_that_cannot_be_read_is_not_left_out_silently(
     finally:
         chmod(run_dir / "net-bodies", 0o700)
     assert not (run_dir / "SHA256SUMS").exists()
+
+
+def test_a_volume_that_the_configuration_accepts_has_room_for_a_run():
+    smallest = 2 * config.parse_size("768M") + config.parse_size("512M")  # test_config.py has this case
+    assert smallest == config.parse_size("2G")
+    needed = 2 * config.parse_size("768M") + rundir.RESERVE_BYTES
+    assert needed < 0.95 * smallest  # ext4 keeps a few percent for itself

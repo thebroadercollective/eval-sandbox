@@ -9,10 +9,10 @@ import dataclasses
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import select
-import shutil
 import signal
 import struct
 import subprocess
@@ -44,10 +44,17 @@ WRITERS = (AGENT, SHELLINPUT, "eval-dns", "eval-gateway", "eval-proxy", REGISTRY
 RUN_UNITS = (*WRITERS, PORTOWNER, NETNS)
 
 AGENT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Its processes. The shell of ExecStopPost runs in a group below, so this group may be killed only once.
+AGENT_CGROUP = "/sys/fs/cgroup/system.slice/eval-agent.service"
 AGENT_VOLUME_FREE = 1024**3
+FILES_FREE = 20_000  # a million small requests use up the inodes long before the bytes
+AUDITD_SUSPENDS = 64 * 1024**2  # `admin_space_left` in auditd.conf
 OUTPUT_LIMIT = 256 * 1024**2
 OLD_UPDATE_DAYS = 14
 
+GENTLE = ("exit", "stop")  # any other end means that logs may be missing, so the agent gets no time to finish
+SPACE_INTERVAL = 0.25
+UNITS_INTERVAL = 1.0
 TICK = 1.0
 POLL = 0.2
 AUDIT_INTERVAL = 10  # seconds between heartbeats
@@ -271,14 +278,23 @@ def _leftover_problems() -> list[str]:
 
 def _space_problems(cfg: Config) -> list[str]:
     problems = []
-    for path, needed, hint in (
-        (constants.LOG_ROOT, 2 * cfg.logging.stop_run_free, "copy old runs elsewhere and delete them"),
-        (constants.AGENT_DATA, AGENT_VOLUME_FREE, "delete the homes of old runs"),
+    logs = 2 * cfg.logging.stop_run_free + rundir.RESERVE_BYTES
+    for path, needed, files_needed, hint in (
+        (constants.LOG_ROOT, logs, 2 * FILES_FREE, "copy old runs elsewhere and delete them"),
+        (constants.AGENT_DATA, AGENT_VOLUME_FREE, 0, "delete the homes of old runs"),
     ):
-        free = shutil.disk_usage(path).free
+        free, files = _room(path)
         if free < needed:
             problems.append(f"{path} has {free >> 20} MiB free, a run needs {needed >> 20} MiB: {hint}")
+        if files < files_needed:
+            problems.append(f"{path} has room for {files} files, a run needs {files_needed}: {hint}")
     return problems
+
+
+def _room(path: str) -> tuple[int, int]:
+    """How many bytes and how many new files the volume still takes."""
+    found = os.statvfs(path)
+    return found.f_bavail * found.f_frsize, found.f_favail
 
 
 def _harness_problems(harness: Harness, workdir: str | None) -> list[str]:
@@ -476,6 +492,7 @@ class _Run:
         self.leftovers: list[str] = []
         self.shm: list[str] = []
         self.heartbeats: int | None = None
+        self.least_free = math.inf  # bytes on the log volume, the lowest that was seen
         self.lost: int | None = None
         self.packets: dict[str, int] | None = None
         self.stats: dict | None = None
@@ -540,6 +557,14 @@ class _Run:
             return False
         return True
 
+    def make_room(self) -> None:
+        """Give most of the reserve back, once the agent is dead, so that the logs can be finished on a full volume."""
+        free = _room(constants.LOG_ROOT)[0]
+        rundir.release_reserve(self.directory, keep=rundir.LAST_RESERVE)
+        if min(free, self.least_free) < AUDITD_SUSPENDS:
+            self.because("log_volume_full")
+            system.run(["auditctl", "--signal", "resume"])  # it never begins to write again by itself
+
     # Steps 11 and 13: the end marker, and the events of the host
 
     def mark_end(self) -> None:
@@ -573,6 +598,8 @@ class _Run:
 
     def finish(self) -> bool:
         """Archive, count, seal, clean. False if the run could not be sealed; then the next `run` tries again."""
+        # Nothing else writes to the volume any more, so this space is only for what follows.
+        self.attempt("summary_partial", lambda: rundir.release_reserve(self.directory))
         self.attempt("archive_failed", lambda: rundir.archive_home(self.run_id))
         self.attempt("archive_failed", self._clear_agent_dirs)
 
@@ -716,6 +743,51 @@ class _Run:
 # --- the supervisor ---------------------------------------------------------------------------------------------------
 
 
+class _Guard:
+    """Looks for a danger to the logs, and kills the agent as soon as it finds one.
+
+    It has its own thread, because the agent can slow down what the supervisor waits for: while the kernel's audit queue
+    is full, `auditctl` is held back for up to a minute.
+    """
+
+    def __init__(
+        self,
+        danger: Callable[[], bool],
+        interval: float,
+        kill: Callable[[], None],
+        report: Callable[[object], None],
+    ) -> None:
+        self.interval = interval
+        self.tripped = False
+        self._danger, self._kill, self._report = danger, kill, report
+        self._over = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._watch, name="guard", daemon=True).start()
+
+    def end(self) -> None:
+        self._over.set()
+
+    def look(self) -> None:
+        """Looks and kills again each time: it may get worse, and systemd may create the unit only now."""
+        try:
+            self.tripped = self._danger() or self.tripped
+        except SandboxError as e:
+            self._report(e)  # a command that gave no answer does not mean danger
+        except Exception as e:
+            self._report(f"{type(e).__name__}: {e}")
+            self.tripped = True
+        if self.tripped:
+            self._kill()
+
+    def _watch(self) -> None:
+        while not self._over.wait(self.interval):
+            try:
+                self.look()
+            except Exception as e:
+                self._report(f"{type(e).__name__}: {e}")
+
+
 class Supervisor(_Run):
     def __init__(self, limits: Limits, req: Request) -> None:
         super().__init__(req.run)
@@ -723,6 +795,12 @@ class Supervisor(_Run):
         self.req = req
         # systemd takes the order from the units themselves.
         self.units = (NETNS, PORTOWNER, HOSTLOG, SHELLINPUT, *limits.services)
+        self.bound = ("nftables", "auditd", *self.units)  # everything that the agent unit is bound to
+        self.guards = {
+            "log_space": _Guard(self._is_space_low, SPACE_INTERVAL, self._kill_agent, self.report),
+            "service_failed": _Guard(self._is_unit_down, UNITS_INTERVAL, self._kill_agent, self.report),
+        }
+        self.unit_killed = False
         self.stop_asked = False
         self.served = False  # the services were started, or at least some of them
         self.end_marked = False
@@ -745,10 +823,15 @@ class Supervisor(_Run):
 
         # From here on every step runs, whatever happened before.
         self.finishing = True
+        if self.agent is not None and self.ended_by not in GENTLE:
+            self.attempt("agent_stop_failed", self._kill_agent)
         self.attempt("agent_stop_failed", self._stop_agent)  # 8
+        self.attempt("summary_partial", self.make_room)
         self.attempt("summary_partial", self._note_exit)
         self.attempt("summary_partial", self._describe_leftovers)  # 9
         self.attempt("leftover_processes", self._kill_leftovers)
+        for guard in self.guards.values():
+            guard.end()
         self.attempt("output_failed", self._finish_output)
         self.attempt(f"service_failed:{SHELLINPUT}", lambda: self._stop_units(SHELLINPUT, timeout=60))  # 10
         self.attempt("end_marker_missing", self._mark_end)  # 11
@@ -814,7 +897,15 @@ class Supervisor(_Run):
         # Written down, because after an interruption only the file knows what the counters were.
         self.emit("run.mark", {"lost": audit_status()["lost"], "counters": firewall.counters()})
         tail.send_marker(tail.marker("start", self.run_id))
-        self.raw = tail.Tailer(tail.AUDIT_DIR, self.await_marker("start", START_MARKER_LIMIT))
+        try:
+            start = self.await_marker("start", START_MARKER_LIMIT)
+        except SandboxError as e:
+            # Perhaps auditd stopped writing when an earlier run filled the volume. Space alone does not wake it up.
+            self.report(e)
+            system.run(["auditctl", "--signal", "resume"])
+            tail.send_marker(tail.marker("start", self.run_id))
+            start = self.await_marker("start", START_MARKER_LIMIT)
+        self.raw = tail.Tailer(tail.AUDIT_DIR, start)
 
     def _start_services(self) -> None:
         self.served = True
@@ -825,8 +916,7 @@ class Supervisor(_Run):
             raise
 
     def _find_dead_units(self) -> list[str]:
-        units = ("nftables", "auditd", *self.units)  # everything that the agent unit is bound to
-        dead = [unit for unit in units if system.unit_state(f"{unit}.service") != "active"]
+        dead = [unit for unit in self.bound if system.unit_state(f"{unit}.service") != "active"]
         for unit in dead:
             self.because(f"service_failed:{unit}")
         return dead
@@ -855,6 +945,8 @@ class Supervisor(_Run):
     def _start_agent(self) -> None:
         self.output = Output(self.directory / "output.log", self.req.tty)
         argv = agent_argv(self.limits, self.req, self.output.tty_path)
+        for guard in self.guards.values():
+            guard.start()
         self.agent = subprocess.Popen(argv, **self.output.popen_args)
         self.emit("run.agent_start", {})
 
@@ -869,8 +961,8 @@ class Supervisor(_Run):
             while True:
                 if self.stop_asked:
                     return "stop"
-                if shutil.disk_usage(constants.LOG_ROOT).free < self.limits.stop_run_free:
-                    return "log_space"
+                if danger := self._danger():
+                    return danger
                 if self.output.error is not None:
                     self.because("output_failed")
                     return "output_failed"
@@ -888,7 +980,7 @@ class Supervisor(_Run):
                 # Not `_active`: a unit that could not be started may still be on its way down.
                 if system.unit_state(f"{AGENT}.service") == "active":
                     raise SandboxError("systemd-run ended before the agent did")
-                return "exit"
+                return self._danger() or "exit"
         except tail.LogLost as e:
             self.report(e)
             self.because("audit_stalled")
@@ -897,6 +989,31 @@ class Supervisor(_Run):
             self.report(f"{type(e).__name__}: {e}")
             self.because("supervisor_error")
             return "supervisor_error"
+
+    def _danger(self) -> str | None:
+        return next((name for name, guard in self.guards.items() if guard.tripped), None)
+
+    def _is_space_low(self) -> bool:
+        free, files = _room(constants.LOG_ROOT)
+        self.least_free = min(free, self.least_free)
+        return free < self.limits.stop_run_free or files < FILES_FREE
+
+    def _is_unit_down(self) -> bool:
+        # systemd stops the agent as well, but gives it ten seconds.
+        units = [f"{unit}.service" for unit in self.bound]
+        states = system.run(["systemctl", "show", "-p", "ActiveState", "--value", *units]).stdout.split()
+        return not {"deactivating", "inactive", "failed"}.isdisjoint(states)
+
+    def _kill_agent(self) -> None:
+        """SIGKILL for every process of the agent, now, and without waiting for systemd."""
+        if not self.unit_killed:
+            try:
+                # All at once, so no process can escape by forking faster than it is found.
+                Path(AGENT_CGROUP, "cgroup.kill").write_text("1")
+                self.unit_killed = True
+            except OSError:
+                pass  # there is no unit yet, or no more
+        system.kill_uid(constants.UIDS["agent"])
 
     def _check_audit(self) -> None:
         assert self.heartbeats is not None and self.mark is not None
@@ -1074,6 +1191,7 @@ class _Interrupted(_Run):
         self.finishing = True
         self.ended_by = "interrupted"
         self.because("interrupted")
+        self.attempt("summary_partial", self.make_room)
         self._reopen()
         if self.mark is not None:
             if self.started.get("boot_id") == _boot_id():

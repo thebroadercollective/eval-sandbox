@@ -20,6 +20,9 @@ from eval_sandbox import constants, system
 SUMS = "SHA256SUMS"
 SUMMARY = "summary.json"
 SHM = "/dev/shm"
+RESERVE = "reserve"
+RESERVE_BYTES = 256 * 1024**2
+LAST_RESERVE = 32 * 1024**2  # what `seal` needs, even for 200,000 files
 REMOVE_SECONDS = 900
 
 _RUN_ID = re.compile(r"[0-9]{8}t[0-9]{6}z-[0-9a-f]{4}")
@@ -62,12 +65,38 @@ def create(run_dir: Path, registry: bool) -> None:
     """The directory and every file that a service writes, each with the owner that service runs as."""
     os.mkdir(run_dir, 0o700)
     os.chmod(run_dir, 0o711)
+    fd = os.open(run_dir / RESERVE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    try:
+        os.posix_fallocate(fd, 0, RESERVE_BYTES)
+    finally:
+        os.close(fd)
     for owner, name in _FILES + ((("es-registry", "registry.jsonl"),) if registry else ()):
         os.close(os.open(run_dir / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600))
         _give(run_dir / name, owner)
     for owner, name in _BODIES:
         os.mkdir(run_dir / name, 0o700)
         _give(run_dir / name, owner)
+
+
+def release_reserve(run_dir: Path, keep: int = 0) -> None:
+    """Give all but `keep` bytes of the space back that `create` has put aside.
+
+    The volume has no blocks reserved for root. Without this, a volume that the agent has filled would have no room for
+    the end of the logs and the summary.
+    """
+    path = run_dir / RESERVE
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    try:
+        if os.fstat(fd).st_size > keep:
+            os.ftruncate(fd, keep)
+            os.fsync(fd)  # ext4 uses freed blocks again only when it has written its journal
+    finally:
+        os.close(fd)
+    if keep == 0:
+        path.unlink()
 
 
 def _give(path: Path, owner: str) -> None:
@@ -196,7 +225,8 @@ def seal(run_dir: Path, summary: dict) -> None:
 
     `SHA256SUMS` is in the format of `sha256sum -c`. No service may be running any more.
     """
-    (run_dir / f"{SUMS}.new").unlink(missing_ok=True)  # left by an interrupted call
+    for name in (SUMS, "host.jsonl", "audit.log"):  # left by an interrupted call, or by `rebuild` on a full volume
+        (run_dir / f"{name}.new").unlink(missing_ok=True)
     system.write_file(run_dir / SUMMARY, json.dumps(summary, indent=2) + "\n", mode=0o440)
     for directory, _, _ in os.walk(run_dir, onerror=_raise):
         _close(directory, 0o550)

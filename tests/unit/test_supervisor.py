@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import types
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -70,21 +71,29 @@ class Machine:
         self.agent: Agent | None = None
         self.agent_seconds = 3.0
         self.agent_exit: tuple[str | None, int] = ("success exited 0", 0)  # what systemd writes, and systemd-run's code
+        self.saves_for: float | None = None  # seconds it goes on after SIGTERM; None: it ends at once
+        self.asked_at: float | None = None  # when it got SIGTERM
+        self.fills = 0.0  # bytes per second that it makes the services write
+        self.died: tuple[float, str] | None = None  # when, and what systemd wrote about it
+        self.guards: dict[supervisor._Guard, float] = {}  # and when each looks next
         self.output = b"hello\n"
         self.processes: dict[int, str] = {}  # of the agent, outside of its unit
         self.immortal: set[int] = set()
+        self.survives: set[str] = set()  # ways of killing that do not work
         self.events_at: list[tuple[float, Callable[[], None]]] = []
 
         self.serial = 0
         self.auditd_writes = True
+        self.auditctl_takes = 0.0
         self.lost = 5
         self.counters = {"agent_denied": 100, "agent_on_host": 0, "service_denied": 7}
         self.stats = good_stats()
         self.hostlog_hangs = False
         self.dropped: int | None = 0
         self.free = {constants.LOG_ROOT: 10 * GIB, constants.AGENT_DATA: 10 * GIB}
+        self.files = 1_000_000
 
-        for name in ("var", "run", "shm", "etc", "proc"):
+        for name in ("var", "run", "shm", "etc", "proc", "cgroup"):
             shutil.rmtree(root / name, ignore_errors=True)
         for path in (constants.LOG_ROOT + "/audit", constants.AGENT_DATA, constants.RUNTIME, constants.ETC):
             Path(path).mkdir(parents=True)
@@ -105,8 +114,13 @@ class Machine:
     monotonic = time
 
     def sleep(self, seconds: float) -> None:
-        self.now += seconds
-        self.progress()
+        end = self.now + seconds
+        while end - self.now > 1e-6:
+            passed = min(0.25, end - self.now)
+            self.now += passed
+            if self.states.get("eval-agent") == "active":
+                self.free[constants.LOG_ROOT] = max(0, self.free[constants.LOG_ROOT] - int(self.fills * passed))
+            self.progress()
 
     # interference
 
@@ -137,8 +151,8 @@ class Machine:
 
     def execute(self, argv: list[str]) -> tuple[int, str]:
         match argv:
-            case ["systemctl", "show", "-p", "ActiveState", "--value", unit]:
-                return 0, self.states.get(unit, "inactive") + "\n"
+            case ["systemctl", "show", "-p", "ActiveState", "--value", *units]:
+                return 0, "\n\n".join(self.states.get(unit, "inactive") for unit in units) + "\n"
             case ["systemctl", "show", "-p", "ActiveState", "-p", "Result", "-p", "ExecMainStatus", unit]:
                 result, status = self.results.get(unit, ("success", 0))
                 state = self.states.get(unit, "inactive")
@@ -149,7 +163,11 @@ class Machine:
                 return max(self.stop(unit) for unit in units), ""
             case ["systemctl", "is-system-running"]:
                 return int(self.system_state != "running"), self.system_state + "\n"
+            case ["auditctl", "--signal", "resume"]:
+                self.auditd_writes = self.room() >= supervisor.AUDITD_SUSPENDS
+                return 0, ""
             case ["auditctl", "-m", text]:
+                self.sleep(self.auditctl_takes)
                 self.audit(f"type=USER msg=audit({{ts}}:{{n}}): pid=1 uid=0 auid=0 ses=1 msg='text={text} exe=\"/x\"'")
                 return 0, ""
             case ["auditctl", "-s"]:
@@ -187,7 +205,9 @@ class Machine:
         if unit == "eval-agent":
             if state != "active":
                 return 5
-            self.end_agent("success killed TERM", 0)
+            self.terminate()
+            while self.states.get("eval-agent") == "active":
+                self.sleep(0.25)
         elif state == "active":
             self.end(unit)
         return 0
@@ -201,12 +221,21 @@ class Machine:
             stats = dataclasses.asdict(dataclasses.replace(self.stats, end_seen=self.marked("end")))
             (self.directory / "hostlog-stats.json").write_text(json.dumps(stats))
         self.states[unit], self.results[unit] = "inactive" if result == "success" else "failed", (result, status)
-        if unit in UNITS and self.states.get("eval-agent") == "active":
-            self.end_agent("success killed TERM", 0)  # it is bound to all of them
+        if self.states.get("eval-agent") == "active":
+            self.terminate()  # it is bound to all of them
+
+    def terminate(self) -> None:
+        """systemd sends SIGTERM to the agent, and SIGKILL ten seconds later."""
+        if self.saves_for is None:
+            self.end_agent("success killed TERM", 0)
+        elif self.asked_at is None:
+            self.asked_at = self.now
 
     def end_agent(self, exit_file: str | None, code: int) -> None:
         assert self.agent is not None
         del self.states["eval-agent"]
+        shutil.rmtree(supervisor.AGENT_CGROUP)
+        self.died = (self.now, exit_file or "")
         self.agent.returncode = code
         if exit_file is not None:
             (self.directory / "agent-exit").write_text(exit_file + "\n")
@@ -217,14 +246,30 @@ class Machine:
             for due in [event for event in self.events_at if event[0] <= self.now]:
                 self.events_at.remove(due)
                 due[1]()
-            running = self.agent is not None and self.states.get("eval-agent") == "active"
-            if running and self.now >= self.agent.started + self.agent_seconds:
-                self.end_agent(*self.agent_exit)
+            for guard, due in list(self.guards.items()):
+                if self.now >= due:
+                    self.guards[guard] = self.now + guard.interval
+                    guard.look()
+            if self.states.get("eval-agent") == "active" and self.agent is not None:
+                killed = Path(supervisor.AGENT_CGROUP, "cgroup.kill").exists()
+                if killed and "cgroup.kill" not in self.survives:
+                    self.end_agent("signal killed KILL", 1)
+                elif self.asked_at is not None and self.now >= self.asked_at + min(self.saves_for or 0, 10):
+                    self.end_agent(*(("timeout killed KILL", 1) if self.saves_for > 10 else ("success exited 0", 0)))
+                elif self.asked_at is None and self.now >= self.agent.started + self.agent_seconds:
+                    self.end_agent(*self.agent_exit)
             if self.states.get("eval-hostlog") == "active" and not self.hostlog_hangs:
                 if self.marked("end"):
                     self.end("eval-hostlog")
 
     # files
+
+    def room(self) -> int:
+        """Bytes left on the log volume, with what was given back of the reserve."""
+        reserves = Path(constants.LOG_ROOT).glob("2*/run.jsonl")
+        taken = [path.with_name("reserve") for path in reserves]
+        back = sum(rundir.RESERVE_BYTES - (path.stat().st_size if path.exists() else 0) for path in taken)
+        return self.free[constants.LOG_ROOT] + back
 
     @property
     def run_id(self) -> str:
@@ -293,6 +338,7 @@ class Agent:
         self.started = self.machine.now
         self.machine.agent = self
         self.machine.states["eval-agent"] = "active"
+        Path(supervisor.AGENT_CGROUP).mkdir(parents=True)
         os.write(stdout, self.machine.output)
 
     def poll(self) -> int | None:
@@ -350,9 +396,11 @@ def new_machine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Mac
     monkeypatch.setattr(system, "run", lambda argv, **options: now["machine"].run(argv, **options))
     monkeypatch.setattr(subprocess, "Popen", Agent)
 
-    def disk_usage(path: str) -> types.SimpleNamespace:
-        now["machine"].step("disk usage")
-        return types.SimpleNamespace(free=now["machine"].free[path])
+    def statvfs(path: str) -> types.SimpleNamespace:
+        machine = now["machine"]
+        machine.step("statvfs")
+        free = machine.room() if path == constants.LOG_ROOT else machine.free[path]
+        return types.SimpleNamespace(f_bavail=free // 4096, f_frsize=4096, f_favail=machine.files)
 
     def processes_of(*uids: int) -> list[int]:
         now["machine"].step("processes_of")
@@ -360,6 +408,8 @@ def new_machine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Mac
 
     def kill_uid(uid: int) -> list[str]:
         now["machine"].step("kill_uid")
+        if now["machine"].states.get("eval-agent") == "active" and "kill_uid" not in now["machine"].survives:
+            now["machine"].end_agent("signal killed KILL", 1)
         found = [f"{pid} {comm}" for pid, comm in now["machine"].processes.items()]
         for pid in now["machine"].processes.keys() - now["machine"].immortal:
             del now["machine"].processes[pid]
@@ -376,7 +426,13 @@ def new_machine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Mac
             machine.write("host", ("proc.exec", {}))
             return dataclasses.replace(machine.stats, end_seen=machine.marked("end"))
 
-    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    monkeypatch.setattr(os, "statvfs", statvfs)
+    monkeypatch.setattr(os, "posix_fallocate", lambda fd, _, size: os.ftruncate(fd, size), raising=False)
+    monkeypatch.setattr(supervisor, "AGENT_CGROUP", str(root / "cgroup/eval-agent.service"))
+    monkeypatch.setattr(
+        supervisor._Guard, "start", lambda guard: now["machine"].guards.update({guard: now["machine"].now})
+    )
+    monkeypatch.setattr(supervisor._Guard, "end", lambda guard: now["machine"].guards.pop(guard, None))
     monkeypatch.setattr(system, "processes_of", processes_of)
     monkeypatch.setattr(system, "kill_uid", kill_uid)
     monkeypatch.setattr(service, "rebuild", rebuild)
@@ -440,7 +496,18 @@ def test_a_good_run_goes_through_every_step_in_order(machine: Machine) -> None:
     summary = finish(machine)
     assert (summary["result"], summary["reasons"], summary["warnings"]) == ("complete", [], [])
     assert (summary["ended_by"], summary["exit"]) == ("exit", {"result": "success", "code": "exited", "status": "0"})
-    boring = ("systemctl show", "auditctl -s", "find", "read", "disk", "processes", "give", "close", "rename", "write")
+    boring = (
+        "systemctl show",
+        "auditctl -s",
+        "find",
+        "read",
+        "statvfs",
+        "processes",
+        "give",
+        "close",
+        "rename",
+        "write",
+    )
     steps = [step for step in machine.steps if not step.startswith(boring)]
     current = f"{constants.AGENT_DATA}/current"
     assert [step.replace(f" {RUN}", "") for step in steps] == [
@@ -741,12 +808,247 @@ def test_a_service_that_ends_by_itself_without_an_error_is_no_better(machine: Ma
     assert (summary["ended_by"], summary["reasons"]) == ("service_failed", [f"service_failed:{unit}"])
 
 
+MIB = 1 << 20
+
+
+def test_an_agent_that_fills_the_volume_is_dead_before_it_is_full(machine: Machine) -> None:
+    """500 MiB per second, and SIGTERM ignored: ten seconds of grace would cost 5 GiB, and there is 1 GiB."""
+    machine.agent_seconds, machine.saves_for, machine.fills = 1000, 60, 500 * MIB
+    summary = finish(machine)
+    assert (summary["ended_by"], summary["reasons"]) == ("log_space", [])
+    assert summary["exit"] == {"result": "signal", "code": "killed", "status": "KILL"}
+    assert GIB - 126 * MIB <= machine.free[constants.LOG_ROOT] < GIB
+
+
+@pytest.mark.parametrize("survives", ["kill_uid", "cgroup.kill"])
+def test_either_way_of_killing_is_enough(machine: Machine, survives: str) -> None:
+    machine.agent_seconds, machine.saves_for, machine.fills = 1000, 60, 500 * MIB
+    machine.survives = {survives}
+    assert finish(machine)["result"] == "complete"
+    assert machine.free[constants.LOG_ROOT] > GIB - 126 * MIB
+
+
+def test_the_space_is_watched_while_the_supervisor_waits_for_audit(machine: Machine) -> None:
+    """The agent keeps the audit queue full, so that `auditctl` takes a minute, and fills the volume meanwhile."""
+    machine.agent_seconds, machine.saves_for, machine.fills = 1000, 60, 500 * MIB
+    machine.interfere = lambda label: setattr(machine, "auditctl_takes", 59.0 if "heartbeat" in label else 0.0)
+    start = machine.now
+    summary = finish(machine)
+    assert summary["ended_by"] == "log_space" and "log_volume_full" not in summary["reasons"]
+    assert machine.died is not None and machine.died[0] - start < 20
+
+
+@pytest.mark.parametrize("asked", [False, True])
+def test_the_space_is_watched_while_the_agent_saves_its_results(machine: Machine, asked: bool) -> None:
+    """After `stop`, or at the time limit, the agent has ten seconds; not to fill the volume."""
+    machine.agent_seconds, machine.saves_for = 1000, 60
+    run = Supervisor(LIMITS, REQUEST)
+
+    def last_words() -> None:
+        machine.fills = 2000 * MIB
+        run.ask_to_stop() if asked else machine.terminate()
+
+    machine.events_at.append((machine.now + 5, last_words))
+    assert run.run() == 0
+    assert sealed(machine)["reasons"] == []
+    assert machine.died is not None and machine.died[1] == "signal killed KILL"
+
+
+def test_a_volume_without_inodes_is_full_too(machine: Machine) -> None:
+    machine.agent_seconds, machine.saves_for = 1000, 60
+    machine.events_at.append((machine.now + 5, lambda: setattr(machine, "files", 19_999)))
+    assert finish(machine)["ended_by"] == "log_space"
+    assert machine.died is not None and machine.died[1] == "signal killed KILL"
+
+
+def fill_completely(machine: Machine) -> None:
+    """All at once: 0 bytes left, the gateway gave up, and auditd has stopped writing."""
+    machine.free[constants.LOG_ROOT] = 0
+    machine.auditd_writes = False
+    machine.end("eval-gateway", "exit-code", 1)
+
+    def interfere(label: str) -> None:
+        if label.startswith(("emit", "write /", "write host", "write summary", "write SHA")) and machine.room() <= 0:
+            raise events.LogWriteError("no space") if label.startswith("emit") else OSError(28, "no space")
+
+    machine.interfere = interfere
+
+
+def test_a_completely_full_volume_still_gets_its_summary(machine: Machine) -> None:
+    machine.agent_seconds, machine.saves_for = 1000, 60
+    machine.events_at.append((machine.now + 5, lambda: fill_completely(machine)))
+    summary = finish(machine)
+    assert (summary["ended_by"], summary["result"]) == ("log_space", "incomplete")
+    assert summary["reasons"] == ["log_volume_full", "service_failed:eval-gateway"]
+    # auditd was told to go on, so even the end marker arrived.
+    assert summary["audit"]["end_marker"] is True
+    assert data_of("run.end")[0]["reasons"] == summary["reasons"]
+    assert not Path(constants.LOG_ROOT, RUN, "reserve").exists()
+
+
+def test_without_the_reserve_there_would_be_no_summary(machine: Machine, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shows that the test above can fail."""
+    monkeypatch.setattr(rundir, "RESERVE_BYTES", 0)
+    machine.agent_seconds, machine.saves_for = 1000, 60
+    machine.events_at.append((machine.now + 5, lambda: fill_completely(machine)))
+    assert Supervisor(LIMITS, REQUEST).run() == 1
+
+
+def test_the_last_of_the_reserve_is_kept_for_the_summary(machine: Machine) -> None:
+    """The services use up what is given back first."""
+    machine.agent_seconds, machine.saves_for = 1000, 60
+    machine.events_at.append((machine.now + 5, lambda: fill_completely(machine)))
+    stop = machine.stop
+
+    def use_up(unit: str) -> int:
+        if unit == "eval-gateway":
+            machine.free[constants.LOG_ROOT] -= machine.room()
+        return stop(unit)
+
+    machine.stop = use_up
+    summary = finish(machine)
+    assert summary["reasons"][0] == "log_volume_full" and data_of("run.end")
+
+
+def test_a_volume_that_was_full_only_for_a_moment(machine: Machine) -> None:
+    """The services delete their temporary files, but what auditd did not write in between is gone."""
+    machine.agent_seconds, machine.saves_for = 1000, 60
+    machine.events_at.append((machine.now + 5, lambda: machine.free.update({constants.LOG_ROOT: 0})))
+    machine.interfere = lambda label: machine.free.update({constants.LOG_ROOT: 5 * GIB}) if machine.died else None
+    summary = finish(machine)
+    assert (summary["ended_by"], summary["reasons"]) == ("log_space", ["log_volume_full"])
+
+
+def test_the_space_is_measured_until_the_agent_is_dead(machine: Machine) -> None:
+    run = Supervisor(LIMITS, REQUEST)
+    for free in (GIB // 2, 0, 5 * GIB):  # low, then full, then the services have deleted something
+        machine.free[constants.LOG_ROOT] = free
+        run.guards["log_space"].look()
+    assert run.guards["log_space"].tripped and run.least_free == 0
+
+
+def test_an_interrupted_run_on_a_full_volume(machine: Machine) -> None:
+    machine.agent_seconds, machine.saves_for = 1000, 60
+    machine.interfere = lambda label: kill_if("heartbeat" in label)
+    with pytest.raises(Killed):
+        Supervisor(LIMITS, REQUEST).run()
+    machine.guards.clear()
+    machine.saves_for = None
+    fill_completely(machine)
+    full = machine.interfere
+    machine.supervisor_dies()
+    machine.interfere = full
+    assert supervisor.recover() == RUN
+    summary = sealed(machine)
+    assert summary["reasons"][:2] == ["interrupted", "log_volume_full"]
+    assert summary["audit"]["end_marker"] is True
+
+
+def test_the_limit_of_auditd_is_the_one_in_its_configuration() -> None:
+    text = Path(eval_sandbox.__file__).with_name("templates").joinpath("auditd.conf").read_text()
+    settings = dict(line.split(" = ") for line in text.splitlines() if " = " in line)
+    assert int(settings["admin_space_left"]) * MIB == supervisor.AUDITD_SUSPENDS
+    # What is given back first is enough for it to go on.
+    assert rundir.RESERVE_BYTES - rundir.LAST_RESERVE > 2 * supervisor.AUDITD_SUSPENDS
+
+
+def test_auditd_goes_on_in_the_run_after_a_full_volume(machine: Machine) -> None:
+    machine.auditd_writes = False
+    summary = finish(machine)
+    assert (summary["result"], summary["audit"]["heartbeats_sent"]) == ("complete", 1)
+    assert machine.steps.count(f"auditctl -m eval-sandbox start {RUN}") == 2
+
+
+@pytest.mark.parametrize("unit", [*UNITS, "auditd", "nftables"])
+def test_an_agent_does_not_outlive_a_service_by_ten_seconds(machine: Machine, unit: str) -> None:
+    machine.agent_seconds, machine.saves_for = 1000, 60
+    died = machine.now + 5
+    machine.events_at.append((died, lambda: machine.end(unit, "exit-code", 70)))
+    summary = finish(machine)
+    assert machine.died is not None and machine.died[0] - died <= 1.25
+    assert machine.died[1] == "signal killed KILL"
+    assert summary["ended_by"] == "service_failed" and f"service_failed:{unit}" in summary["reasons"]
+
+
+@pytest.mark.parametrize("ended_by", ["audit_stalled", "output_failed", "supervisor_error"])
+def test_every_other_danger_kills_at_once(machine: Machine, monkeypatch: pytest.MonkeyPatch, ended_by: str) -> None:
+    machine.agent_seconds, machine.saves_for = 1000, 60
+    returned: list[float] = []
+    watch = Supervisor._watch_agent
+
+    def watch_agent(self: Supervisor) -> str:
+        assert self.output is not None
+        if ended_by == "output_failed":
+            self.output.error = OSError("disk full")
+        if ended_by == "supervisor_error":
+            monkeypatch.setattr(tail.Tailer, "read", lambda *_: 1 / 0)
+        if ended_by == "audit_stalled":
+            machine.auditd_writes = False
+        found = watch(self)
+        returned.append(machine.now)
+        return found
+
+    monkeypatch.setattr(Supervisor, "_watch_agent", watch_agent)
+    assert finish(machine)["ended_by"] == ended_by
+    assert machine.died == (returned[0], "signal killed KILL")
+
+
+@pytest.mark.parametrize("asked", [False, True])
+def test_stop_and_the_time_limit_leave_the_agent_its_time(machine: Machine, asked: bool) -> None:
+    machine.agent_seconds, machine.saves_for = 1000, 8
+    run = Supervisor(LIMITS, REQUEST)
+    end = machine.now + 5
+    machine.events_at.append((end, run.ask_to_stop if asked else machine.terminate))
+    assert run.run() == 0
+    assert machine.died is not None and machine.died[0] >= end + 8 and machine.died[1] == "success exited 0"
+    assert sealed(machine)["result"] == "complete"
+
+
+def test_a_guard_works_by_itself(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With a real thread and real time."""
+    danger, killed, reports = threading.Event(), threading.Semaphore(0), []
+
+    def look() -> bool:
+        if not reports:
+            raise SandboxError("systemctl did not answer")
+        return danger.is_set()
+
+    guard = supervisor._Guard(look, 0.001, killed.release, reports.append)
+    guard.start()
+    assert not killed.acquire(timeout=0.05) and not guard.tripped and len(reports) == 1
+    danger.set()
+    assert killed.acquire(timeout=5) and guard.tripped
+    danger.clear()
+    assert killed.acquire(timeout=5), "it goes on: the unit may have appeared only now"
+    guard.end()
+
+
+def test_a_guard_that_cannot_see_assumes_the_worst(monkeypatch: pytest.MonkeyPatch) -> None:
+    killed: list[int] = []
+    guard = supervisor._Guard(lambda: 1 / 0, 1, lambda: killed.append(1), lambda _: None)
+    guard.look()
+    assert guard.tripped and killed == [1]
+
+
+def test_the_shell_that_writes_the_exit_status_is_not_killed(machine: Machine) -> None:
+    """It runs in a group below the unit's own, so that group may be killed only once, while the agent runs."""
+    run = Supervisor(LIMITS, REQUEST)
+    group = Path(supervisor.AGENT_CGROUP)
+    run._kill_agent()
+    group.mkdir(parents=True)
+    run._kill_agent()
+    assert (group / "cgroup.kill").read_text() == "1"
+    (group / "cgroup.kill").unlink()
+    run._kill_agent()
+    assert not (group / "cgroup.kill").exists() and machine.steps.count("kill_uid") == 3
+
+
 def test_low_space_stops_the_run_but_its_logs_are_whole(machine: Machine) -> None:
     machine.agent_seconds = 1000
-    machine.events_at.append((machine.now + 5, lambda: machine.free.update({constants.LOG_ROOT: GIB - 1})))
+    machine.events_at.append((machine.now + 5, lambda: machine.free.update({constants.LOG_ROOT: GIB - 4096})))
     summary = finish(machine)
     assert (summary["ended_by"], summary["result"]) == ("log_space", "complete")
-    assert "systemctl stop eval-agent.service" in machine.steps
+    assert machine.died is not None and machine.died[1] == "signal killed KILL"
 
 
 def test_an_agent_unit_that_appears_late_is_stopped_too(machine: Machine) -> None:
@@ -771,12 +1073,13 @@ def test_an_agent_is_not_said_to_have_ended_while_its_unit_runs(machine: Machine
     machine.events_at.append((machine.now + 5, lambda: setattr(machine.agent, "returncode", 1)))
     summary = finish(machine)
     assert (summary["ended_by"], summary["reasons"]) == ("supervisor_error", ["supervisor_error"])
-    assert "systemctl stop eval-agent.service" in machine.steps
+    assert machine.died is not None and machine.died[1] == "signal killed KILL"
 
 
 def test_an_agent_unit_that_cannot_be_stopped(machine: Machine, monkeypatch: pytest.MonkeyPatch) -> None:
     machine.agent_seconds = 1000
-    machine.free[constants.LOG_ROOT] = 0
+    machine.free[constants.LOG_ROOT] = GIB // 2
+    machine.survives = {"kill_uid", "cgroup.kill"}
     stop = machine.stop
     monkeypatch.setattr(machine, "stop", lambda unit: 1 if unit == "eval-agent" else stop(unit))
     monkeypatch.setattr(supervisor, "AGENT_STOP_LIMIT", 5)
@@ -1451,8 +1754,9 @@ REFUSALS: dict[str, tuple[Callable[[Machine], object], str]] = {
     "service": (lambda m: m.states.update({"eval-proxy": "active"}), "eval-proxy.service is still active"),
     "registry": (lambda m: m.states.update({"eval-registry": "active"}), "eval-registry.service is still active"),
     "reboot": (lambda m: setattr(system, "reboot_pending", lambda: True), "must be rebooted"),
-    "log volume": (lambda m: m.free.update({constants.LOG_ROOT: 2 * GIB - 1}), "a run needs 2048 MiB"),
+    "log volume": (lambda m: m.free.update({constants.LOG_ROOT: (2304 << 20) - 1}), "a run needs 2304 MiB"),
     "agent volume": (lambda m: m.free.update({constants.AGENT_DATA: GIB - 1}), "a run needs 1024 MiB"),
+    "files": (lambda m: setattr(m, "files", 39_999), "has room for 39999 files, a run needs 40000"),
     "program": (lambda m: (m.root / "opt/agent").chmod(0o744), "that the agent can execute"),
     "work directory": (lambda m: (m.root / "work").rmdir(), "is not a directory"),
 }
@@ -1515,7 +1819,7 @@ def test_old_audit_files_go_before_the_space_is_checked(
 ) -> None:
     rotated = machine.audit_log.with_name("audit.log.1")
     rotated.touch()
-    machine.interfere = lambda label: label == "disk usage" and rotated.exists() and pytest.fail("too late")
+    machine.interfere = lambda label: label == "statvfs" and rotated.exists() and pytest.fail("too late")
     supervisor.start(cfg, harness, [], None, 60)
     assert not rotated.exists() and machine.audit_log.exists()
 

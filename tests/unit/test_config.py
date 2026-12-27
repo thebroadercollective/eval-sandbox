@@ -276,11 +276,11 @@ def url(value: str) -> str:
         (doc('[logging]\nvolume_size = "2047M"'), "logging.volume_size: must be at least 2G"),
         (
             doc('[logging]\nstop_run_free = "255M"'),
-            "logging.stop_run_free: must be between 256M and half of volume_size",
+            "logging.stop_run_free: must be at least 256M, and volume_size must be at least twice as much plus 512M",
         ),
         (
-            doc('[logging]\nvolume_size = "4G"\nstop_run_free = "2049M"'),
-            "logging.stop_run_free: must be between 256M and half of volume_size",
+            doc('[logging]\nvolume_size = "4G"\nstop_run_free = "1793M"'),
+            "logging.stop_run_free: must be at least 256M, and volume_size must be at least twice as much plus 512M",
         ),
         # names
         (llm(name='"a_b"'), "llm[0].name: must match [a-z0-9-]{1,32}"),
@@ -420,7 +420,8 @@ def test_refused(text, expected):
 
 
 def test_accepted_at_the_limits():
-    config.parse(doc('[logging]\nvolume_size = "2G"\nstop_run_free = "1G"'))
+    config.parse(doc('[logging]\nvolume_size = "4G"\nstop_run_free = "1792M"'))
+    config.parse(doc('[logging]\nvolume_size = "2G"\nstop_run_free = "768M"'))
     config.parse(doc('[agent]\nmemory_max = "100%"\ndisk = "1024M"'))
     # Two sites may share an address on different ports.
     config.parse(site(second_site(address='"10.66.0.10"', ports="[80]")))

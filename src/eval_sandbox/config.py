@@ -639,8 +639,13 @@ class _Parser:
             return None
         volume = self.size(t, "volume_size", "20G", "2G")
         stop = self.size(t, "stop_run_free", "1G")
-        if stop is not None and (stop < parse_size("256M") or (volume is not None and stop > volume // 2)):
-            self.problem("logging.stop_run_free", "must be between 256M and half of volume_size")
+        # A run needs twice stop_run_free and its reserve, and the volume's own structures take some space too.
+        small = volume is not None and stop is not None and volume < 2 * stop + parse_size("512M")
+        if stop is not None and (stop < parse_size("256M") or small):
+            self.problem(
+                "logging.stop_run_free",
+                "must be at least 256M, and volume_size must be at least twice as much plus 512M",
+            )
         return Logging(volume, stop)
 
 
