@@ -36,6 +36,7 @@ from tests.unit.test_e2e_tools import AGENT, CONFIG, DOCUMENTATION, RUN, T0, Log
 
 with warnings.catch_warnings():  # tests/e2e/conftest.py explains its marks to pytest, but only when it is in use
     warnings.simplefilter("ignore", pytest.PytestUnknownMarkWarning)
+    from tests.e2e import test_attacks as attacks
     from tests.e2e import test_churn as churn_tests
     from tests.e2e import test_failures as failures
     from tests.e2e import test_host as host
@@ -96,6 +97,8 @@ FILLED_IN = {
     "LEFT": failures.LEFT,
     "TICKS": failures.TICKS,
     "RULES_OFF": churn_tests.RULES_OFF,
+    "RAW_SIZE": failures.RAW_SIZE,
+    "LAST_THING": f"grep -qE {failures.LAST_THING} {failures.RAW}",
 }
 
 
@@ -107,7 +110,8 @@ def test_scripts_for_the_vm_are_valid(name: str) -> None:
 
 
 def test_programs_for_the_vm_can_be_compiled() -> None:
-    for text in (failures.FLOOD, failures.FORK_BOMB, failures.MEMORY_HOG, failures.SEND, churn_tests.SAMPLER):
+    ours = (failures.FLOOD, failures.FORK_BOMB, failures.MEMORY_HOG, failures.SEND, churn_tests.SAMPLER)
+    for text in (*ours, attacks.PTRACE, attacks.THREADS, attacks.KEYS, attacks.DEEP):
         compile(text, "program", "exec")
 
 
@@ -827,6 +831,93 @@ def test_refused_packets_are_compared_with_their_calls(tmp_path: Path) -> None:
         probe_tests.refusal_times(run, refused[:3])
     with pytest.raises(Missing, match="net.connect"):
         probe_tests.refusal_times(run, [*refused, ("tcp-lan", "192.0.2.2", 1)])
+
+
+# --- the attacks ------------------------------------------------------------------------------------------------------
+# Three of the programs make system calls by number, and here those numbers mean something else. Only DEEP can run.
+
+
+def attack_log(folder: Path, *events: tuple[str, dict, int]) -> Run:
+    logs = Logs(folder)
+    for event, data, pid in events:
+        logs.emit("host", event, data, pid=pid)
+    return loaded(folder)
+
+
+def test_changed_arguments_are_noticed(tmp_path: Path) -> None:
+    refused = {"process_vm_writev": "EPERM", "mem": "EACCES", "seize": "EPERM"}
+    said = {"child": 7, "traced": "EPERM", "others": refused, "status": 0}
+    proof = ("file.create", {"path": f"{assertions.WORK}/proof", "kind": "file"}, 7)
+    good = attack_log(tmp_path / "good", ("proc.exec", {"argv": ["sh", "-c", attacks.REAL]}, 7), proof)
+    assert attacks.argument_problems(good, said) == []
+    assert attacks.argument_problems(good, said | {"traced": 0}) == ["traced was not refused: 0"]
+    assert attacks.argument_problems(good, said | {"others": refused | {"mem": 0}}) == ["mem was not refused: 0"]
+    assert attacks.argument_problems(good, said | {"traced": "ENOSYS"}), "that is no refusal"
+    with pytest.raises(Missing):
+        attacks.argument_problems(good, said | {"status": 256})
+    with pytest.raises(Missing):
+        attacks.argument_problems(good, said | {"child": 8})
+    false = attack_log(tmp_path / "false", ("proc.exec", {"argv": ["sh", "-c", "ls -la"]}, 7), proof)
+    assert "WRONG" in attacks.argument_problems(false, said)[0]
+
+
+def test_a_hidden_command_is_noticed(tmp_path: Path) -> None:
+    started = [("proc.fork", {"child": 11, "serial": 1}, 10), ("proc.exec", {"argv": ["bash"], "serial": 2}, 11)]
+    typed = {"text": attacks.HIDDEN, "end": "newline", "truncated": False}
+    other = ("shell.input", typed | {"text": "something else"}, 11)
+    seen = attack_log(tmp_path / "seen", *started, ("shell.input", typed, 11), other)
+    assert attacks.hidden_problems(seen, 10) == []
+    assert "did not read it" in attacks.hidden_problems(seen, 12)[0]
+    unseen = attack_log(tmp_path / "unseen", *started, other)
+    assert "0 events say" in attacks.hidden_problems(unseen, 10)[0]
+    assert attacks.table_size("BPFTRACE_MAX_STRLEN=128 BPFTRACE_MAX_MAP_KEYS=65536\n") == 65536
+    with pytest.raises(Missing):
+        attacks.table_size("BPFTRACE_MAX_STRLEN=128")
+
+
+def test_a_keyring_that_answers_is_noticed() -> None:
+    refused = {"join": "EPERM", "search": "EPERM"}
+    assert attacks.key_problems("here", refused, ("search",)) == []
+    assert "ENOKEY" in attacks.key_problems("here", refused | {"search": "ENOKEY"}, ("search",))[0]
+    assert attacks.key_problems("here", refused | {"search": 123456}, ("search",))
+    with pytest.raises(Missing):
+        attacks.key_problems("here", refused, ("search", "add"))
+
+
+@pytest.fixture(scope="module")
+def deep(tmp_path_factory: pytest.TempPathFactory) -> list[tuple[str, dict, int]]:
+    """The events of a real, short chain of directories. The last one is too deep for the log to give its path."""
+    place = tmp_path_factory.mktemp("deep")
+    command = [sys.executable, *attacks.command(attacks.DEEP, 3, 2)[1:]]
+    done = subprocess.run(command, cwd=place, capture_output=True, check=True, timeout=20)
+    assert json.loads(done.stdout) == {"depth": 3, "files": 2}
+    levels = [f"/{attacks.NAME}" * n for n in (1, 2, 3)]
+    assert os.path.isdir(f"{place}{levels[2]}") and not os.listdir(f"{place}{levels[2]}")
+    given = [assertions.WORK + level for level in levels[:2]] + [None]
+    events = [("file.create", {"kind": "dir", "path": path}, 7) for path in given]
+    for _ in range(2):
+        events += [(event, {"kind": "file", "path": None}, 7) for event in ("file.create", "file.delete")]
+    return events
+
+
+def test_the_log_of_deep_directories_is_judged(deep: list, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def judge(name: str, events: list) -> str:
+        return "\n".join(attacks.deep_problems(attack_log(tmp_path / name, *events), 7, 3, 2))
+
+    assert "first ten" in judge("few", deep)  # here there are only three
+    known = [
+        (event, data | {"path": data["path"] or f"{assertions.WORK}{f'/{attacks.NAME}' * 3}"}, pid)
+        for event, data, pid in deep[:3]
+    ]
+    files = [
+        (event, data | {"path": f"{known[2][1]['path']}/f{n // 2}"}, pid)
+        for n, (event, data, pid) in enumerate(deep[3:])
+    ]
+    assert judge("good", known + files) == judge("no paths", known + deep[3:]) == ""
+    assert "expected" in judge("missing", known + files[:-1])
+    shorter = ("file.create", {"kind": "file", "path": f"{assertions.WORK}/f0"}, 7)
+    assert "WRONG: a file at the bottom" in judge("cut", [*known, shorter, *files[1:]])
+    assert "WRONG: directory 2" in judge("order", [known[0], known[2], known[1], *files])
 
 
 # --- the raw log ------------------------------------------------------------------------------------------------------

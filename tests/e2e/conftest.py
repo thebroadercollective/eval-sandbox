@@ -200,9 +200,9 @@ class LiveRun:
         return self.finished
 
     def abandon(self) -> None:
-        """For a test that has reset the VM: nothing is left that could be stopped, and nobody has sealed the logs.
+        """For a test that ends the run in a way of its own and looks at the logs itself, with `Vm.get_run` for example.
 
-        The next run finishes this one. After that the test can fetch the logs with `Vm.get_run`.
+        After a reset of the VM nothing is left that could be stopped, and only the next run seals the logs.
         """
         self.abandoned = True
         self._recording.__exit__(VmError, None, None)  # the stub servers and the canaries are gone as well

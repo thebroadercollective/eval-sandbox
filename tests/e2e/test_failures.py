@@ -405,6 +405,52 @@ def test_a_full_log_volume_leaves_a_summary_and_the_next_run_is_whole(live_run, 
     none_of(assertions.every_run(after, canaries=False))
 
 
+CHURN = "/opt/harness/churn/churn.py"
+RAW = f"{LOGS}/audit/audit.log*"
+RAW_SIZE = f"stat -c %s {RAW} | awk '{{ n += $1 }} END {{ print n }}'"
+LAST_THING = """'^type=PATH .* name="the-last-thing" '"""
+
+
+@pytest.mark.live
+def test_a_backlog_that_does_not_fit_any_more_is_kept_as_it_is(live_run, record_property) -> None:
+    """hostlog is far behind when the last byte is gone. Neither its copy nor its events have room, not even in what the
+    run has put aside, so only auditd's own files say what the agent did. The run must keep them, although the next one
+    begins by deleting auditd's old files."""
+    vm: Vm = live_run.vm
+    logs = f"{LOGS}/{live_run.id}"
+    before = int(vm.root(RAW_SIZE).stdout)
+    # systemd wakes it up again when it is told to stop.
+    vm.root("systemctl kill --kill-whom=all --signal=STOP eval-hostlog.service")
+    _, status, said = live_run.agent(["python3", "-I", CHURN, "--files", "200000", "--no-npm"], timeout=900)
+    assert status == 0, said
+    assert live_run.agent(["touch", "the-last-thing"])[1] == 0
+    vm.root(f"n=0; until grep -qE {LAST_THING} {RAW}; do n=$((n + 1)); [ $n -lt 60 ] || exit 1; sleep 1; done")
+    backlog = int(vm.root(RAW_SIZE).stdout) - before
+    record_property("backlog_mib", backlog >> 20)
+    assert backlog > 256 << 20, "it would fit into what the run has put aside"
+    try:
+        filled = vm.root(WATCH.format(how=FILL_UP, limit=20)).stdout.split()
+        assert int(filled[0]) < 4096, "the volume was not full"
+        wait_inactive(vm, seconds=1800)
+    finally:
+        vm.root(EMPTY)
+
+    done = vm.root(f"{SANDBOX} run churn -- --exit 0", check=False, timeout=900)
+    assert done.returncode == 0, (done.stdout + done.stderr).decode()
+    assert vm.root(f"grep -lE {LAST_THING} {RAW}", check=False).returncode == 1, "nobody has deleted auditd's old files"
+
+    summary = json.loads(vm.root(f"cat {logs}/summary.json").stdout)
+    record_property("reasons", summary["reasons"])
+    assert (summary["result"], summary["ended_by"]) == ("incomplete", "log_space")
+    assert {"log_volume_full", "host_log_missing"} <= set(summary["reasons"])
+    kept = summary["audit"]["raw_log"]
+    assert kept and kept["why"], "the summary does not say that the raw log was kept"
+    vm.root(f"grep -qE {LAST_THING} {logs}/{kept['directory']}/audit.log*")
+    vm.root(f"cd {logs} && sha256sum --quiet -c SHA256SUMS")
+    live_run.abandon()  # not collected, because it is large. For the same reason it does not stay
+    vm.root(f"rm -rf {logs}")
+
+
 # --- the agent cannot be started --------------------------------------------------------------------------------------
 
 
