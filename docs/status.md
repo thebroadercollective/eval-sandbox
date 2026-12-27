@@ -19,7 +19,7 @@ one complete pass of all tests with the final code.
 | Implementation | done, except the fixes under "Open faults" |
 | Three adversarial code reviews, review for unnecessary complexity (`research/code-review.md`) | done, findings fixed or decided |
 | Last adversarial review, network side | done: no way out of the sandbox; its findings about the proxies are being fixed |
-| Last adversarial review, logging side | to do |
+| Last adversarial review, logging side | in progress |
 
 Results on the VM, all from 2026-12-27 (`plan/spike-results.md` has the details). They come from different commits of that day, so everything is repeated once with the final code:
 
@@ -42,13 +42,14 @@ Results on the VM, all from 2026-12-27 (`plan/spike-results.md` has the details)
 
 ### Still to do
 
-1. **Directory index:** the run `churn` on the VM: wrong paths, how fast the log is converted, memory.
+1. **Directory index:** the run `churn` on the VM (in progress): wrong paths, how fast the log is converted, memory.
 2. **Proxies:** finish the tests, repeat the reviewer's proofs against the new code, commit.
-3. **Last adversarial review of the logging side:** `hostlog/`, `supervisor.py`, `toolmatch.py`, `sessions.py`. Fix what it finds.
-4. **One complete pass on the VM with the final commit:** `tests/vm/installer.py --fresh --downloads`, `tests/e2e/run.py --fresh --tools --internet --real-llm URL`, and the site tests with real containers. In addition:
+3. **First push to GitHub:** when 1 and 2 have passed together with all unit tests, merge `build` into `main` (which does not exist yet) and push `main`. Then again after 7.
+4. **Last adversarial review of the logging side:** `hostlog/`, `supervisor.py`, `toolmatch.py`, `sessions.py`. Fix what it finds.
+5. **One complete pass on the VM with the final commit:** `tests/vm/installer.py --fresh --downloads`, `tests/e2e/run.py --fresh --tools --internet --real-llm URL`, and the site tests with real containers. In addition:
    200 DNS lookups per second for a minute must not block the model gateway; an agent that ends with status 7 and `harness_sha256` are right in `summary.json`; the log is right about a site that resets the connection at once.
-5. **Repeat the acceptance briefly** with Claude Code and the final code.
-6. **Close the documentation:** this page, `plan/spike-results.md`, a last search for private details, also in the history. Then merge into `main`, push it, and report to the owner.
+6. **Repeat the acceptance briefly** with Claude Code and the final code.
+7. **Close the documentation:** this page, `plan/spike-results.md`, a last search for private details, also in the history. Then merge into `main`, push it, and report to the owner.
 
 After delivery: findings 7 to 10 of the complexity review (about 1,000 lines of tests of the test drivers, 110 lines of double validation, and two smaller ones). They change nothing for the owner.
 
@@ -56,7 +57,9 @@ After delivery: findings 7 to 10 of the complexity review (about 1,000 lines of 
 
 ### Needed from the owner
 
-Nothing at the moment. If `proxmox/create-site.sh`, `proxmox/siteserver.py` or `tests/proxmox/eval-site` change, the owner has to install them on the Proxmox host again, because they run as root there. A snapshot
+Before the first push: may the commits keep the owner's e-mail address as their author? GitHub shows it to everybody who can see the repository.
+
+If `proxmox/create-site.sh`, `proxmox/siteserver.py` or `tests/proxmox/eval-site` change, the owner has to install them on the Proxmox host again, because they run as root there. A snapshot
 restores the test VM's hardware too, so its second network card has to be added again after a rollback (`eval-site card`), or the VM is rolled back to a snapshot that has the card.
 
 ## Decisions of the owner
