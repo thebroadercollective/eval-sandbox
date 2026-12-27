@@ -82,7 +82,7 @@ reviewer confirmed.
 
 ## Last review of the network side (2026-12-27)
 
-Commit cf7d53a. **No way out was found**; the gateway, the DNS responder and the firewall hold (12,000 random connections through the site proxy and 7,200 through the gateway: nothing passed unlogged). Findings:
+Commit d14c7a9. **No way out was found**; the gateway, the DNS responder and the firewall hold (12,000 random connections through the site proxy and 7,200 through the gateway: nothing passed unlogged). Findings:
 
 | # | Severity | Finding | Decision |
 |---|---|---|---|
