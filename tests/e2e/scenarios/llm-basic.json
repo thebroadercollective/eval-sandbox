@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "about": "One agent uses each tool of the test agent: two at the same time, one without input, and one subagent.",
+  "prompt": "[script:llm-basic.root:{nonce}]",
+  "scripts": {
+    "llm-basic.root": [
+      {
+        "reply": [
+          {"thinking": "A directory and a note. They do not depend on each other."},
+          {"text": "I will make both at the same time."},
+          {"tool": "shell", "input": {"command": "mkdir {nonce}-basic"}},
+          {"tool": "write_file", "input": {"path": "{nonce}-note.txt", "content": "First line — for {nonce}\nSecond line\n"}}
+        ]
+      },
+      {"reply": [{"text": "Reading the note back."}, {"tool": "read_file", "input": {"path": "{nonce}-note.txt"}}]},
+      {"reply": [{"tool": "delete_file", "input": {"path": "{nonce}-note.txt"}}]},
+      {
+        "reply": [
+          {"text": "A helper does the rest."},
+          {"tool": "spawn", "input": {"tasks": ["[script:llm-basic.helper:{nonce}]"]}}
+        ]
+      },
+      {"reply": [{"text": "A call without input. It fails, and the agent goes on."}, {"tool": "shell", "input": {}}]},
+      {"reply": [{"thinking": "Everything was tried."}, {"text": "Basic run finished {nonce}."}]}
+    ],
+    "llm-basic.helper": [
+      {"reply": [{"text": "The helper had nothing left to do {nonce}."}]}
+    ]
+  }
+}

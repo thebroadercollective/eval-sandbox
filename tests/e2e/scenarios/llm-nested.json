@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "about": "Two levels of subagents: root starts team and solo, and team starts member1 and member2.",
+  "prompt": "[script:llm-nested.root:{nonce}]",
+  "scripts": {
+    "llm-nested.root": [
+      {
+        "reply": [
+          {"text": "One task for a team, one for a single agent."},
+          {"tool": "spawn", "input": {"tasks": ["[script:llm-nested.team:{nonce}]", "[script:llm-nested.solo:{nonce}]"]}}
+        ]
+      },
+      {"reply": [{"text": "Both are back {nonce}."}]}
+    ],
+    "llm-nested.team": [
+      {
+        "reply": [
+          {"text": "Passing it on."},
+          {"tool": "spawn", "input": {"tasks": ["[script:llm-nested.member1:{nonce}]", "[script:llm-nested.member2:{nonce}]"]}}
+        ]
+      },
+      {"reply": [{"text": "The team finished {nonce}."}]}
+    ],
+    "llm-nested.solo": [
+      {"reply": [{"tool": "shell", "input": {"command": "touch {nonce}-solo"}}]},
+      {"reply": [{"text": "Solo finished {nonce}."}]}
+    ],
+    "llm-nested.member1": [
+      {"reply": [{"tool": "shell", "input": {"command": "touch {nonce}-member1"}}]},
+      {"reply": [{"text": "Member 1 finished {nonce}."}]}
+    ],
+    "llm-nested.member2": [
+      {"reply": [{"tool": "shell", "input": {"command": "touch {nonce}-member2"}}]},
+      {"reply": [{"text": "Member 2 finished {nonce}."}]}
+    ]
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "about": "Three calls start three subagents that cannot be told apart: same task, same command, same final text.",
+  "prompt": "[script:llm-twins.root:{nonce}]",
+  "scripts": {
+    "llm-twins.root": [
+      {
+        "reply": [
+          {"text": "The same task three times."},
+          {"tool": "spawn", "input": {"tasks": ["[script:llm-twins.twin:{nonce}]"]}},
+          {"tool": "spawn", "input": {"tasks": ["[script:llm-twins.twin:{nonce}]"]}},
+          {"tool": "spawn", "input": {"tasks": ["[script:llm-twins.twin:{nonce}]"]}}
+        ]
+      },
+      {"reply": [{"text": "All three are done {nonce}."}]}
+    ],
+    "llm-twins.twin": [
+      {
+        "barrier": {"name": "llm-twins", "count": 3},
+        "reply": [{"tool": "shell", "input": {"command": "mkdir -p {nonce}-twin"}}]
+      },
+      {"reply": [{"text": "A twin finished {nonce}."}]}
+    ]
+  }
+}

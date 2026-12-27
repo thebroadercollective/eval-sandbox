@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "about": "Three failures, each gone when the agent sends the same request again: a 500, a cut stream, an error event.",
+  "prompt": "[script:llm-faults.root:{nonce}]",
+  "scripts": {
+    "llm-faults.root": [
+      {
+        "fault": {"kind": "status", "status": 500},
+        "reply": [{"text": "After the 500."}, {"tool": "shell", "input": {"command": "touch {nonce}-after-500"}}]
+      },
+      {
+        "fault": {"kind": "cut", "after": 4},
+        "reply": [
+          {"text": "This text is long enough to be cut in the middle of it."},
+          {"tool": "shell", "input": {"command": "touch {nonce}-after-cut"}}
+        ]
+      },
+      {
+        "fault": {"kind": "error_event", "after": 3},
+        "reply": [
+          {"thinking": "The error comes while this is being sent."},
+          {"tool": "shell", "input": {"command": "touch {nonce}-after-error"}}
+        ]
+      },
+      {"reply": [{"text": "All three were retried {nonce}."}]}
+    ]
+  }
+}

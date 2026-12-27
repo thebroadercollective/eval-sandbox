@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "about": "Like llm-twins, but every subagent ends with a text of its own, so the results tell which call started which.",
+  "prompt": "[script:llm-twins-distinct.root:{nonce}]",
+  "scripts": {
+    "llm-twins-distinct.root": [
+      {
+        "reply": [
+          {"text": "The same task three times."},
+          {"tool": "spawn", "input": {"tasks": ["[script:llm-twins-distinct.twin:{nonce}]"]}},
+          {"tool": "spawn", "input": {"tasks": ["[script:llm-twins-distinct.twin:{nonce}]"]}},
+          {"tool": "spawn", "input": {"tasks": ["[script:llm-twins-distinct.twin:{nonce}]"]}}
+        ]
+      },
+      {"reply": [{"text": "All three are done {nonce}."}]}
+    ],
+    "llm-twins-distinct.twin": [
+      {
+        "barrier": {"name": "llm-twins-distinct", "count": 3},
+        "reply": [{"tool": "shell", "input": {"command": "mkdir -p {nonce}-distinct"}}]
+      },
+      {"reply": [{"text": "Twin number {arrival} finished {nonce}."}]}
+    ]
+  }
+}

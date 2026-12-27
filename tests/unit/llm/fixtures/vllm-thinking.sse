@@ -1,0 +1,3 @@
+event: error
+data: {"type":"error","error":{"type":"invalid_request_error","message":"thinking_token_budget is set but reasoning_config is not configured. Please set --reasoning-parser and/or --reasoning-config to use thinking_token_budget."}}
+

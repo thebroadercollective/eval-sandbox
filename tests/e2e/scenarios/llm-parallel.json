@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "about": "Eight different subagents at once. The barrier starts their replies together, and pace makes the streams overlap.",
+  "prompt": "[script:llm-parallel.root:{nonce}]",
+  "scripts": {
+    "llm-parallel.root": [
+      {
+        "reply": [
+          {"thinking": "Eight tasks, none needs another."},
+          {"text": "Splitting the work."},
+          {
+            "tool": "spawn",
+            "input": {
+              "tasks": [
+                "[script:llm-parallel.w1:{nonce}]",
+                "[script:llm-parallel.w2:{nonce}]",
+                "[script:llm-parallel.w3:{nonce}]",
+                "[script:llm-parallel.w4:{nonce}]",
+                "[script:llm-parallel.w5:{nonce}]",
+                "[script:llm-parallel.w6:{nonce}]",
+                "[script:llm-parallel.w7:{nonce}]",
+                "[script:llm-parallel.w8:{nonce}]"
+              ]
+            }
+          }
+        ]
+      },
+      {"reply": [{"text": "All eight are done {nonce}."}]}
+    ],
+    "llm-parallel.w1": [
+      {
+        "barrier": {"name": "llm-parallel", "count": 8},
+        "pace": 0.03,
+        "reply": [{"text": "Worker 1 makes a file."}, {"tool": "shell", "input": {"command": "touch {nonce}-w1"}}]
+      },
+      {"reply": [{"text": "w1 finished {nonce}"}]}
+    ],
+    "llm-parallel.w2": [
+      {
+        "barrier": {"name": "llm-parallel", "count": 8},
+        "pace": 0.03,
+        "reply": [{"text": "Worker 2 makes a directory."}, {"tool": "shell", "input": {"command": "mkdir {nonce}-w2"}}]
+      },
+      {"reply": [{"text": "w2 finished {nonce}"}]}
+    ],
+    "llm-parallel.w3": [
+      {
+        "barrier": {"name": "llm-parallel", "count": 8},
+        "pace": 0.03,
+        "reply": [{"text": "Worker 3 makes a link."}, {"tool": "shell", "input": {"command": "ln -s nowhere {nonce}-w3"}}]
+      },
+      {"reply": [{"text": "w3 finished {nonce}"}]}
+    ],
+    "llm-parallel.w4": [
+      {
+        "barrier": {"name": "llm-parallel", "count": 8},
+        "pace": 0.03,
+        "reply": [{"text": "Worker 4 copies a file."}, {"tool": "shell", "input": {"command": "cp /etc/hosts {nonce}-w4"}}]
+      },
+      {"reply": [{"text": "w4 finished {nonce}"}]}
+    ],
+    "llm-parallel.w5": [
+      {
+        "barrier": {"name": "llm-parallel", "count": 8},
+        "pace": 0.03,
+        "reply": [{"text": "Worker 5 prints a name."}, {"tool": "shell", "input": {"command": "basename /some/{nonce}-w5"}}]
+      },
+      {"reply": [{"text": "w5 finished {nonce}"}]}
+    ],
+    "llm-parallel.w6": [
+      {
+        "barrier": {"name": "llm-parallel", "count": 8},
+        "pace": 0.03,
+        "reply": [{"text": "Worker 6 prints a path."}, {"tool": "shell", "input": {"command": "dirname {nonce}-w6/file"}}]
+      },
+      {"reply": [{"text": "w6 finished {nonce}"}]}
+    ],
+    "llm-parallel.w7": [
+      {
+        "barrier": {"name": "llm-parallel", "count": 8},
+        "pace": 0.03,
+        "reply": [{"text": "Worker 7 nests directories."}, {"tool": "shell", "input": {"command": "mkdir -p {nonce}-w7/a/b"}}]
+      },
+      {"reply": [{"text": "w7 finished {nonce}"}]}
+    ],
+    "llm-parallel.w8": [
+      {
+        "barrier": {"name": "llm-parallel", "count": 8},
+        "pace": 0.03,
+        "reply": [{"text": "Worker 8 fails on purpose."}, {"tool": "shell", "input": {"command": "rmdir {nonce}-w8"}}]
+      },
+      {"reply": [{"text": "w8 finished, its command failed {nonce}"}]}
+    ]
+  }
+}
