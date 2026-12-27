@@ -1,0 +1,1124 @@
+"""Runs: the checks before one, the supervisor that owns it from start to end, and finishing an interrupted one.
+
+`run` checks the VM and starts `eval-supervisor.service`, which executes `main`. The supervisor goes through the steps
+in `Supervisor.run` in a fixed order. A run is `complete` if nothing gave a reason to doubt its logs; whether the agent
+did well does not matter.
+"""
+
+import dataclasses
+import fcntl
+import hashlib
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+from codecs import getincrementaldecoder
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from eval_sandbox import config, constants, events, firewall, rundir, system
+from eval_sandbox.config import Config, Harness
+from eval_sandbox.hostlog import rules, tail
+from eval_sandbox.hostlog.records import parse_line
+from eval_sandbox.system import SandboxError
+
+SUPERVISOR = "eval-supervisor"
+AGENT = "eval-agent"
+NETNS = "eval-netns"
+PORTOWNER = "eval-portowner"
+HOSTLOG = "eval-hostlog"
+SHELLINPUT = "eval-shellinput"
+REGISTRY = "eval-registry"
+# In the order in which they are stopped.
+WRITERS = (AGENT, SHELLINPUT, "eval-dns", "eval-gateway", "eval-proxy", REGISTRY, HOSTLOG)  # to the run directory
+RUN_UNITS = (*WRITERS, PORTOWNER, NETNS)
+
+AGENT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+AGENT_VOLUME_FREE = 1024**3
+OUTPUT_LIMIT = 256 * 1024**2
+OLD_UPDATE_DAYS = 14
+
+TICK = 1.0
+POLL = 0.2
+AUDIT_INTERVAL = 10  # seconds between heartbeats
+HEARTBEAT_LIMIT = 60
+START_MARKER_LIMIT = 10
+END_MARKER_LIMIT = 60
+START_LIMIT = 180
+AGENT_STOP_LIMIT = 60
+DRAIN_LIMIT = 15 * 60
+HOSTLOG_STOP_LIMIT = 660  # longer than the unit's own TimeoutStopSec
+
+STATUS = {"complete": 0, "incomplete": 3}
+
+
+@dataclass(frozen=True)
+class Limits:
+    """`generated/supervisor.json`."""
+
+    memory_max: str
+    stop_run_free: int
+    services: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Request:
+    """What `run` asks the supervisor to do. It is in a file that only root can read, and that is read once."""
+
+    run: str
+    harness: str
+    command: tuple[str, ...]
+    env: Mapping[str, str]
+    tty: bool
+    model: str
+    workdir: str | None
+    max_runtime_s: int
+
+
+# --- commands ---------------------------------------------------------------------------------------------------------
+
+
+def run_command(harness: str, args: Sequence[str], workdir: str | None, max_runtime: str | None) -> int:
+    system.require_target()
+    cfg = config.load(constants.CONFIG_PATH)
+    if harness not in cfg.harness:
+        known = ", ".join(cfg.harness) or "none"
+        raise SandboxError(f'no harness "{harness}" in {constants.CONFIG_PATH} (configured: {known})')
+    seconds = cfg.agent.max_runtime
+    if max_runtime is not None:
+        try:
+            seconds = config.parse_duration(max_runtime)
+        except ValueError:
+            raise SandboxError('--max-runtime must be a duration such as "90m" or "4h"') from None
+        if seconds > cfg.agent.max_runtime:
+            raise SandboxError(f"--max-runtime cannot be longer than agent.max_runtime ({cfg.agent.max_runtime} s)")
+    run = start(cfg, cfg.harness[harness], args, None if workdir is None else os.path.abspath(workdir), seconds)
+    return STATUS[follow(run)]
+
+
+def stop_command() -> int:
+    system.require_target()
+    if not _active(SUPERVISOR):
+        print("no run is active")
+        return 0
+    # Not `systemctl stop`: every other unit is bound to the supervisor, so systemd would stop all of them at once.
+    # The run may end by itself just now, so a failure means nothing.
+    system.run(["systemctl", "kill", "--kill-whom=main", "--signal=SIGTERM", f"{SUPERVISOR}.service"], check=False)
+    print("stopping: the logs are being completed")
+    while _active(SUPERVISOR):
+        time.sleep(POLL)
+    return 0
+
+
+def start(cfg: Config, harness: Harness, args: Sequence[str], workdir: str | None, max_runtime_s: int) -> str:
+    """Start a run and return its id, or raise with every reason why it cannot start."""
+    with system.lock():
+        if system.run_active():
+            raise SandboxError('a run is active: wait for it or use "eval-sandbox stop"')
+        if finished := recover():
+            print(f"finished the interrupted run {finished}")
+        if not rundir.unfinished() and os.path.isdir(tail.AUDIT_DIR):
+            # No agent is running and every earlier run has its own copy.
+            tail.delete_rotated(tail.AUDIT_DIR)
+        problems, warnings = check(cfg, harness, workdir)
+        if problems:
+            raise SandboxError("the run cannot start:" + "".join(f"\n  - {problem}" for problem in problems))
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        request = Request(
+            run=rundir.new_run_id(time.time()),
+            harness=harness.name,
+            command=(*harness.command, *args),
+            env=dict(harness.env),
+            tty=harness.tty,
+            model=harness.model,
+            workdir=workdir,
+            max_runtime_s=max_runtime_s,
+        )
+        path = _request_path()
+        system.write_file(path, json.dumps(dataclasses.asdict(request)), mode=0o600)
+        try:
+            system.run(["systemctl", "start", f"{SUPERVISOR}.service"])
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+    print(f"run {request.run}")
+    return request.run
+
+
+def follow(run: str) -> str:
+    """Print the output until the run has ended, then the result: "complete" or "incomplete"."""
+    directory = Path(constants.LOG_ROOT, run)
+    decoder = getincrementaldecoder("utf-8")("backslashreplace")
+    held = ""  # a "\r" at the end of a piece: the next one may begin with "\n"
+    offset = 0
+    try:
+        while True:
+            active = _active(SUPERVISOR)  # before reading, so that the last output is not missed
+            data = _read_from(directory / "output.log", offset)
+            offset += len(data)
+            text = held + decoder.decode(data, final=not active and not data)
+            held = "\r" if text.endswith("\r") and (active or data) else ""
+            print(printable(text.removesuffix(held)), end="", flush=True)
+            if not data:
+                if not active:
+                    break
+                time.sleep(POLL)
+    except KeyboardInterrupt:
+        print('\nThe run goes on. "eval-sandbox stop" ends it.', file=sys.stderr)
+        raise SystemExit(130) from None
+    return _print_result(directory)
+
+
+def _read_from(path: Path, offset: int) -> bytes:
+    try:
+        with open(path, "rb") as file:
+            file.seek(offset)
+            return file.read(65536)
+    except FileNotFoundError:
+        return b""
+
+
+def printable(text: str) -> str:
+    """Text from the agent, safe to print on the admin's terminal."""
+
+    def escape(match: re.Match[str]) -> str:
+        return match[0] if match[0].isprintable() else match[0].encode("unicode_escape").decode()
+
+    return re.sub(r"[^ -~\n\t]", escape, text.replace("\r\n", "\n"))
+
+
+def _print_result(directory: Path) -> str:
+    if not directory.exists():
+        raise SandboxError(f'the supervisor could not start the run: see "journalctl -u {SUPERVISOR}"')
+    if not (directory / rundir.SUMS).exists():
+        print(f'\nincomplete: the supervisor stopped too early, see "journalctl -u {SUPERVISOR}"')
+        print('The next "eval-sandbox run" or "eval-sandbox apply" finishes this run.')
+        return "incomplete"
+    summary = json.loads((directory / rundir.SUMMARY).read_bytes())
+    print(f"\n{summary['result']}, ended by: {summary['ended_by']}")
+    for name in ("reasons", "warnings"):
+        if summary[name]:
+            print(printable(f"{name}: {', '.join(summary[name])}"))
+    print(f"logs: {directory}")
+    return summary["result"]
+
+
+def _request_path() -> Path:
+    return Path(constants.RUNTIME, "request.json")
+
+
+# --- checks before a run ----------------------------------------------------------------------------------------------
+
+
+def check(cfg: Config, harness: Harness, workdir: str | None = None) -> tuple[list[str], list[str]]:
+    """Everything that speaks against a run now: problems, which prevent it, and warnings."""
+    from eval_sandbox import apply  # which imports this module
+
+    problems: list[str] = []
+    for find in (
+        lambda: apply.live_problems(cfg),
+        _audit_problems,
+        _leftover_problems,
+        lambda: _space_problems(cfg),
+        lambda: _harness_problems(harness, workdir),
+    ):
+        try:
+            problems += find()
+        except (SandboxError, OSError) as e:  # what cannot be checked is not in order
+            problems.append(str(e))
+    old = _old_update()
+    return problems, [old] if old else []
+
+
+def _audit_problems() -> list[str]:
+    problems = []
+    if system.run(["auditctl", "-l"]).stdout.splitlines() != rules.rule_lines(constants.UIDS["agent"]):
+        problems.append('the active audit rules are not the generated ones: run "eval-sandbox apply"')
+    status = audit_status()
+    for name, expected in (("enabled", 1), ("failure", 1), ("backlog_limit", rules.BACKLOG_LIMIT)):
+        if status.get(name) != expected:
+            problems.append(f'audit setting "{name}" is {status.get(name)}, expected {expected}')
+    if not status.get("pid"):
+        problems.append("auditd is not running")
+    return problems
+
+
+def audit_status() -> dict[str, int]:
+    words = [line.split() for line in system.run(["auditctl", "-s"]).stdout.splitlines()]
+    return {word[0]: int(word[1]) for word in words if len(word) > 1 and word[1].isdecimal()}
+
+
+def _leftover_problems() -> list[str]:
+    problems = []
+    if pids := system.processes_of(constants.UIDS["agent"], constants.UIDS["eval-build"]):
+        problems.append(f"processes of the agent or of a setup script are still running: {', '.join(map(str, pids))}")
+    problems += [f"{unit}.service is still active" for unit in RUN_UNITS if _active(unit)]
+    if system.reboot_pending():
+        problems.append("the VM must be rebooted first")
+    return problems
+
+
+def _space_problems(cfg: Config) -> list[str]:
+    problems = []
+    for path, needed, hint in (
+        (constants.LOG_ROOT, 2 * cfg.logging.stop_run_free, "copy old runs elsewhere and delete them"),
+        (constants.AGENT_DATA, AGENT_VOLUME_FREE, "delete the homes of old runs"),
+    ):
+        free = shutil.disk_usage(path).free
+        if free < needed:
+            problems.append(f"{path} has {free >> 20} MiB free, a run needs {needed >> 20} MiB: {hint}")
+    return problems
+
+
+def _harness_problems(harness: Harness, workdir: str | None) -> list[str]:
+    problems = []
+    path = harness.env.get("PATH", AGENT_PATH)
+    if find_program(harness.command[0], path) is None:
+        where = "" if "/" in harness.command[0] else f" in {path}"
+        problems.append(f'harness "{harness.name}": no program {harness.command[0]}{where} that the agent can execute')
+    if workdir is not None and not os.path.isdir(workdir):
+        problems.append(f"the work directory {workdir} is not a directory")
+    return problems
+
+
+def find_program(name: str, path: str) -> str | None:
+    """The file that `name` means for a process with this PATH."""
+    if "/" in name:
+        candidates = [name]
+    else:
+        # A relative entry would mean the agent's work directory, which does not exist yet.
+        candidates = [os.path.join(directory, name) for directory in path.split(":") if directory.startswith("/")]
+    # The mode bit for others: the agent owns none of these files, and root could execute more than it can.
+    return next((file for file in candidates if os.path.isfile(file) and os.stat(file).st_mode & 0o001), None)
+
+
+def _old_update() -> str | None:
+    try:
+        text = Path(constants.STATE, "last-update").read_text()
+        days = (time.time() - datetime.fromisoformat(text.strip()).timestamp()) / 86400
+    except (OSError, ValueError):
+        return 'it is not known when the system was last updated: run "eval-sandbox update"'
+    if days <= OLD_UPDATE_DAYS:
+        return None
+    return f'the last system update was {days:.0f} days ago: run "eval-sandbox update"'
+
+
+def _active(unit: str) -> bool:
+    return system.unit_state(f"{unit}.service") in ("active", "activating", "reloading", "deactivating")
+
+
+def _boot_id() -> str:
+    return Path(system.PROC, "sys/kernel/random/boot_id").read_text().strip()
+
+
+# --- the agent unit ---------------------------------------------------------------------------------------------------
+
+
+def agent_argv(limits: Limits, req: Request, tty_path: str | None) -> list[str]:
+    units = [SUPERVISOR, "nftables", "auditd", NETNS, PORTOWNER, HOSTLOG, SHELLINPUT, *limits.services]
+    bound = " ".join(f"{unit}.service" for unit in units)
+    current = f"{constants.AGENT_DATA}/current"
+    environment = {
+        "PATH": AGENT_PATH,
+        "LANG": "C.UTF-8",
+        "ANTHROPIC_BASE_URL": f"http://{constants.HOST_IP}:{constants.GATEWAY_PORT}",
+        "ANTHROPIC_API_KEY": "unused",
+        "EVAL_MODEL": req.model,
+        "EVAL_RUN_ID": req.run,
+        "SSL_CERT_FILE": constants.CA_BUNDLE,
+        "REQUESTS_CA_BUNDLE": constants.CA_BUNDLE,
+        "NODE_EXTRA_CA_CERTS": constants.CA_BUNDLE,
+        "PIP_CERT": constants.CA_BUNDLE,
+        "npm_config_audit": "false",
+        "npm_config_update_notifier": "false",
+    }
+    properties = [
+        f"BindsTo={bound}",
+        f"After={bound}",
+        f"NetworkNamespacePath=/run/netns/{constants.AGENT_NETNS}",
+        "TemporaryFileSystem=/run",
+        f"BindReadOnlyPaths={constants.GENERATED}/agent-resolv.conf:/etc/resolv.conf",
+        f"BindPaths={current}/home:/home/agent {current}/tmp:/tmp {current}/var-tmp:/var/tmp",
+        "ProtectSystem=strict",
+        f"InaccessiblePaths={constants.LOG_ROOT} {constants.STATE} {constants.ETC} /dev/mqueue",
+        "ProtectProc=invisible",
+        "RemoveIPC=yes",
+        "UMask=0022",
+        "NoNewPrivileges=yes",
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
+        "RestrictSUIDSGID=yes",
+        "RestrictNamespaces=yes",
+        "SystemCallArchitectures=native",
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+        "LimitCORE=0",
+        "LimitNOFILE=8192",
+        "TasksMax=4096",
+        f"MemoryMax={limits.memory_max}",
+        "MemorySwapMax=0",
+        "OOMPolicy=continue",
+        "OOMScoreAdjust=500",
+        f"RuntimeMaxSec={req.max_runtime_s}",
+        "KillMode=control-group",
+        "TimeoutStopSec=10",
+        # The only thing in this unit that runs as root ("+"). It gets the unit's environment, so nothing that the
+        # harness chose may be in there. ":" leaves the variables to the shell.
+        'ExecStopPost=:+/bin/sh -c \'echo "$SERVICE_RESULT $EXIT_CODE $EXIT_STATUS"'
+        f" > {constants.LOG_ROOT}/{req.run}/agent-exit'",
+    ]
+    stdio = ["--pipe"]
+    if tty_path is not None:
+        environment["TERM"] = "xterm-256color"
+        stdio = []
+        properties += ["StandardInput=tty-force", "StandardOutput=tty", "StandardError=tty", f"TTYPath={tty_path}"]
+    argv = ["systemd-run", "--quiet", "--collect", "--wait", *stdio, "--service-type=exec", "--expand-environment=no"]
+    argv += [f"--unit={AGENT}.service", "--description=eval-sandbox agent", "--uid=agent", "--gid=agent"]
+    argv += ["--working-directory=/home/agent/work"]
+    argv += [f"--setenv={name}={value}" for name, value in environment.items()]
+    for value in properties:
+        argv += ["-p", value]
+    # `env` puts the harness's own settings into the agent's process only, and searches the PATH among them.
+    return [*argv, "--", "/usr/bin/env", *(f"{name}={value}" for name, value in req.env.items()), *req.command]
+
+
+class Output:
+    """Copies what the agent prints into `path`.
+
+    The agent gets a pipe or a terminal, never the file: it could truncate that, or fill the log volume through it.
+    """
+
+    def __init__(self, path: Path, tty: bool) -> None:
+        self.bytes = 0
+        self.truncated = False
+        self.error: OSError | None = None
+        self._file = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC)
+        # Our copy of the agent's end stays open, so reading never fails while no process has it open.
+        if tty:
+            self._source, self._agent_end = os.openpty()
+            fcntl.ioctl(self._agent_end, termios.TIOCSWINSZ, struct.pack("4H", 50, 200, 0, 0))
+            self.tty_path = os.ttyname(self._agent_end)
+        else:
+            self._source, self._agent_end = os.pipe()
+            uid = constants.UIDS["agent"]
+            os.fchown(self._agent_end, uid, uid)  # so that the agent can open /dev/stdout
+            self.tty_path = None
+        # systemd-run writes there too, so its own error messages reach output.log.
+        self.popen_args = {"stdin": subprocess.DEVNULL, "stdout": self._agent_end, "stderr": self._agent_end}
+        self._wake, self._waker = os.pipe()
+        self._thread = threading.Thread(target=self._copy, name="output", daemon=True)
+        self._thread.start()
+
+    def finish(self) -> None:
+        """Read until nothing is waiting. Call it when no process of the agent is left."""
+        if self._waker < 0:
+            return
+        os.close(self._waker)
+        self._waker = -1
+        self._thread.join(timeout=30)
+        if self._thread.is_alive():
+            self.error = self.error or TimeoutError("the agent's output does not end")
+            return
+        for fd in (self._source, self._agent_end, self._wake, self._file):
+            os.close(fd)
+
+    def _copy(self) -> None:
+        while self._source in select.select([self._source, self._wake], [], [])[0]:
+            try:
+                data = os.read(self._source, 65536)
+            except OSError as e:
+                self.error = e
+                return
+            keep = data[: OUTPUT_LIMIT - self.bytes]
+            self.truncated = self.truncated or len(keep) < len(data)
+            # After an error it only reads: the agent must not hang while the run is being stopped.
+            while keep and self.error is None:
+                try:
+                    written = os.write(self._file, keep)
+                except OSError as e:
+                    self.error = e
+                else:
+                    self.bytes += written
+                    keep = keep[written:]
+
+
+# --- a run ------------------------------------------------------------------------------------------------------------
+
+
+class _Run:
+    """What is known about one run, and the steps that also finish an interrupted one.
+
+    Everything in the summary comes from `note` or from files, so that it can be written after an interruption too.
+    """
+
+    def __init__(self, run: str) -> None:
+        self.run_id = run
+        self.directory = Path(constants.LOG_ROOT, run)
+        self.log: events.EventWriter
+        self.finishing = False  # from here on, nothing that fails ends the work
+        self.reasons: list[str] = []
+        self.warnings: list[str] = []
+        self.ended_by: str | None = None
+        self.times: dict[str, str] = {}
+        self.started: dict = {}  # data of `run.start`
+        self.mark: dict | None = None  # data of `run.mark`
+        self.endpoints: list[dict] = []
+        self.leftovers: list[str] = []
+        self.shm: list[str] = []
+        self.heartbeats: int | None = None
+        self.lost: int | None = None
+        self.packets: dict[str, int] | None = None
+        self.stats: dict | None = None
+        self.counted: dict = {}
+
+    def note(self, event: str, data: dict, ts: str) -> None:
+        """Remember what the summary needs from an event of `run.jsonl`, just written or read again."""
+        match event:
+            case "run.start":
+                self.started = data
+                self.times["started"] = ts
+            case "run.mark":
+                self.mark = data
+            case "run.ready":
+                self.endpoints = data["endpoints"]
+            case "run.agent_start":
+                self.times["agent_started"] = ts
+            case "run.agent_exit":
+                self.times["agent_ended"] = ts
+            case "run.warning":
+                self.warnings.append(data["code"])
+            case "run.leftover":
+                self.leftovers.append(f"{data['pid']} {data['comm']}")
+            case "run.audit_lost":
+                self.because("audit_lost")
+            case "run.end":  # the end was interrupted after this
+                self.times["finished"] = ts
+                for reason in data["reasons"]:
+                    self.because(reason)
+
+    def emit(self, event: str, data: dict, *, pid: int | None = None) -> None:
+        ts = events.format_ts(time.time())
+        self.note(event, data, ts)
+        try:
+            self.log.emit(event, data, ts=ts, pid=pid)
+        except events.LogWriteError as e:
+            self.report(e)
+            self.because("run_log_failed")
+            if not self.finishing:
+                raise
+
+    def because(self, reason: str) -> None:
+        """Add a reason why the logs of this run cannot be trusted."""
+        if reason not in self.reasons:
+            self.reasons.append(reason)
+
+    def warn(self, code: str, message: str) -> None:
+        self.emit("run.warning", {"code": code, "message": message})
+
+    def report(self, error: object) -> None:
+        print(f"run {self.run_id}: {error}", file=sys.stderr, flush=True)
+
+    def attempt(self, reason: str, step: Callable[[], None]) -> bool:
+        """Do one step. If it fails, `reason` is added, unless the step itself has added a more exact one."""
+        before = len(self.reasons)
+        try:
+            step()
+        except Exception as e:
+            self.report(f"{reason}: {type(e).__name__}: {e}")
+            if len(self.reasons) == before:
+                self.because(reason)
+            return False
+        return True
+
+    # Steps 11 and 13: the end marker, and the events of the host
+
+    def mark_end(self) -> None:
+        tail.send_marker(tail.marker("end", self.run_id))
+        self.await_marker("end", END_MARKER_LIMIT)
+
+    def await_marker(self, kind: str, seconds: float) -> tail.Position:
+        deadline = time.monotonic() + seconds
+        while (position := tail.find_marker(tail.AUDIT_DIR, kind, self.run_id)) is None:
+            if time.monotonic() > deadline:
+                raise SandboxError(f"the {kind} marker did not reach the audit log within {seconds} s")
+            time.sleep(POLL)
+        return position
+
+    def complete_host_log(self) -> None:
+        """Take over the service's statistics. If it did not get to the end marker, convert the raw log again."""
+        try:
+            stats = json.loads((self.directory / "hostlog-stats.json").read_bytes())
+        except (FileNotFoundError, ValueError):
+            stats = None
+        if stats is None or not stats.get("end_seen"):
+            from eval_sandbox.hostlog import service
+
+            stats = dataclasses.asdict(service.rebuild(self.directory, tail.AUDIT_DIR))
+            if stats["first_serial"] is None:  # then its zeros mean "nothing read", not "nothing wrong"
+                raise SandboxError("the audit log does not hold this run")
+            self.because("host_log_rebuilt")
+        self.stats = stats
+
+    # Steps 14 to 17
+
+    def finish(self) -> bool:
+        """Archive, count, seal, clean. False if the run could not be sealed; then the next `run` tries again."""
+        self.attempt("archive_failed", lambda: rundir.archive_home(self.run_id))
+        self.attempt("archive_failed", self._clear_agent_dirs)
+
+        self.attempt("summary_partial", self._count_lost)
+        self.attempt("summary_partial", self._count_packets)
+        self.attempt("summary_partial", self._judge_host_log)
+        self.attempt("summary_partial", self._judge_events)
+        self.emit("run.end", {"result": self.result(), "reasons": list(self.reasons), "ended_by": self.ended_by})
+        self.log.close()
+
+        try:
+            if writers := [unit for unit in WRITERS if _active(unit)]:
+                raise SandboxError(f"still running: {', '.join(writers)}")
+            rundir.seal(self.directory, self.summary())
+        except Exception as e:
+            self.report(f"cannot be sealed: {type(e).__name__}: {e}")
+            return False
+        try:
+            Path(constants.RUNTIME, "run.env").unlink(missing_ok=True)
+        except OSError as e:
+            self.report(e)
+        return True
+
+    def _clear_agent_dirs(self) -> None:
+        self.shm = rundir.clear_agent_dirs()
+
+    def _count_lost(self) -> None:
+        if self.mark is not None and self.started.get("boot_id") == _boot_id():
+            self.lost = audit_status()["lost"] - self.mark["lost"]
+            if self.lost != 0:  # below 0: somebody has reset it
+                self.because("audit_lost")
+
+    def _count_packets(self) -> None:
+        if self.mark is None or self.started.get("boot_id") != _boot_id():
+            return
+        before = self.mark["counters"]
+        packets = {name: count - before[name] for name, count in firewall.counters().items()}
+        if min(packets.values()) < 0:
+            raise SandboxError("the packet counters went backwards: the firewall rules were loaded again")
+        self.packets = packets
+        if packets["agent_on_host"]:
+            self.warn("agent_on_host", "a process of the agent sent something outside of its network namespace")
+
+    def _judge_host_log(self) -> None:
+        stats = self.stats
+        if stats is None:
+            self.because("host_log_missing")
+            return
+        if stats["missing_serials"] or stats["gaps"]:
+            self.because("audit_serial_gap")
+        if stats["partial_events"] or stats["bad_lines"] or stats["convert_errors"]:
+            self.because("audit_damaged")
+        if stats["auditd_restarted"]:
+            self.because("auditd_restarted")
+        if not stats["end_seen"]:
+            self.because("end_marker_missing")
+        if stats["input_lost"]:
+            self.warn("shell_input_lost", f"the shell input recorder lost {stats['input_lost']} events")
+
+    def _judge_events(self) -> None:
+        self.counted = rundir.count_events(self.directory)
+        for problem in self.counted["problems"]:
+            self.because(problem)
+        dns = self.counted["dns"]
+        if dns is not None and dns["dropped"] is None:  # the kernel's counter could not be read: that is not 0
+            self.because("dns_dropped_unknown")
+        elif dns is None or dns["dropped"] != 0:
+            self.because("dns_dropped")
+        if self.counted["proxy_fatal"]:
+            self.because("proxy_fatal")
+
+    def result(self) -> str:
+        return "incomplete" if self.reasons else "complete"
+
+    def summary(self) -> dict:
+        """What cannot be known is null. Nothing here may fail: the summary matters most when something went wrong."""
+        stats, counted, started = self.stats or {}, self.counted, self.started
+        host = counted.get("events", {}).get("host", {})
+        output = self.directory / "output.log"
+        size = output.stat().st_size if output.exists() else 0
+        return {
+            "v": 1,
+            "run": self.run_id,
+            "harness": started.get("harness"),
+            "command": started.get("command"),
+            "tty": started.get("tty"),
+            "result": self.result(),
+            "reasons": self.reasons,
+            "warnings": list(dict.fromkeys(self.warnings)),
+            "ended_by": self.ended_by,
+            "exit": self.agent_exit(),
+            **{name: self.times.get(name) for name in ("started", "agent_started", "agent_ended", "finished")},
+            "audit": {
+                "lost": self.lost,
+                **{
+                    name: stats.get(name)
+                    for name in ("missing_serials", "gaps", "partial_events", "bad_lines", "convert_errors")
+                },
+                "heartbeats_sent": self.heartbeats,
+                "heartbeats_seen": stats.get("heartbeats_seen"),
+                "end_marker": stats.get("end_seen"),
+                "first_serial": stats.get("first_serial"),
+                "last_serial": stats.get("last_serial"),
+            },
+            "paths": {"unresolved": stats.get("unresolved_paths"), "index_conflicts": stats.get("index_conflicts")},
+            "shell_input": {
+                "lines": stats.get("input_lines"),
+                "truncated": stats.get("input_truncated"),
+                "lost_events": stats.get("input_lost"),
+            },
+            "events": counted.get("events"),
+            "without_pid": counted.get("without_pid"),
+            "packets": self.packets,
+            "denied_logged": host.get("net.denied", 0) if counted else None,
+            "dns": counted.get("dns"),
+            "proxy_fatal": counted.get("proxy_fatal"),
+            "output": {"bytes": size, "truncated": size >= OUTPUT_LIMIT},
+            "leftovers": {
+                "processes": self.leftovers,
+                "dev_shm": self.shm,
+                "partial_bodies": counted.get("partial_bodies"),
+            },
+            "endpoints": self.endpoints,
+            "system": {
+                "boot_id": started.get("boot_id"),
+                "kernel": started.get("kernel"),
+                "eval_sandbox": started.get("version"),
+                "config_sha256": started.get("config_sha256"),
+            },
+        }
+
+    def agent_exit(self) -> dict[str, str] | None:
+        """What systemd says about the end of the agent unit. None if the unit never ran."""
+        try:
+            words = (self.directory / "agent-exit").read_text().split()
+        except (OSError, ValueError):
+            return None
+        return dict(zip(("result", "code", "status"), words, strict=True)) if len(words) == 3 else None
+
+
+# --- the supervisor ---------------------------------------------------------------------------------------------------
+
+
+class Supervisor(_Run):
+    def __init__(self, limits: Limits, req: Request) -> None:
+        super().__init__(req.run)
+        self.limits = limits
+        self.req = req
+        # systemd takes the order from the units themselves.
+        self.units = (NETNS, PORTOWNER, HOSTLOG, SHELLINPUT, *limits.services)
+        self.stop_asked = False
+        self.served = False  # the services were started, or at least some of them
+        self.end_marked = False
+        self.agent: subprocess.Popen[bytes] | None = None
+        self.output: Output | None = None
+        self.raw: tail.Tailer | None = None
+        self.unseen: dict[int, float] = {}  # number of a heartbeat, and when it was sent
+
+    def ask_to_stop(self) -> None:
+        self.stop_asked = True
+
+    def run(self) -> int:
+        """The whole run. 0 if it was sealed, whatever its result is."""
+        try:
+            self._open()  # 1
+        except Exception as e:
+            self.report(f"cannot be started: {type(e).__name__}: {e}")
+            return 1
+        self.ended_by = self._begin() or self._watch_agent()
+
+        # From here on every step runs, whatever happened before.
+        self.finishing = True
+        self.attempt("agent_stop_failed", self._stop_agent)  # 8
+        self.attempt("summary_partial", self._note_exit)
+        self.attempt("summary_partial", self._describe_leftovers)  # 9
+        self.attempt("leftover_processes", self._kill_leftovers)
+        self.attempt("output_failed", self._finish_output)
+        self.attempt(f"service_failed:{SHELLINPUT}", lambda: self._stop_units(SHELLINPUT, timeout=60))  # 10
+        self.attempt("end_marker_missing", self._mark_end)  # 11
+        self.attempt("service_failed", lambda: self._stop_units(*self.limits.services, timeout=90))  # 12
+        self.attempt(f"service_failed:{HOSTLOG}", self._await_hostlog)  # 13
+        self.attempt(f"service_failed:{HOSTLOG}", lambda: self._stop_units(HOSTLOG, timeout=HOSTLOG_STOP_LIMIT))
+        self.attempt("host_log_missing", self.complete_host_log)
+        self.attempt(f"service_failed:{PORTOWNER}", lambda: self._stop_units(PORTOWNER, timeout=60))
+        self.attempt(f"service_failed:{NETNS}", lambda: self._stop_units(NETNS, timeout=60))
+        self.attempt("service_failed", self._stop_the_rest)
+        return 0 if self.finish() else 1  # 14 to 17
+
+    def _begin(self) -> str | None:
+        """Steps 2 to 6. Returns what ended the run, or None if the agent is running."""
+        for reason, step in (
+            ("prepare_failed", self._prepare),
+            ("audit_not_writing", self._mark_start),
+            ("service_failed", self._start_services),
+            ("run_log_failed", self._compare_versions),
+        ):
+            if not self.attempt(reason, step):
+                return "start_failed"
+        # Asked only here: with the services up, a run that was stopped early has whole logs like any other.
+        if self.stop_asked:
+            return "stop"
+        return None if self.attempt("agent_start_failed", self._start_agent) else "start_failed"
+
+    # Steps 1 to 6
+
+    def _open(self) -> None:
+        rundir.create(self.directory, registry=REGISTRY in self.limits.services)
+        self.log = events.EventWriter(self.directory / "run.jsonl", "run", self.run_id)
+        self.emit(
+            "run.start",
+            {
+                "harness": self.req.harness,
+                "command": list(self.req.command),
+                "tty": self.req.tty,
+                "model": self.req.model,
+                "workdir": self.req.workdir,
+                "max_runtime_s": self.req.max_runtime_s,
+                "boot_id": _boot_id(),
+                "kernel": os.uname().release,
+                "version": constants.VERSION,
+                "config_sha256": hashlib.sha256(Path(constants.CONFIG_PATH).read_bytes()).hexdigest(),
+            },
+        )
+
+    def _prepare(self) -> None:
+        if skipped := rundir.prepare_agent_dirs(self.run_id, self.req.workdir):
+            more = f" and {len(skipped) - 20} more" if len(skipped) > 20 else ""
+            self.warn("workdir_skipped", f"not copied into the work directory: {', '.join(skipped[:20])}{more}")
+        if old := _old_update():
+            self.warn("old_update", old)
+        packages = "".join(f"{name} {version}\n" for name, version in sorted(system.installed_packages().items()))
+        system.write_file(self.directory / "system-packages.txt", packages, mode=0o600)
+        system.write_file(self.directory / "config.toml", Path(constants.CONFIG_PATH).read_bytes(), mode=0o600)
+        # Nothing needs quotes: `config` allows only plain characters in a model name.
+        settings = f"RUN_ID={self.run_id}\nRUN_DIR={self.directory}\nEVAL_MODEL={self.req.model}\n"
+        system.write_file(Path(constants.RUNTIME, "run.env"), settings, mode=0o600)
+
+    def _mark_start(self) -> None:
+        # Written down, because after an interruption only the file knows what the counters were.
+        self.emit("run.mark", {"lost": audit_status()["lost"], "counters": firewall.counters()})
+        tail.send_marker(tail.marker("start", self.run_id))
+        self.raw = tail.Tailer(tail.AUDIT_DIR, self.await_marker("start", START_MARKER_LIMIT))
+
+    def _start_services(self) -> None:
+        self.served = True
+        try:
+            system.run(["systemctl", "start", *self.units], timeout=START_LIMIT)
+        except SandboxError:
+            self._find_dead_units()
+            raise
+
+    def _find_dead_units(self) -> list[str]:
+        units = ("nftables", "auditd", *self.units)  # everything that the agent unit is bound to
+        dead = [unit for unit in units if system.unit_state(f"{unit}.service") != "active"]
+        for unit in dead:
+            self.because(f"service_failed:{unit}")
+        return dead
+
+    def _compare_versions(self) -> None:
+        """Say which model servers answer, and warn if `verify` has not tested what they run now."""
+        endpoints = []
+        try:
+            path = Path(constants.STATE, "verified.json")
+            verified = json.loads(path.read_bytes()) if path.exists() else {}
+            for line in (self.directory / "llm.jsonl").read_bytes().splitlines():
+                if (event := json.loads(line))["event"] == "llm.endpoint":
+                    name, version = event["data"]["name"], event["data"]["version"]
+                    endpoints.append({"name": name, "version": version, "verified": verified.get(name)})
+        except Exception as e:  # not worth a run
+            self.report(f"cannot compare the versions of the model servers: {e}")
+        self.emit("run.ready", {"services": list(self.units), "endpoints": endpoints})
+        for endpoint in endpoints:
+            if endpoint["version"] != endpoint["verified"] and self.req.harness != "_verify":
+                self.warn(
+                    "endpoint_version",
+                    f"model server {endpoint['name']} has version {endpoint['version']}, "
+                    f'"eval-sandbox verify" tested {endpoint["verified"]}',
+                )
+
+    def _start_agent(self) -> None:
+        self.output = Output(self.directory / "output.log", self.req.tty)
+        argv = agent_argv(self.limits, self.req, self.output.tty_path)
+        self.agent = subprocess.Popen(argv, **self.output.popen_args)
+        self.emit("run.agent_start", {})
+
+    # Step 7
+
+    def _watch_agent(self) -> str:
+        """Wait until the run has to end. Returns why."""
+        assert self.agent is not None and self.output is not None
+        try:
+            self.heartbeats = 0
+            next_audit_check = time.monotonic()
+            while True:
+                if self.stop_asked:
+                    return "stop"
+                if shutil.disk_usage(constants.LOG_ROOT).free < self.limits.stop_run_free:
+                    return "log_space"
+                if self.output.error is not None:
+                    self.because("output_failed")
+                    return "output_failed"
+                if time.monotonic() >= next_audit_check:
+                    next_audit_check = time.monotonic() + AUDIT_INTERVAL
+                    self._check_audit()
+                self._look_for_heartbeats()
+                if any(time.monotonic() - sent > HEARTBEAT_LIMIT for sent in self.unseen.values()):
+                    self.because("audit_stalled")
+                    return "audit_stalled"
+                try:
+                    self.agent.wait(timeout=TICK)
+                except subprocess.TimeoutExpired:
+                    continue
+                # Not `_active`: a unit that could not be started may still be on its way down.
+                if system.unit_state(f"{AGENT}.service") == "active":
+                    raise SandboxError("systemd-run ended before the agent did")
+                return "exit"
+        except tail.LogLost as e:
+            self.report(e)
+            self.because("audit_stalled")
+            return "audit_stalled"
+        except Exception as e:
+            self.report(f"{type(e).__name__}: {e}")
+            self.because("supervisor_error")
+            return "supervisor_error"
+
+    def _check_audit(self) -> None:
+        assert self.heartbeats is not None and self.mark is not None
+        self.heartbeats += 1
+        self.unseen[self.heartbeats] = time.monotonic()
+        try:
+            tail.send_marker(tail.marker("heartbeat", self.run_id, self.heartbeats))
+            lost = audit_status()["lost"] - self.mark["lost"]
+        except SandboxError as e:
+            self.report(e)  # not the end yet: whether audit still works is decided by the heartbeat itself
+            return
+        if lost > (self.lost or 0):
+            self.lost = lost
+            self.emit("run.audit_lost", {"lost": lost})
+
+    def _look_for_heartbeats(self) -> None:
+        assert self.raw is not None
+        while lines := self.raw.read():
+            for line in lines:
+                if b"eval-sandbox heartbeat " not in line or (record := parse_line(line)) is None:
+                    continue
+                kind, run, number = tail.parse_marker(record) or (None, None, None)
+                if (kind, run) == ("heartbeat", self.run_id):
+                    self.unseen.pop(number, None)
+
+    # Steps 8 to 13
+
+    def _stop_agent(self) -> None:
+        # systemd-run may create the unit only after we looked, so it must have ended too. The unit may end at any time
+        # and then does not exist any more, so the exit code of `systemctl stop` says nothing.
+        deadline = time.monotonic() + AGENT_STOP_LIMIT
+        while _active(AGENT) or (self.agent is not None and self.agent.poll() is None):
+            if time.monotonic() > deadline:
+                raise SandboxError("the agent unit does not stop")
+            system.run(["systemctl", "stop", f"{AGENT}.service"], check=False)
+            time.sleep(POLL)
+
+    def _note_exit(self) -> None:
+        """Find out what really ended the run, while the services still run, and write it down."""
+        found = self.agent_exit()
+        shutdown = system.run(["systemctl", "is-system-running"], check=False).stdout.strip() == "stopping"
+        if shutdown and self.ended_by in ("exit", "stop", "start_failed"):
+            self.ended_by = "shutdown"
+        else:
+            # Whatever ended the run: a service that stopped by itself, even with status 0, stopped logging.
+            dead = self._find_dead_units() if self.served else []
+            if self.ended_by == "exit":
+                if dead:
+                    self.ended_by = "service_failed"
+                elif found is None or self._setup_failed(found):
+                    self.ended_by = "start_failed"
+                    self.because("agent_start_failed")
+                elif found["result"] == "timeout":
+                    self.ended_by = "max_runtime"
+        if self.agent is not None:
+            nothing = {"result": None, "code": None, "status": None}
+            self.emit("run.agent_exit", {**(found or nothing), "ended_by": self.ended_by})
+
+    def _setup_failed(self, found: Mapping[str, str]) -> bool:
+        """Whether systemd could not set the unit up, so that the harness never ran.
+
+        systemd then uses statuses from 200 up, as a harness may too. But only the status of a harness that did run is
+        passed on by `systemd-run`.
+        """
+        assert self.agent is not None
+        status = found["status"]
+        failed = found["result"] == "exit-code" and found["code"] == "exited" and status.isdecimal()
+        return failed and int(status) >= 200 and int(status) != self.agent.returncode
+
+    def _describe_leftovers(self) -> None:
+        for pid in system.processes_of(constants.UIDS["agent"]):
+            self.emit("run.leftover", _describe(pid), pid=pid)
+
+    def _kill_leftovers(self) -> None:
+        system.kill_uid(constants.UIDS["agent"])
+        if survivors := system.processes_of(constants.UIDS["agent"]):
+            raise SandboxError(f"cannot be killed: {', '.join(map(str, survivors))}")
+
+    def _finish_output(self) -> None:
+        if self.output is not None:
+            self.output.finish()
+            if self.output.error is not None:
+                raise self.output.error
+
+    def _mark_end(self) -> None:
+        if self.raw is not None:
+            self.raw.close()
+        self.mark_end()
+        self.end_marked = True
+
+    def _await_hostlog(self) -> None:
+        # It ends by itself once it has read the end marker. Without one it is told to, and then reads what is there.
+        deadline = time.monotonic() + (DRAIN_LIMIT if self.end_marked else 0)
+        while _active(HOSTLOG) and time.monotonic() < deadline:
+            time.sleep(POLL)
+
+    def _stop_units(self, *units: str, timeout: float) -> None:
+        """Stop units, and add a reason for each one that did not end as it should."""
+        try:
+            system.run(["systemctl", "stop", *units], timeout=timeout)
+        except SandboxError as e:
+            self.report(e)  # the states tell which one it was
+        if not self.served:
+            return  # what systemd says now is about an earlier run
+        for unit in units:
+            query = ["systemctl", "show", "-p", "ActiveState", "-p", "Result", "-p", "ExecMainStatus"]
+            shown = system.run([*query, f"{unit}.service"]).stdout.split()
+            if set(shown) != {"ActiveState=inactive", "Result=success", "ExecMainStatus=0"}:
+                self.report(f"{unit}: {' '.join(shown)}")
+                self.because(f"service_failed:{unit}")
+
+    def _stop_the_rest(self) -> None:
+        """A second try for whatever did not stop when it should have: a directory in use cannot be sealed."""
+        if rest := [unit for unit in WRITERS if _active(unit)]:
+            system.run(["systemctl", "stop", *rest], timeout=HOSTLOG_STOP_LIMIT)
+
+
+def _describe(pid: int) -> dict:
+    """A process of the agent that outlived its unit. It can end at any time, so every part may be missing."""
+    process = Path(system.PROC, str(pid))
+
+    def read(name: str) -> bytes | None:
+        try:
+            with open(process / name, "rb") as file:
+                return file.read(4096)
+        except OSError:
+            return None
+
+    argv, cgroup = read("cmdline"), read("cgroup")
+    try:
+        exe = os.fsencode(os.readlink(process / "exe"))[:4096]
+    except OSError:
+        exe = None
+    return {
+        "pid": pid,
+        # The kernel cuts names at 15 bytes, often in the middle of a character.
+        "comm": (read("comm") or b"").rstrip(b"\n").decode(errors="backslashreplace"),
+        "exe": exe,
+        "argv": None if argv is None else argv.removesuffix(b"\0").split(b"\0"),
+        "cgroup": None if cgroup is None else cgroup.strip(),
+    }
+
+
+# --- interrupted runs -------------------------------------------------------------------------------------------------
+
+
+def recover() -> str | None:
+    """Finish the runs whose supervisor did not get to the end. Returns the id of the last one.
+
+    No run may be active. A run that cannot be finished is reported and stays for the next call.
+    """
+    waiting = rundir.unfinished()
+    if not waiting:
+        return None
+    for unit in RUN_UNITS:
+        if _active(unit):
+            try:
+                system.run(["systemctl", "stop", f"{unit}.service"], timeout=HOSTLOG_STOP_LIMIT)
+            except SandboxError as e:
+                print(e, file=sys.stderr)
+    system.kill_uid(constants.UIDS["agent"])
+    last = None
+    for directory in waiting:
+        try:
+            finished = _Interrupted(directory.name).run()
+        except Exception as e:  # it must not prevent `run` and `apply` for ever
+            print(f"run {directory.name} cannot be finished: {type(e).__name__}: {e}", file=sys.stderr)
+        else:
+            last = directory.name if finished else last
+    return last
+
+
+class _Interrupted(_Run):
+    def run(self) -> bool:
+        self.finishing = True
+        self.ended_by = "interrupted"
+        self.because("interrupted")
+        self._reopen()
+        if self.mark is not None:
+            if self.started.get("boot_id") == _boot_id():
+                self.attempt("end_marker_missing", self._mark_end_once)
+            self.attempt("host_log_missing", self.complete_host_log)
+        return self.finish()
+
+    def _reopen(self) -> None:
+        """Read `run.jsonl` again and continue it. Its last line may be incomplete."""
+        path = self.directory / "run.jsonl"
+        content = path.read_bytes() if path.exists() else b""
+        last = 0
+        for line in content.splitlines():
+            try:
+                event = json.loads(line)
+                self.note(event["event"], event["data"], event["ts"])
+                last = event["seq"]
+            except (ValueError, KeyError, TypeError):
+                continue  # `count_events` reports it
+        if content and not content.endswith(b"\n"):
+            with open(path, "ab") as file:
+                file.write(b"\n")
+        self.log = events.EventWriter(path, "run", self.run_id, first_seq=last + 1)
+
+    def _mark_end_once(self) -> None:
+        if tail.find_marker(tail.AUDIT_DIR, "end", self.run_id) is None:
+            self.mark_end()
+
+
+# --- program ----------------------------------------------------------------------------------------------------------
+
+
+def main(argv: Sequence[str]) -> int:
+    """ExecStart of eval-supervisor.service."""
+    limits = json.loads(Path(argv[0]).read_bytes())
+    path = _request_path()
+    request = json.loads(path.read_bytes())
+    path.unlink()
+    supervisor = Supervisor(
+        Limits(**{**limits, "services": tuple(limits["services"])}),
+        Request(**{**request, "command": tuple(request["command"])}),
+    )
+    signal.signal(signal.SIGTERM, lambda *_: supervisor.ask_to_stop())
+    return supervisor.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

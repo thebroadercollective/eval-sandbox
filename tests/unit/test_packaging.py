@@ -50,6 +50,10 @@ def test_requirements_lock_is_up_to_date_with_uv_lock() -> None:
     assert {name: version for name, (version, _) in locked().items()} == {n: packages[n]["version"] for n in needed}
 
 
+def test_version() -> None:
+    assert constants.VERSION == PYPROJECT["project"]["version"]
+
+
 def test_every_entry_has_a_hash() -> None:
     assert [name for name, (_, hashes) in locked().items() if not hashes] == []
 

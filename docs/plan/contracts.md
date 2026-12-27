@@ -163,6 +163,12 @@ with these decisions:
 - **Tests never contact public addresses.** Use the documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) or loopback. Where an address must count as public, the test
   must not be able to connect to it. This holds for N7 and T11 too.
 
+- **Supervisor, as built:** a run is not sealed while a unit that writes to its directory is active; new reasons `host_log_missing`, `auditd_restarted`, `run_log_failed`,
+  `supervisor_error`, `dns_dropped_unknown`, `unexpected_file:<path>`; new `ended_by` values `output_failed` and `supervisor_error`. `constants.VERSION` equals pyproject.toml.
+- **For I8:** call `supervisor.recover()` while holding `system.lock()`, and only after refusing if a run is active.
+- **`verify`** also opens every configured site (R4 to R6). A site that does not answer fails the check with a message of its own.
+- **Real downloads:** the owner allows a few small packages from PyPI and npm, on the test VM and through the registry proxy only. Commits go to the local branch `build`; nothing is pushed.
+
 ## Style
 
 Python 3.12, standard library only outside `proxy/` (mitmproxy) and `gateway/server.py` (aiohttp). Dataclasses, type hints, `pytest`,
