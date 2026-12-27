@@ -1,0 +1,159 @@
+from pathlib import Path
+
+import pytest
+
+from eval_sandbox.hostlog.proctree import Command, ProcTree
+from eval_sandbox.hostlog.records import fields, parse_line
+
+RECORDING = Path(__file__).parent / "fixtures" / "audit-processes.log"
+FORKS, EXECS, EXIT = (56, 57, 58), (59, 322), 231
+CLONE_THREAD = 0x10000
+
+
+@pytest.fixture
+def tree():
+    return ProcTree()
+
+
+def npm(proc):
+    proc.manager = Command(proc.pid, "npm", b"ci", [b"npm", b"ci"], "/", proc.start_ms, 1)
+    return proc.manager
+
+
+def test_manager_of_a_process_itself_and_of_its_descendants(tree):
+    command = npm(tree.exec(10, 1, 100, [b"npm", b"ci"], b"/usr/bin/node"))
+    tree.fork(10, 11, 110)
+    tree.fork(11, 12, 120)
+    assert [tree.manager_of(pid) for pid in (10, 11, 12)] == [command] * 3
+    assert tree.manager_of(1) is None
+    assert tree.manager_of(999) is None
+
+
+def test_the_nearest_manager_counts(tree):
+    npm(tree.exec(10, 1, 100, [b"npm"], None))
+    tree.fork(10, 11, 110)
+    inner = npm(tree.exec(11, 10, 111, [b"npm"], None))
+    tree.fork(11, 12, 120)
+    assert tree.manager_of(12) is inner
+
+
+def test_exec_logged_before_the_vfork_that_made_the_process(tree):
+    tree.touch(10, 1, 50)
+    child = tree.exec(11, 10, 101, [b"npm"], b"/usr/bin/node")
+    command = npm(child)
+    tree.exit(11, 103)
+    tree.fork(10, 11, 100)
+    assert tree.touch(11, 10, 103) is child
+    assert child.parent.pid == 10
+    assert child.end_ms == 103
+    assert tree.manager_of(11) is command
+
+
+def test_fork_in_the_same_millisecond_as_the_exec(tree):
+    child = tree.exec(11, 10, 100, [b"npm"], None)
+    tree.fork(10, 11, 100)
+    assert tree.touch(11, 10, 100) is child
+
+
+def test_a_reused_id_is_a_new_process(tree):
+    npm(tree.exec(11, 10, 100, [b"npm"], None))
+    tree.fork(11, 12, 110)
+    tree.exit(11, 200)
+    tree.fork(20, 11, 5_000)
+    assert tree.manager_of(11) is None
+    assert tree.manager_of(12) is not None  # still the child of the earlier process
+
+
+def test_a_reused_id_of_a_process_that_was_killed(tree):
+    # SIGKILL leaves no exit record.
+    npm(tree.exec(11, 10, 100, [b"npm"], None))
+    tree.fork(20, 11, 5_000)
+    assert tree.manager_of(11) is None
+
+
+def test_exec_before_fork_when_the_id_was_used_by_a_killed_process(tree):
+    npm(tree.exec(9, 1, 50, [b"npm"], None))
+    tree.fork(9, 11, 100)  # killed later
+    tree.touch(20, 1, 4_000)
+    tree.exec(11, 20, 5_001, [b"true"], None)
+    tree.fork(20, 11, 5_000)
+    proc = tree.touch(11, 20, 5_002)
+    assert (proc.argv, proc.parent.pid) == ([b"true"], 20)
+    assert tree.manager_of(11) is None
+
+
+def test_a_reused_id_is_noticed_without_a_fork_record(tree):
+    npm(tree.exec(11, 10, 100, [b"npm"], None))
+    tree.exit(11, 200)
+    tree.touch(11, 30, 60_000)
+    assert tree.manager_of(11) is None
+
+
+def test_late_records_belong_to_the_process_that_has_just_ended(tree):
+    # Another thread's file can be logged after exit_group.
+    proc = tree.exec(11, 10, 100, [b"npm"], None)
+    npm(proc)
+    tree.exit(11, 200)
+    assert tree.touch(11, 10, 201) is proc
+
+
+def test_a_new_parent_does_not_change_the_ancestry(tree):
+    npm(tree.exec(10, 1, 100, [b"npm"], None))
+    tree.fork(10, 11, 110)
+    tree.exit(10, 120)
+    tree.touch(11, 1, 130)
+    assert tree.manager_of(11) is not None
+
+
+def test_ancestry_survives_after_ended_processes_are_forgotten(tree):
+    npm(tree.exec(10, 1, 100, [b"npm"], None))
+    tree.fork(10, 11, 110)
+    tree.exit(10, 120)
+    tree.fork(1, 50, 500_000)
+    tree.exit(50, 500_001)
+    assert tree.manager_of(10) is None
+    assert tree.manager_of(11) is not None
+
+
+def test_memory_does_not_grow_with_the_number_of_processes(tree):
+    for n in range(20_000):
+        tree.fork(1, 100 + n, n * 100)
+        tree.exit(100 + n, n * 100 + 50)
+    assert len(tree._procs) < 2_000
+
+
+def test_an_endless_chain_of_daemons_stays_cheap(tree):
+    npm(tree.exec(1, 0, 0, [b"npm"], None))
+    for n in range(1, 10_000):
+        tree.fork(n, n + 1, n)
+    assert tree.manager_of(100) is not None
+    assert tree.manager_of(10_000) is None  # too far away; it must not cost time for every file
+
+
+def test_a_recorded_run():
+    tree = ProcTree()
+    seen = {}
+    for line in RECORDING.read_bytes().splitlines():
+        record = parse_line(line)
+        if record is None or record.type != "SYSCALL":
+            continue
+        f = fields(record.body)
+        if f["uid"] != b"6100" or f.get("success") == b"no":
+            continue
+        call, pid, ppid = int(f["syscall"]), int(f["pid"]), int(f["ppid"])
+        proc = tree.touch(pid, ppid, record.ts_ms)
+        seen.setdefault(pid, proc)
+        assert seen[pid] is proc, "one process was taken for two"
+        if call in FORKS and not int(f["a0"], 16) & CLONE_THREAD:
+            tree.fork(pid, int(f["exit"]), record.ts_ms)
+        elif call in EXECS:
+            tree.exec(pid, ppid, record.ts_ms, [f["comm"]], f["exe"])
+        elif call == EXIT:
+            tree.exit(pid, record.ts_ms)
+    main = next(iter(seen.values()))
+    assert main.parent is None
+    assert len(seen) > 10
+    parents = {proc.parent for proc in seen.values() if proc is not main}
+    daemon = next(proc for proc in seen.values() if proc.parent not in (main, None))
+    assert parents == {main, daemon.parent}
+    assert daemon.parent.parent is main  # the record of its exec names process 1

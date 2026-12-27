@@ -1,0 +1,30 @@
+{
+ "run": "20260101t000000z-0006",
+ "first_serial": 1663,
+ "last_serial": 1675,
+ "directories": [
+  [7, 0, 15, null, "/home/agent"],
+  [7, 0, 16, 15, "work"],
+  [7, 0, 17, 16, "old"],
+  [7, 0, 13, null, "/tmp"],
+  [7, 0, 14, null, "/var/tmp"],
+  [0, 27, 1, null, "/dev/shm"]
+ ],
+ "steps": [
+  {"pid": 2726, "call": "openat2", "note": "openat2, new", "recorded": true, "events": [{"event": "file.create", "path": "/home/agent/work/old/two", "name": "two", "parent_inode": 17, "kind": "file", "inode": 18, "dev": [7, 0], "mode": 33188}], "serial": 1665},
+  {"pid": 2726, "call": "openat2", "note": "openat2, read only", "recorded": true, "events": [], "serial": 1666},
+  {"pid": 2726, "call": "openat2", "note": "openat2 with O_TRUNC and O_CREAT", "recorded": true, "events": [{"event": "file.truncate", "path": "/home/agent/work/old/two", "name": "two", "parent_inode": 17, "kind": "file", "inode": 18, "dev": [7, 0]}], "serial": 1667},
+  {"pid": 2726, "call": "openat2", "note": "openat2 with O_TRUNC", "recorded": true, "events": [{"event": "file.truncate", "path": "/home/agent/work/old/two", "name": "two", "parent_inode": 17, "kind": "file", "inode": 18, "dev": [7, 0], "may_be_null": true}], "serial": 1668},
+  {"pid": 2726, "call": "32bit", "note": "a 32-bit call", "recorded": true, "events": [{"event": "proc.blocked", "reason": "32bit", "arch": "40000003", "syscall": 20, "result": 2726}], "serial": 1669},
+  {"pid": 2726, "call": "clone3", "note": "a thread, by clone3: cannot be told from a process", "recorded": true, "events": [{"event": "proc.fork", "thread": null}], "serial": 1670},
+  {"pid": 2726, "call": "clone3", "note": "posix_spawn, by clone3", "recorded": true, "events": [{"event": "proc.fork", "child": 2728, "thread": null}], "serial": 1671},
+  {"pid": 2728, "call": "execve", "note": "posix_spawn", "recorded": true, "events": [{"event": "proc.exec", "ppid": 2726, "exe": "/usr/bin/true", "argv": ["true"], "cwd": "/var/lib/eval-sandbox/agent/current/home/work"}], "serial": 1672},
+  {"pid": 2728, "call": "exit_group", "note": "it ends", "recorded": true, "events": [{"event": "proc.exit", "status": 0}], "serial": 1673}
+ ],
+ "missing_serials": [],
+ "main_pid": 2726,
+ "not_ours": [
+  {"serial": 1664, "call": "execve", "note": "start or end of the capture program itself"},
+  {"serial": 1674, "call": "exit_group", "note": "start or end of the capture program itself"}
+ ]
+}

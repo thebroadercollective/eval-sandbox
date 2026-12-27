@@ -1,0 +1,33 @@
+{
+ "run": "20260101t000000z-0004",
+ "first_serial": 509,
+ "last_serial": 527,
+ "directories": [
+  [7, 0, 15, null, "/home/agent"],
+  [7, 0, 16, 15, "work"],
+  [7, 0, 13, null, "/tmp"],
+  [7, 0, 14, null, "/var/tmp"],
+  [0, 27, 1, null, "/dev/shm"]
+ ],
+ "steps": [
+  {"pid": 2029, "call": "connect", "note": "answered", "recorded": true, "events": [{"event": "net.connect", "family": "inet", "addr": "10.200.0.1", "port": 8100, "result": "ok"}], "serial": 512},
+  {"pid": 2029, "call": "connect", "note": "does not wait", "recorded": true, "events": [{"event": "net.connect", "family": "inet", "addr": "10.200.0.1", "port": 8100, "result": "EINPROGRESS"}], "serial": 513},
+  {"pid": 2029, "call": "connect", "note": "nobody listens", "recorded": true, "events": [{"event": "net.connect", "family": "inet", "addr": "10.200.0.1", "port": 9, "result": "ECONNREFUSED"}], "serial": 514},
+  {"pid": 2029, "call": "connect", "note": "UDP", "recorded": true, "events": [{"event": "net.connect", "family": "inet", "addr": "198.18.0.7", "port": 53, "result": "ok"}], "serial": 515},
+  {"pid": 2029, "call": "connect", "note": "UDP: gives up the address", "recorded": true, "events": [{"event": "net.connect", "family": 0, "result": "ok"}], "serial": 516},
+  {"pid": 2029, "call": "connect", "note": "IPv6", "recorded": true, "events": [{"event": "net.connect", "family": "inet6", "addr": "2001:db8::1", "port": 443, "result": "ENETUNREACH"}], "serial": 517},
+  {"pid": 2029, "call": "bind", "note": "a unix socket", "recorded": true, "events": [{"event": "file.create", "path": "/home/agent/work/my socket", "name": "my socket", "parent_inode": 16, "kind": "socket", "inode": 17, "dev": [7, 0], "mode": 49645}], "serial": 518},
+  {"pid": 2029, "call": "connect", "note": "a unix socket", "recorded": true, "events": [{"event": "net.connect", "family": "unix", "path": "my socket", "result": "ok"}], "serial": 519},
+  {"pid": 2029, "call": "connect", "note": "a unix socket that does not exist", "recorded": true, "events": [{"event": "net.connect", "family": "unix", "path": "/run/missing", "result": "ENOENT"}], "serial": 520},
+  {"pid": 2029, "call": "connect", "note": "an abstract name", "recorded": true, "events": [{"event": "net.connect", "family": "unix", "path": "\u0000abstract", "result": "ECONNREFUSED"}], "serial": 521},
+  {"pid": 2029, "call": "connect", "note": "netlink", "recorded": true, "events": [{"event": "net.connect", "family": 16, "result": "ok"}], "serial": 522},
+  {"pid": 2029, "call": "connect", "note": "an address that cannot be read: no SOCKADDR record", "recorded": true, "events": [{"event": "net.connect", "family": null, "result": "EFAULT"}], "serial": 523},
+  {"pid": 2029, "call": "connect", "note": "not a descriptor", "recorded": true, "events": [{"event": "net.connect", "family": null, "result": "EBADF"}], "serial": 524}
+ ],
+ "missing_serials": [],
+ "main_pid": 2029,
+ "not_ours": [
+  {"serial": 510, "call": "execve", "note": "start or end of the capture program itself"},
+  {"serial": 525, "call": "exit_group", "note": "start or end of the capture program itself"}
+ ]
+}

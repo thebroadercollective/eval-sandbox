@@ -1,0 +1,30 @@
+{
+ "run": "20260101t000000z-0007",
+ "first_serial": 603,
+ "last_serial": 656,
+ "directories": [
+  [7, 0, 15, null, "/home/agent"],
+  [7, 0, 16, 15, "work"],
+  [7, 0, 13, null, "/tmp"],
+  [7, 0, 14, null, "/var/tmp"],
+  [0, 27, 1, null, "/dev/shm"]
+ ],
+ "commands": [
+  "auditctl -m \"eval-sandbox heartbeat 20260101t000000z-0007 1\"",
+  "auditctl -b 16384",
+  "nft add table inet capture",
+  "nft delete table inet capture",
+  "bpftrace -e \"BEGIN { exit(); }\"",
+  "su -l admin -c true",
+  "sysctl -qw kernel.unprivileged_userns_clone=1",
+  "setpriv --reuid=admin --regid=admin --clear-groups unshare -U true",
+  "sysctl -qw kernel.unprivileged_userns_clone=0",
+  "systemctl kill --kill-whom=main --signal=SIGHUP auditd",
+  "systemctl restart auditd",
+  "auditctl -m \"eval-sandbox heartbeat 20260101t000000z-0007 2\""
+ ],
+ "missing_serials": [
+  629,
+  630
+ ]
+}

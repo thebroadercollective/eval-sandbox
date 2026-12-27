@@ -1,0 +1,6 @@
+{
+ "cases": [
+  {"name": "bash with line editing, Enter as \\r", "pid": 2188, "argv": ["/bin/bash", "--norc"], "started": 1798346809.8496735, "ended": 1798346810.1575544, "lines": [{"text": "echo one", "end": "return", "truncated": false, "unresolved": false}, {"text": "echo twpwo", "end": "return", "truncated": false, "unresolved": true}, {"text": "\u001b[200~echo pasted\u001b[201~", "end": "return", "truncated": false, "unresolved": true}, {"text": "\u001b[A", "end": "return", "truncated": false, "unresolved": true}, {"text": "echo tab\t", "end": "return", "truncated": false, "unresolved": false}, {"text": "exit", "end": "return", "truncated": false, "unresolved": false}]},
+  {"name": "bash without line editing, no echo", "pid": 2189, "argv": ["/bin/bash", "--norc", "--noediting"], "started": 1798346810.157561, "ended": 1798346810.311212, "lines": [{"text": "cd /var", "end": "newline", "truncated": false, "unresolved": false}, {"text": "echo two", "end": "newline", "truncated": false, "unresolved": false}, {"text": "exit", "end": "newline", "truncated": false, "unresolved": false}]}
+ ]
+}

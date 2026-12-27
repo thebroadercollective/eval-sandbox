@@ -1,0 +1,56 @@
+type=USER msg=audit(1798346426.379:509): pid=2027 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='text=eval-sandbox start 20260101t000000z-0004 exe="/usr/sbin/auditctl" hostname=? addr=? terminal=? res=success'
+type=SYSCALL msg=audit(1798346426.405:510): arch=c000003e syscall=59 success=yes exit=0 a0=64bfa10ef6e0 a1=64bfa10e72f0 a2=64bfa10eb740 a3=64bfa10f89c0 items=2 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-exec"
+type=EXECVE msg=audit(1798346426.405:510): argc=5 a0="/usr/bin/python3" a1="-IBS" a2="/opt/capture/capture.py" a3="agent" a4="connect"
+type=CWD msg=audit(1798346426.405:510): cwd="/home/agent/work"
+type=PATH msg=audit(1798346426.405:510): item=0 name="/usr/bin/python3" inode=2097233 dev=fc:00 mode=0100755 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346426.405:510): item=1 name="/lib64/ld-linux-x86-64.so.2" inode=2121277 dev=fc:00 mode=0100755 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346426.405:510): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SERVICE_START msg=audit(1798346426.406:511): pid=1 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='unit=eval-agent comm="systemd" exe="/usr/lib/systemd/systemd" hostname=? addr=? terminal=? res=success'
+type=SYSCALL msg=audit(1798346426.438:512): arch=c000003e syscall=42 success=yes exit=0 a0=3 a1=7e68bfabd610 a2=10 a3=a42a40 items=0 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-net"
+type=SOCKADDR msg=audit(1798346426.438:512): saddr=02001FA40AC800010000000000000000
+type=PROCTITLE msg=audit(1798346426.438:512): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SYSCALL msg=audit(1798346426.438:513): arch=c000003e syscall=42 success=no exit=-115 a0=3 a1=7e68bfabd630 a2=10 a3=b47758 items=0 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-net"
+type=SOCKADDR msg=audit(1798346426.438:513): saddr=02001FA40AC800010000000000000000
+type=PROCTITLE msg=audit(1798346426.438:513): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SYSCALL msg=audit(1798346426.438:514): arch=c000003e syscall=42 success=no exit=-111 a0=4 a1=7e68bfabd670 a2=10 a3=b47758 items=0 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-net"
+type=SOCKADDR msg=audit(1798346426.438:514): saddr=020000090AC800010000000000000000
+type=PROCTITLE msg=audit(1798346426.438:514): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SYSCALL msg=audit(1798346426.438:515): arch=c000003e syscall=42 success=yes exit=0 a0=4 a1=7e68bfabd690 a2=10 a3=b47758 items=0 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-net"
+type=SOCKADDR msg=audit(1798346426.438:515): saddr=02000035C61200070000000000000000
+type=PROCTITLE msg=audit(1798346426.438:515): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SYSCALL msg=audit(1798346426.438:516): arch=c000003e syscall=42 success=yes exit=0 a0=4 a1=7e68bfabd6b0 a2=10 a3=b47758 items=0 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-net"
+type=SOCKADDR msg=audit(1798346426.438:516): saddr=00000000000000000000000000000000
+type=PROCTITLE msg=audit(1798346426.438:516): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SYSCALL msg=audit(1798346426.438:517): arch=c000003e syscall=42 success=no exit=-101 a0=5 a1=7e68bfabd6d0 a2=1c a3=a42a40 items=0 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-net"
+type=SOCKADDR msg=audit(1798346426.438:517): saddr=0A0001BB0000000020010DB800000000000000000000000100000000
+type=PROCTITLE msg=audit(1798346426.438:517): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SYSCALL msg=audit(1798346426.438:518): arch=c000003e syscall=49 success=yes exit=0 a0=5 a1=7ffd97dc4a40 a2=c a3=7e68c020e728 items=2 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=SOCKADDR msg=audit(1798346426.438:518): saddr=01006D7920736F636B657400
+type=CWD msg=audit(1798346426.438:518): cwd="/home/agent/work"
+type=PATH msg=audit(1798346426.438:518): item=0 name="/home/agent/work" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346426.438:518): item=1 name=6D7920736F636B6574 inode=17 dev=07:00 mode=0140755 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346426.438:518): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SYSCALL msg=audit(1798346426.438:519): arch=c000003e syscall=42 success=yes exit=0 a0=6 a1=7e68bfb45320 a2=c a3=a42a40 items=1 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-net"
+type=SOCKADDR msg=audit(1798346426.438:519): saddr=01006D7920736F636B657400
+type=CWD msg=audit(1798346426.438:519): cwd="/home/agent/work"
+type=PATH msg=audit(1798346426.438:519): item=0 name=6D7920736F636B6574 inode=17 dev=07:00 mode=0140755 ouid=6100 ogid=6100 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346426.438:519): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SYSCALL msg=audit(1798346426.438:520): arch=c000003e syscall=42 success=no exit=-2 a0=6 a1=7e68bfb45420 a2=f a3=a42a40 items=1 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-net"
+type=SOCKADDR msg=audit(1798346426.438:520): saddr=01002F72756E2F6D697373696E6700
+type=CWD msg=audit(1798346426.438:520): cwd="/home/agent/work"
+type=PATH msg=audit(1798346426.438:520): item=0 name="/run/missing" nametype=UNKNOWN cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346426.438:520): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SYSCALL msg=audit(1798346426.438:521): arch=c000003e syscall=42 success=no exit=-111 a0=6 a1=7e68bfb455a0 a2=b a3=a42a40 items=0 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-net"
+type=SOCKADDR msg=audit(1798346426.438:521): saddr=0100006162737472616374
+type=PROCTITLE msg=audit(1798346426.438:521): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SYSCALL msg=audit(1798346426.439:522): arch=c000003e syscall=42 success=yes exit=0 a0=6 a1=7e68bfb451a0 a2=c a3=b47758 items=0 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-net"
+type=SOCKADDR msg=audit(1798346426.439:522): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346426.439:522): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SYSCALL msg=audit(1798346426.439:523): arch=c000003e syscall=42 success=no exit=-14 a0=6 a1=1 a2=10 a3=b47758 items=0 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-net"
+type=PROCTITLE msg=audit(1798346426.439:523): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SYSCALL msg=audit(1798346426.439:524): arch=c000003e syscall=42 success=no exit=-9 a0=ffffffffffffffff a1=7e68bfabd830 a2=10 a3=a3df00 items=0 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-net"
+type=PROCTITLE msg=audit(1798346426.439:524): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SYSCALL msg=audit(1798346426.439:525): arch=c000003e syscall=231 a0=0 a1=ffffffffffffff78 a2=e7 a3=7e68c02132d0 items=0 ppid=1 pid=2029 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-proc"
+type=PROCTITLE msg=audit(1798346426.439:525): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E7400636F6E6E656374
+type=SERVICE_STOP msg=audit(1798346426.453:526): pid=1 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='unit=eval-agent comm="systemd" exe="/usr/lib/systemd/systemd" hostname=? addr=? terminal=? res=success'
+type=USER msg=audit(1798346426.457:527): pid=2034 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='text=eval-sandbox end 20260101t000000z-0004 exe="/usr/sbin/auditctl" hostname=? addr=? terminal=? res=success'

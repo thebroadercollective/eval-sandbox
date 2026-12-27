@@ -1,0 +1,5 @@
+{
+ "cases": [
+  {"name": "bash is killed in the middle of a line", "pid": 2240, "argv": ["/bin/bash"], "started": 1798346813.5717394, "ended": 1798346813.8728845, "lines": [{"text": "echo finished", "end": "newline", "truncated": false, "unresolved": false}, {"text": "rm -rf unfin", "end": "exit", "truncated": false, "unresolved": false}]}
+ ]
+}

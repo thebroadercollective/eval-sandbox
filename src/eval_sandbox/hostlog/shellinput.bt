@@ -1,0 +1,40 @@
+// Records what processes of the agent's uid (6100) read from descriptor 0. Fields: kind|ns since boot|pid|...
+// Needs BPFTRACE_MAX_STRLEN=128, or every piece is silently cut to 64 bytes, BPFTRACE_PERF_RB_PAGES=2048 and BPFTRACE_MAX_MAP_KEYS=65536.
+// Once it is attached and polling, "ready" appears.
+BEGIN { printf("ready\n"); }
+
+// Shells are recorded without limit, other programs up to 64 KB, so that a data pipe cannot fill the log.
+tracepoint:syscalls:sys_enter_read
+/uid == 6100 && args.fd == 0 && (@t[pid] < 65536 || comm == "bash" || comm == "sh" || comm == "dash" || comm == "zsh")/
+{ @b[tid] = args.buf; }
+
+// The large value means "limit already reported".
+tracepoint:syscalls:sys_enter_read
+/uid == 6100 && args.fd == 0 && @t[pid] >= 65536 && @t[pid] < 1099511627776
+ && comm != "bash" && comm != "sh" && comm != "dash" && comm != "zsh"/
+{ printf("limit|%llu|%d\n", nsecs, pid); @t[pid] = 1099511627776; }
+
+// bash reads one byte at a time from a pipe. A short program for that case keeps up at full speed.
+tracepoint:syscalls:sys_exit_read /@b[tid] != 0 && args.ret == 1/
+{ @t[pid] += 1; printf("in|%llu|%d|1|0|%rh\n", nsecs, pid, buf(@b[tid], 1)); delete(@b[tid]); }
+
+// bpftrace 0.20 copies at most 200 bytes at once. Without the mask the kernel cannot see that the length is bounded and refuses the program.
+tracepoint:syscalls:sys_exit_read /@b[tid] != 0/
+{ $p = @b[tid]; $n = args.ret; $i = 0;
+  if ($n > 0) { @t[pid] += $n; unroll(65) { if ($i < $n) { $l = $n - $i; if ($l > 127) { $l = 127; }
+     printf("in|%llu|%d|%d|%d|%rh\n", nsecs, pid, $n, $i, buf($p + $i, $l & 0x7f)); $i = $i + 127; } } }
+  delete(@b[tid]); }
+
+// With a file as standard input, bash reads a block, moves back to the end of the current line before it starts a program, and reads the rest again.
+tracepoint:syscalls:sys_enter_lseek
+/uid == 6100 && args.fd == 0 && args.whence == 1 && (int64)args.offset < 0/
+{ @s[tid] = (int64)args.offset; }
+
+// Only a move that succeeded. On a pipe it fails, and nothing will be read again.
+tracepoint:syscalls:sys_exit_lseek /@s[tid] != 0/
+{ if (args.ret >= 0) { printf("seek|%llu|%d|%lld\n", nsecs, pid, @s[tid]); } delete(@s[tid]); }
+
+tracepoint:sched:sched_process_exit /@t[pid] != 0 && pid == tid/
+{ printf("exit|%llu|%d\n", nsecs, pid); delete(@t[pid]); }
+
+END { clear(@t); clear(@b); clear(@s); }

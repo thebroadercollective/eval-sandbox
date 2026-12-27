@@ -1,0 +1,46 @@
+type=USER msg=audit(1798346490.406:1663): pid=2725 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='text=eval-sandbox start 20260101t000000z-0006 exe="/usr/sbin/auditctl" hostname=? addr=? terminal=? res=success'
+type=SYSCALL msg=audit(1798346490.407:1664): arch=c000003e syscall=59 success=yes exit=0 a0=7fff96372e84 a1=7fff96372378 a2=7fff963723a8 a3=571c4e382450 items=2 ppid=2702 pid=2726 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-exec"
+type=EXECVE msg=audit(1798346490.407:1664): argc=5 a0="/usr/bin/python3" a1="-IBS" a2="/opt/capture/capture.py" a3="agent" a4="nofilter"
+type=CWD msg=audit(1798346490.407:1664): cwd="/var/lib/eval-sandbox/agent/current/home/work"
+type=PATH msg=audit(1798346490.407:1664): item=0 name="/usr/bin/python3" inode=2097233 dev=fc:00 mode=0100755 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346490.407:1664): item=1 name="/lib64/ld-linux-x86-64.so.2" inode=2121277 dev=fc:00 mode=0100755 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346490.407:1664): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E74006E6F66696C746572
+type=SYSCALL msg=audit(1798346490.440:1665): arch=c000003e syscall=437 success=yes exit=4 a0=3 a1=720f43e08f20 a2=720f43d7d630 a3=18 items=2 ppid=2702 pid=2726 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=OPENAT2 msg=audit(1798346490.440:1665): oflag=0101 mode=0644 resolve=0x0
+type=CWD msg=audit(1798346490.440:1665): cwd="/var/lib/eval-sandbox/agent/current/home/work"
+type=PATH msg=audit(1798346490.440:1665): item=0 name="/var/lib/eval-sandbox/agent/current/home/work" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346490.440:1665): item=1 name="two" inode=18 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346490.440:1665): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E74006E6F66696C746572
+type=SYSCALL msg=audit(1798346490.440:1666): arch=c000003e syscall=437 success=yes exit=4 a0=3 a1=720f43e08f20 a2=720f43d7d670 a3=18 items=1 ppid=2702 pid=2726 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=OPENAT2 msg=audit(1798346490.440:1666): oflag=00 mode=00 resolve=0x0
+type=CWD msg=audit(1798346490.440:1666): cwd="/var/lib/eval-sandbox/agent/current/home/work"
+type=PATH msg=audit(1798346490.440:1666): item=0 name="two" inode=18 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346490.440:1666): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E74006E6F66696C746572
+type=SYSCALL msg=audit(1798346490.440:1667): arch=c000003e syscall=437 success=yes exit=4 a0=3 a1=720f43e08f20 a2=720f43d7d690 a3=18 items=2 ppid=2702 pid=2726 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=OPENAT2 msg=audit(1798346490.440:1667): oflag=01101 mode=0644 resolve=0x0
+type=CWD msg=audit(1798346490.440:1667): cwd="/var/lib/eval-sandbox/agent/current/home/work"
+type=PATH msg=audit(1798346490.440:1667): item=0 name="/var/lib/eval-sandbox/agent/current/home/work" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346490.440:1667): item=1 name="two" inode=18 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346490.440:1667): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E74006E6F66696C746572
+type=SYSCALL msg=audit(1798346490.440:1668): arch=c000003e syscall=437 success=yes exit=4 a0=3 a1=720f43e08f20 a2=720f43d7d730 a3=18 items=1 ppid=2702 pid=2726 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=OPENAT2 msg=audit(1798346490.440:1668): oflag=01001 mode=00 resolve=0x0
+type=CWD msg=audit(1798346490.440:1668): cwd="/var/lib/eval-sandbox/agent/current/home/work"
+type=PATH msg=audit(1798346490.440:1668): item=0 name="two" inode=18 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346490.440:1668): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E74006E6F66696C746572
+type=SYSCALL msg=audit(1798346490.440:1669): arch=40000003 syscall=20 success=yes exit=2726 a0=0 a1=1 a2=7fffab417d88 a3=2 items=0 ppid=2702 pid=2726 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-trip"
+type=PROCTITLE msg=audit(1798346490.440:1669): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E74006E6F66696C746572
+type=SYSCALL msg=audit(1798346490.441:1670): arch=c000003e syscall=435 success=yes exit=2727 a0=7fffab417bf0 a1=58 a2=720f4449c520 a3=8 items=0 ppid=2702 pid=2726 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-proc"
+type=PROCTITLE msg=audit(1798346490.441:1670): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E74006E6F66696C746572
+type=SYSCALL msg=audit(1798346490.441:1671): arch=c000003e syscall=435 success=yes exit=2728 a0=7fffab417830 a1=58 a2=720f4450f610 a3=8 items=0 ppid=2702 pid=2726 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-proc"
+type=PROCTITLE msg=audit(1798346490.441:1671): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E74006E6F66696C746572
+type=SYSCALL msg=audit(1798346490.441:1672): arch=c000003e syscall=59 success=yes exit=0 a0=720f43e03ce0 a1=720f44718910 a2=720f44718930 a3=8 items=2 ppid=2726 pid=2728 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="true" exe="/usr/bin/true" subj=unconfined key="es-exec"
+type=EXECVE msg=audit(1798346490.441:1672): argc=1 a0="true"
+type=CWD msg=audit(1798346490.441:1672): cwd="/var/lib/eval-sandbox/agent/current/home/work"
+type=PATH msg=audit(1798346490.441:1672): item=0 name="/usr/bin/true" inode=2098289 dev=fc:00 mode=0100755 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346490.441:1672): item=1 name="/lib64/ld-linux-x86-64.so.2" inode=2121277 dev=fc:00 mode=0100755 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346490.441:1672): proctitle="true"
+type=SYSCALL msg=audit(1798346490.441:1673): arch=c000003e syscall=231 a0=0 a1=ffffffffffffff88 a2=e7 a3=7fffbb05baaf items=0 ppid=2726 pid=2728 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="true" exe="/usr/bin/true" subj=unconfined key="es-proc"
+type=PROCTITLE msg=audit(1798346490.441:1673): proctitle="true"
+type=SYSCALL msg=audit(1798346490.442:1674): arch=c000003e syscall=231 a0=0 a1=ffffffffffffff78 a2=e7 a3=720f444132d0 items=0 ppid=2702 pid=2726 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-proc"
+type=PROCTITLE msg=audit(1798346490.442:1674): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E74006E6F66696C746572
+type=USER msg=audit(1798346490.444:1675): pid=2729 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='text=eval-sandbox end 20260101t000000z-0006 exe="/usr/sbin/auditctl" hostname=? addr=? terminal=? res=success'

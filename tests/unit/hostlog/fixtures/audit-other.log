@@ -1,0 +1,148 @@
+type=USER msg=audit(1798346427.788:603): pid=2061 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='text=eval-sandbox start 20260101t000000z-0007 exe="/usr/sbin/auditctl" hostname=? addr=? terminal=? res=success'
+type=USER msg=audit(1798346427.789:604): pid=2062 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='text=eval-sandbox heartbeat 20260101t000000z-0007 1 exe="/usr/sbin/auditctl" hostname=? addr=? terminal=? res=success'
+type=CONFIG_CHANGE msg=audit(1798346428.091:605): op=set audit_backlog_limit=16384 old=16384 auid=4294967295 ses=4294967295 subj=unconfined res=1
+type=SYSCALL msg=audit(1798346428.091:605): arch=c000003e syscall=44 success=yes exit=60 a0=3 a1=7ffc8d1da770 a2=3c a3=0 items=0 ppid=1178 pid=2063 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346428.091:605): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346428.091:605): proctitle=617564697463746C002D62003136333834
+type=NETFILTER_CFG msg=audit(1798346428.412:606): table=capture:2 family=1 entries=1 op=nft_register_table pid=2065 subj=unconfined comm="nft"
+type=SYSCALL msg=audit(1798346428.412:606): arch=c000003e syscall=46 success=yes exit=80 a0=3 a1=7ffdc2d860d0 a2=0 a3=7ffdc2d86240 items=0 ppid=1178 pid=2065 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="nft" exe="/usr/sbin/nft" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346428.412:606): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346428.412:606): proctitle=6E667400616464007461626C6500696E65740063617074757265
+type=NETFILTER_CFG msg=audit(1798346428.715:607): table=capture:3 family=1 entries=1 op=nft_unregister_table pid=2068 subj=unconfined comm="nft"
+type=SYSCALL msg=audit(1798346428.715:607): arch=c000003e syscall=46 success=yes exit=72 a0=3 a1=7ffffe124bd0 a2=0 a3=7ffffe124d40 items=0 ppid=1178 pid=2068 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="nft" exe="/usr/sbin/nft" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346428.715:607): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346428.715:607): proctitle=6E66740064656C657465007461626C6500696E65740063617074757265
+type=BPF msg=audit(1798346429.191:608): prog-id=91 op=LOAD
+type=SYSCALL msg=audit(1798346429.191:608): arch=c000003e syscall=321 success=yes exit=3 a0=5 a1=7fff74313230 a2=74 a3=1000 items=0 ppid=1178 pid=2069 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="bpftrace" exe="/usr/bin/bpftrace" subj=unconfined key=(null)
+type=PROCTITLE msg=audit(1798346429.191:608): proctitle=6270667472616365002D6500424547494E207B206578697428293B207D
+type=BPF msg=audit(1798346429.191:609): prog-id=91 op=UNLOAD
+type=SYSCALL msg=audit(1798346429.191:609): arch=c000003e syscall=3 success=yes exit=0 a0=3 a1=7fff74313230 a2=74 a3=1000 items=0 ppid=1178 pid=2069 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="bpftrace" exe="/usr/bin/bpftrace" subj=unconfined key=(null)
+type=PROCTITLE msg=audit(1798346429.191:609): proctitle=6270667472616365002D6500424547494E207B206578697428293B207D
+type=BPF msg=audit(1798346429.235:610): prog-id=92 op=LOAD
+type=SYSCALL msg=audit(1798346429.235:610): arch=c000003e syscall=321 success=yes exit=3 a0=5 a1=7fff74313270 a2=40 a3=40000 items=0 ppid=1178 pid=2069 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="bpftrace" exe="/usr/bin/bpftrace" subj=unconfined key=(null)
+type=PROCTITLE msg=audit(1798346429.235:610): proctitle=6270667472616365002D6500424547494E207B206578697428293B207D
+type=BPF msg=audit(1798346429.235:611): prog-id=92 op=UNLOAD
+type=SYSCALL msg=audit(1798346429.235:611): arch=c000003e syscall=3 success=yes exit=0 a0=3 a1=7fff74313270 a2=40 a3=40000 items=0 ppid=1178 pid=2069 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="bpftrace" exe="/usr/bin/bpftrace" subj=unconfined key=(null)
+type=PROCTITLE msg=audit(1798346429.235:611): proctitle=6270667472616365002D6500424547494E207B206578697428293B207D
+type=BPF msg=audit(1798346429.235:612): prog-id=93 op=LOAD
+type=SYSCALL msg=audit(1798346429.235:612): arch=c000003e syscall=321 success=yes exit=6 a0=5 a1=7fff74311820 a2=90 a3=70 items=0 ppid=1178 pid=2069 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="bpftrace" exe="/usr/bin/bpftrace" subj=unconfined key=(null)
+type=PROCTITLE msg=audit(1798346429.235:612): proctitle=6270667472616365002D6500424547494E207B206578697428293B207D
+type=BPF msg=audit(1798346429.235:613): prog-id=93 op=UNLOAD
+type=SYSCALL msg=audit(1798346429.235:613): arch=c000003e syscall=3 success=yes exit=0 a0=6 a1=7fff74312c30 a2=0 a3=7fff74311920 items=0 ppid=1178 pid=2069 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="bpftrace" exe="/usr/bin/bpftrace" subj=unconfined key=(null)
+type=PROCTITLE msg=audit(1798346429.235:613): proctitle=6270667472616365002D6500424547494E207B206578697428293B207D
+type=BPF msg=audit(1798346429.235:614): prog-id=94 op=LOAD
+type=SYSCALL msg=audit(1798346429.235:614): arch=c000003e syscall=321 success=yes exit=8 a0=5 a1=7fff74312cb0 a2=90 a3=70 items=0 ppid=1178 pid=2069 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="bpftrace" exe="/usr/bin/bpftrace" subj=unconfined key=(null)
+type=PROCTITLE msg=audit(1798346429.235:614): proctitle=6270667472616365002D6500424547494E207B206578697428293B207D
+type=BPF msg=audit(1798346429.235:615): prog-id=94 op=UNLOAD
+type=SYSCALL msg=audit(1798346429.235:615): arch=c000003e syscall=3 success=yes exit=0 a0=8 a1=7fff74313750 a2=5afca8bb9dc0 a3=5afca8870010 items=0 ppid=1178 pid=2069 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="bpftrace" exe="/usr/bin/bpftrace" subj=unconfined key=(null)
+type=PROCTITLE msg=audit(1798346429.235:615): proctitle=6270667472616365002D6500424547494E207B206578697428293B207D
+type=USER_AUTH msg=audit(1798346429.747:616): pid=2070 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='op=PAM:authentication grantors=pam_rootok acct="admin" exe="/usr/bin/su" hostname=? addr=? terminal=? res=success'
+type=USER_ACCT msg=audit(1798346429.747:617): pid=2070 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='op=PAM:accounting grantors=pam_permit acct="admin" exe="/usr/bin/su" hostname=? addr=? terminal=? res=success'
+type=CRED_ACQ msg=audit(1798346429.748:618): pid=2070 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='op=PAM:setcred grantors=pam_rootok acct="admin" exe="/usr/bin/su" hostname=? addr=? terminal=? res=success'
+type=SERVICE_START msg=audit(1798346429.764:619): pid=1 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='unit=user-runtime-dir@1500 comm="systemd" exe="/usr/lib/systemd/systemd" hostname=? addr=? terminal=? res=success'
+type=USER_ACCT msg=audit(1798346429.770:620): pid=2073 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='op=PAM:accounting grantors=pam_permit acct="admin" exe="/usr/lib/systemd/systemd-executor" hostname=? addr=? terminal=? res=success'
+type=CRED_ACQ msg=audit(1798346429.770:621): pid=2073 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='op=PAM:setcred grantors=pam_permit,pam_cap acct="admin" exe="/usr/lib/systemd/systemd-executor" hostname=? addr=? terminal=? res=success'
+type=LOGIN msg=audit(1798346429.770:622): pid=2073 uid=0 subj=unconfined old-auid=4294967295 auid=1500 tty=(none) old-ses=4294967295 ses=7 res=1
+type=SYSCALL msg=audit(1798346429.770:622): arch=c000003e syscall=1 success=yes exit=4 a0=7 a1=7ffe95c15780 a2=4 a3=0 items=0 ppid=1 pid=2073 auid=1500 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=7 comm="(systemd)" exe="/usr/lib/systemd/systemd-executor" subj=unconfined key=(null)
+type=PROCTITLE msg=audit(1798346429.770:622): proctitle="(systemd)"
+type=USER_START msg=audit(1798346429.771:623): pid=2073 uid=0 auid=1500 ses=7 subj=unconfined msg='op=PAM:session_open grantors=pam_selinux,pam_selinux,pam_loginuid,pam_limits,pam_permit,pam_umask,pam_unix,pam_keyinit,pam_systemd acct="admin" exe="/usr/lib/systemd/systemd-executor" hostname=? addr=? terminal=? res=success'
+type=SERVICE_START msg=audit(1798346429.861:624): pid=1 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='unit=user@1500 comm="systemd" exe="/usr/lib/systemd/systemd" hostname=? addr=? terminal=? res=success'
+type=USER_START msg=audit(1798346429.862:625): pid=2070 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='op=PAM:session_open grantors=pam_keyinit,pam_env,pam_env,pam_mail,pam_limits,pam_permit,pam_umask,pam_unix,pam_systemd acct="admin" exe="/usr/bin/su" hostname=? addr=? terminal=? res=success'
+type=USER_END msg=audit(1798346429.869:626): pid=2070 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='op=PAM:session_close grantors=pam_keyinit,pam_env,pam_env,pam_mail,pam_limits,pam_permit,pam_umask,pam_unix,pam_systemd acct="admin" exe="/usr/bin/su" hostname=? addr=? terminal=? res=success'
+type=CRED_DISP msg=audit(1798346429.869:627): pid=2070 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='op=PAM:setcred grantors=pam_rootok acct="admin" exe="/usr/bin/su" hostname=? addr=? terminal=? res=success'
+type=AVC msg=audit(1798346430.474:628): apparmor="AUDIT" operation="userns_create" class="namespace" info="Userns create - transitioning profile" profile="unconfined" pid=2091 comm="unshare" requested="userns_create" target="unprivileged_userns"
+type=SYSCALL msg=audit(1798346430.474:628): arch=c000003e syscall=272 success=yes exit=0 a0=10000000 a1=7ffd14d08430 a2=0 a3=8 items=0 ppid=1178 pid=2091 auid=4294967295 uid=1500 gid=1500 euid=1500 suid=1500 fsuid=1500 egid=1500 sgid=1500 fsgid=1500 tty=(none) ses=4294967295 comm="unshare" exe="/usr/bin/unshare" subj=unprivileged_userns key=(null)
+type=PROCTITLE msg=audit(1798346430.474:628): proctitle=756E7368617265002D550074727565
+type=DAEMON_CONFIG msg=audit(1798346431.082:3869): op=reconfigure state=changed auid=0 pid=1 subj=unconfined res=success
+type=DAEMON_END msg=audit(1798346431.387:2634): op=terminate auid=0 uid=0 ses=4294967295 pid=1 subj=unconfined res=success
+type=DAEMON_START msg=audit(1798346431.438:3869): op=start ver=3.1.2 format=raw kernel=6.8.0-163-generic auid=4294967295 pid=2099 uid=0 ses=4294967295 subj=unconfined  res=success
+type=SYSCALL msg=audit(1798346431.438:631): arch=c000003e syscall=44 success=yes exit=60 a0=3 a1=7ffff2430630 a2=3c a3=0 items=0 ppid=2098 pid=2099 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditd" exe="/usr/sbin/auditd" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.438:631): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.438:631): proctitle="/sbin/auditd"
+type=CONFIG_CHANGE msg=audit(1798346431.438:632): op=set audit_pid=2099 old=0 auid=4294967295 ses=4294967295 subj=unconfined res=1
+type=SYSCALL msg=audit(1798346431.438:632): arch=c000003e syscall=44 success=yes exit=60 a0=3 a1=7ffff242e2e0 a2=3c a3=0 items=0 ppid=2098 pid=2099 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditd" exe="/usr/sbin/auditd" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.438:632): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.438:632): proctitle="/sbin/auditd"
+type=CONFIG_CHANGE msg=audit(1798346431.454:633): auid=4294967295 ses=4294967295 subj=unconfined op=remove_rule key="es-exec" list=4 res=1
+type=SYSCALL msg=audit(1798346431.454:633): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687cad0 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.454:633): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.454:633): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.461:634): auid=4294967295 ses=4294967295 subj=unconfined op=remove_rule key="es-proc" list=4 res=1
+type=SYSCALL msg=audit(1798346431.461:634): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687cad0 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.461:634): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.461:634): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.469:635): auid=4294967295 ses=4294967295 subj=unconfined op=remove_rule key="es-proc" list=4 res=1
+type=SYSCALL msg=audit(1798346431.469:635): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687cad0 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.469:635): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.469:635): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.477:636): auid=4294967295 ses=4294967295 subj=unconfined op=remove_rule key="es-file" list=4 res=1
+type=SYSCALL msg=audit(1798346431.477:636): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687cad0 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.477:636): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.477:636): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.483:637): auid=4294967295 ses=4294967295 subj=unconfined op=remove_rule key="es-file" list=4 res=1
+type=SYSCALL msg=audit(1798346431.483:637): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687cad0 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.483:637): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.483:637): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.489:638): auid=4294967295 ses=4294967295 subj=unconfined op=remove_rule key="es-file" list=4 res=1
+type=SYSCALL msg=audit(1798346431.489:638): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687cad0 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.489:638): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.489:638): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.495:639): auid=4294967295 ses=4294967295 subj=unconfined op=remove_rule key="es-net" list=4 res=1
+type=SYSCALL msg=audit(1798346431.495:639): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687cad0 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.495:639): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.495:639): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.501:640): auid=4294967295 ses=4294967295 subj=unconfined op=remove_rule key="es-trip" list=4 res=1
+type=SYSCALL msg=audit(1798346431.501:640): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687cad0 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.501:640): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.501:640): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.507:641): auid=4294967295 ses=4294967295 subj=unconfined op=remove_rule key="es-trip" list=4 res=1
+type=SYSCALL msg=audit(1798346431.507:641): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687cad0 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.507:641): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.507:641): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.513:642): op=set audit_backlog_limit=16384 old=16384 auid=4294967295 ses=4294967295 subj=unconfined res=1
+type=SYSCALL msg=audit(1798346431.513:642): arch=c000003e syscall=44 success=yes exit=60 a0=3 a1=7ffc1687eeb0 a2=3c a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=PROCTITLE msg=audit(1798346431.513:642): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.513:643): op=set audit_failure=1 old=1 auid=4294967295 ses=4294967295 subj=unconfined res=1
+type=SYSCALL msg=audit(1798346431.513:643): arch=c000003e syscall=44 success=yes exit=60 a0=3 a1=7ffc1687eeb0 a2=3c a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=PROCTITLE msg=audit(1798346431.513:643): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.513:644): op=set audit_backlog_wait_time=60000 old=60000 auid=4294967295 ses=4294967295 subj=unconfined res=1
+type=SYSCALL msg=audit(1798346431.513:644): arch=c000003e syscall=44 success=yes exit=60 a0=3 a1=7ffc1687eeb0 a2=3c a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=PROCTITLE msg=audit(1798346431.513:644): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.513:645): auid=4294967295 ses=4294967295 subj=unconfined op=add_rule key="es-exec" list=4 res=1
+type=SYSCALL msg=audit(1798346431.513:645): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687ef70 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=PROCTITLE msg=audit(1798346431.513:645): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.513:646): auid=4294967295 ses=4294967295 subj=unconfined op=add_rule key="es-proc" list=4 res=1
+type=SYSCALL msg=audit(1798346431.513:646): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687ef70 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.513:646): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.513:646): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.513:647): auid=4294967295 ses=4294967295 subj=unconfined op=add_rule key="es-proc" list=4 res=1
+type=SYSCALL msg=audit(1798346431.513:647): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687ef70 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.513:647): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.513:647): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.513:648): auid=4294967295 ses=4294967295 subj=unconfined op=add_rule key="es-file" list=4 res=1
+type=SYSCALL msg=audit(1798346431.513:648): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687ef70 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.513:648): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.513:648): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.514:649): auid=4294967295 ses=4294967295 subj=unconfined op=add_rule key="es-file" list=4 res=1
+type=SYSCALL msg=audit(1798346431.514:649): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687ef70 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.514:649): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.514:649): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.514:650): auid=4294967295 ses=4294967295 subj=unconfined op=add_rule key="es-file" list=4 res=1
+type=SYSCALL msg=audit(1798346431.514:650): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687ef70 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.514:650): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.514:650): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.514:651): auid=4294967295 ses=4294967295 subj=unconfined op=add_rule key="es-net" list=4 res=1
+type=SYSCALL msg=audit(1798346431.514:651): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687ef70 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.514:651): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.514:651): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.514:652): auid=4294967295 ses=4294967295 subj=unconfined op=add_rule key="es-trip" list=4 res=1
+type=SYSCALL msg=audit(1798346431.514:652): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687ef70 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.514:652): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.514:652): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=CONFIG_CHANGE msg=audit(1798346431.514:653): auid=4294967295 ses=4294967295 subj=unconfined op=add_rule key="es-trip" list=4 res=1
+type=SYSCALL msg=audit(1798346431.514:653): arch=c000003e syscall=44 success=yes exit=1064 a0=3 a1=7ffc1687ef70 a2=428 a3=0 items=0 ppid=2103 pid=2113 auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="auditctl" exe="/usr/sbin/auditctl" subj=unconfined key=(null)
+type=SOCKADDR msg=audit(1798346431.514:653): saddr=100000000000000000000000
+type=PROCTITLE msg=audit(1798346431.514:653): proctitle=2F7362696E2F617564697463746C002D52002F6574632F61756469742F61756469742E72756C6573
+type=SERVICE_START msg=audit(1798346431.515:654): pid=1 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='unit=auditd comm="systemd" exe="/usr/lib/systemd/systemd" hostname=? addr=? terminal=? res=success'
+type=USER msg=audit(1798346431.818:655): pid=2121 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='text=eval-sandbox heartbeat 20260101t000000z-0007 2 exe="/usr/sbin/auditctl" hostname=? addr=? terminal=? res=success'
+type=USER msg=audit(1798346432.120:656): pid=2122 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='text=eval-sandbox end 20260101t000000z-0007 exe="/usr/sbin/auditctl" hostname=? addr=? terminal=? res=success'

@@ -1,0 +1,248 @@
+type=USER msg=audit(1798346425.389:417): pid=1990 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='text=eval-sandbox start 20260101t000000z-0002 exe="/usr/sbin/auditctl" hostname=? addr=? terminal=? res=success'
+type=SYSCALL msg=audit(1798346425.412:418): arch=c000003e syscall=59 success=yes exit=0 a0=58fc345486e0 a1=58fc345402f0 a2=58fc34544740 a3=58fc345519c0 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-exec"
+type=EXECVE msg=audit(1798346425.412:418): argc=5 a0="/usr/bin/python3" a1="-IBS" a2="/opt/capture/capture.py" a3="agent" a4="renames"
+type=CWD msg=audit(1798346425.412:418): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.412:418): item=0 name="/usr/bin/python3" inode=2097233 dev=fc:00 mode=0100755 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.412:418): item=1 name="/lib64/ld-linux-x86-64.so.2" inode=2121277 dev=fc:00 mode=0100755 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.412:418): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SERVICE_START msg=audit(1798346425.412:419): pid=1 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='unit=eval-agent comm="systemd" exe="/usr/lib/systemd/systemd" hostname=? addr=? terminal=? res=success'
+type=SYSCALL msg=audit(1798346425.445:420): arch=c000003e syscall=2 success=yes exit=3 a0=7232dad18ea0 a1=41 a2=1a4 a3=a42a40 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.445:420): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.445:420): item=0 name="a/" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.445:420): item=1 name="a/x" inode=27 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.445:420): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.445:421): arch=c000003e syscall=2 success=yes exit=3 a0=7232dad18ea0 a1=41 a2=1a4 a3=7fff2a75fcf8 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.445:421): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.445:421): item=0 name="b/" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.445:421): item=1 name="b/x" inode=28 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.445:421): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.445:422): arch=c000003e syscall=2 success=yes exit=3 a0=7232dad18f20 a1=41 a2=1a4 a3=a42a40 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.445:422): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.445:422): item=0 name="a/" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.445:422): item=1 name="a/one" inode=29 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.445:422): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.445:423): arch=c000003e syscall=2 success=yes exit=3 a0=7232dad18f20 a1=41 a2=1a4 a3=7fff2a75fcf8 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.445:423): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.445:423): item=0 name="a/" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.445:423): item=1 name="a/fd1" inode=30 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.445:423): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.445:424): arch=c000003e syscall=2 success=yes exit=3 a0=7232dad18fa0 a1=41 a2=1a4 a3=a42a40 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.445:424): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.445:424): item=0 name="a/" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.445:424): item=1 name="a/both" inode=31 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.445:424): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.445:425): arch=c000003e syscall=2 success=yes exit=3 a0=7232dad18fa0 a1=41 a2=1a4 a3=7fff2a75fcf8 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.445:425): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.445:425): item=0 name="b/" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.445:425): item=1 name="b/both" inode=32 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.445:425): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.445:426): arch=c000003e syscall=2 success=yes exit=3 a0=7232dad18fa0 a1=41 a2=1a4 a3=7fff2a75fcf8 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.445:426): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.445:426): item=0 name="a/" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.445:426): item=1 name="a/only" inode=33 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.445:426): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.445:427): arch=c000003e syscall=2 success=yes exit=3 a0=7232dad18fa0 a1=41 a2=1a4 a3=7fff2a75fcf8 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.445:427): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.445:427): item=0 name="a/" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.445:427): item=1 name="a/over" inode=34 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.445:427): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.445:428): arch=c000003e syscall=2 success=yes exit=3 a0=7232dad19020 a1=41 a2=1a4 a3=a42a40 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.445:428): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.445:428): item=0 name="b/" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.445:428): item=1 name="b/under" inode=35 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.445:428): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.445:429): arch=c000003e syscall=2 success=yes exit=3 a0=7232dad190a0 a1=41 a2=1a4 a3=7fff2a75fcf8 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.445:429): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.445:429): item=0 name="/home/agent/work" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.445:429): item=1 name="in1" inode=36 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.445:429): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.446:430): arch=c000003e syscall=2 success=yes exit=3 a0=7232dad19120 a1=41 a2=1a4 a3=a42a40 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.446:430): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.446:430): item=0 name="a/" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:430): item=1 name=612F6F6E652074657874 inode=37 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.446:430): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.446:431): arch=c000003e syscall=2 success=yes exit=3 a0=7232dad19120 a1=41 a2=1a4 a3=7fff2a75fcf8 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.446:431): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.446:431): item=0 name="b/" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:431): item=1 name=622F6F6E652074657874 inode=38 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.446:431): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.446:432): arch=c000003e syscall=82 success=yes exit=0 a0=7232dad191a0 a1=7232dad19220 a2=0 a3=7232dacba750 items=4 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.446:432): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.446:432): item=0 name="b/" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:432): item=1 name="a/" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:432): item=2 name="a/x" inode=28 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:432): item=3 name="b/x" inode=27 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.446:432): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.446:433): arch=c000003e syscall=82 success=yes exit=0 a0=7232dad19220 a1=7232dad192a0 a2=7fff2a75fb60 a3=3d811d38 items=4 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.446:433): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.446:433): item=0 name="b/" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:433): item=1 name="a/" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:433): item=2 name="a/one" inode=29 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:433): item=3 name="b/two" inode=29 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.446:433): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.446:434): arch=c000003e syscall=264 success=yes exit=0 a0=3 a1=7232dad19320 a2=4 a3=7232dad19420 items=4 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.446:434): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.446:434): item=0 name="/home/agent/work" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:434): item=1 name="/home/agent/work" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:434): item=2 name="fd1" inode=30 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:434): item=3 name="fd2" inode=30 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.446:434): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.446:435): arch=c000003e syscall=316 success=yes exit=0 a0=3 a1=7232dad19420 a2=4 a3=7232dad19520 items=4 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.446:435): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.446:435): item=0 name="/home/agent/work" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:435): item=1 name="/home/agent/work" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:435): item=2 name="both" inode=32 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:435): item=3 name="both" inode=31 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.446:435): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.446:436): arch=c000003e syscall=316 success=yes exit=0 a0=3 a1=7232dad19420 a2=4 a3=7232dad19520 items=4 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.446:436): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.446:436): item=0 name="/home/agent/work" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:436): item=1 name="/home/agent/work" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:436): item=2 name="only" inode=33 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:436): item=3 name="only" inode=33 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.446:436): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.446:437): arch=c000003e syscall=264 success=yes exit=0 a0=3 a1=7232dad19320 a2=4 a3=7232dad19320 items=5 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.446:437): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.446:437): item=0 name="/home/agent/work" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:437): item=1 name=(null) inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:437): item=2 name=(null) inode=37 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:437): item=3 name=6F6E652074657874 inode=38 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:437): item=4 name=6F6E652074657874 inode=37 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.446:437): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.446:438): arch=c000003e syscall=82 success=yes exit=0 a0=7232dac91a10 a1=7232dad195a0 a2=5707e3 a3=7232dad0a3e0 items=5 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.446:438): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.446:438): item=0 name="b/" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:438): item=1 name="/home/agent/work/a/" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:438): item=2 name="/home/agent/work/a/over" inode=34 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:438): item=3 name="b/under" inode=35 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:438): item=4 name="b/under" inode=34 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.446:438): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.446:439): arch=c000003e syscall=82 success=yes exit=0 a0=7232dad19520 a1=7232dad195a0 a2=7fff2a75fb60 a3=3d811d38 items=4 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.446:439): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.446:439): item=0 name="/home/agent/work" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:439): item=1 name="/home/agent/work" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:439): item=2 name="in1" inode=36 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:439): item=3 name=696E2032 inode=36 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.446:439): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.446:440): arch=c000003e syscall=86 success=yes exit=0 a0=7232dad19520 a1=7232dad195a0 a2=7fff2a75fb60 a3=3d811d38 items=3 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.446:440): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.446:440): item=0 name="/home/agent/work" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:440): item=1 name=696E2032 inode=36 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.446:440): item=2 name="in3" inode=36 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.446:440): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.447:441): arch=c000003e syscall=82 success=yes exit=0 a0=7232dad19520 a1=7232dad195a0 a2=0 a3=3d811d38 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.447:441): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.447:441): item=0 name="/home/agent/work" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:441): item=1 name="/home/agent/work" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.447:441): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.447:442): arch=c000003e syscall=82 success=yes exit=0 a0=7232dad196a0 a1=7232dad19720 a2=7fff2a75fb60 a3=3d811d38 items=4 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.447:442): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.447:442): item=0 name="/home/agent/work" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:442): item=1 name="/home/agent/work" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:442): item=2 name="full" inode=25 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:442): item=3 name="moved" inode=25 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.447:442): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.447:443): arch=c000003e syscall=2 success=yes exit=5 a0=7232dad19720 a1=41 a2=1a4 a3=a42a40 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.447:443): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.447:443): item=0 name="moved/inner/" inode=26 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:443): item=1 name="moved/inner/f" inode=28 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.447:443): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.447:444): arch=c000003e syscall=82 success=yes exit=0 a0=7232dad198a0 a1=7232dad19920 a2=0 a3=7232dad0a570 items=8 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.447:444): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.447:444): item=0 name="/home/agent/work" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:444): item=1 name="/home/agent/work" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:444): item=2 name=(null) inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:444): item=3 name=(null) inode=25 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:444): item=4 name=(null) inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:444): item=5 name=(null) inode=24 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:444): item=6 name=(null) inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:444): item=7 name=(null) inode=25 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.447:444): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.447:445): arch=c000003e syscall=2 success=yes exit=5 a0=7232dad198a0 a1=41 a2=1a4 a3=7232db62f2a0 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.447:445): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.447:445): item=0 name="empty/inner/" inode=26 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:445): item=1 name="empty/inner/g" inode=24 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.447:445): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.447:446): arch=c000003e syscall=82 success=yes exit=0 a0=7232dac91e70 a1=7232dac91c30 a2=5707e3 a3=7232dad0a7f0 items=4 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.447:446): cwd="/home/agent/work/again/inner"
+type=PATH msg=audit(1798346425.447:446): item=0 name="/home/agent/work/" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:446): item=1 name="/home/agent/work/" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:446): item=2 name="/home/agent/work/empty" inode=25 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:446): item=3 name="/home/agent/work/again" inode=25 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.447:446): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.447:447): arch=c000003e syscall=2 success=yes exit=5 a0=7232dad19a20 a1=41 a2=1a4 a3=a42a40 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.447:447): cwd="/home/agent/work/again/inner"
+type=PATH msg=audit(1798346425.447:447): item=0 name="/home/agent/work/again/inner" inode=26 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:447): item=1 name="h" inode=32 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.447:447): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.447:448): arch=c000003e syscall=2 success=yes exit=5 a0=7232dad19aa0 a1=41 a2=1a4 a3=a42a40 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.447:448): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.447:448): item=0 name="a/" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:448): item=1 name="a/p" inode=35 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.447:448): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.447:449): arch=c000003e syscall=2 success=yes exit=5 a0=7232dad19aa0 a1=41 a2=1a4 a3=7fff2a75fcf8 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.447:449): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.447:449): item=0 name="b/" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:449): item=1 name="b/q" inode=38 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.447:449): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.447:450): arch=c000003e syscall=2 success=yes exit=5 a0=7232dad19b20 a1=41 a2=1a4 a3=a42a40 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.447:450): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.447:450): item=0 name="a/" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.447:450): item=1 name="a/same" inode=39 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.447:450): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.448:451): arch=c000003e syscall=2 success=yes exit=5 a0=7232dad19b20 a1=41 a2=1a4 a3=7fff2a75fcf8 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.448:451): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.448:451): item=0 name="b/" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:451): item=1 name="b/same" inode=40 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.448:451): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.448:452): arch=c000003e syscall=316 success=yes exit=0 a0=3 a1=7232dad19ca0 a2=4 a3=7232dad19da0 items=6 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.448:452): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.448:452): item=0 name="/home/agent/work" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:452): item=1 name="/home/agent/work" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:452): item=2 name="p" inode=35 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:452): item=3 name="q" inode=38 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:452): item=4 name="q" inode=35 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:452): item=5 name="p" inode=38 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.448:452): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.448:453): arch=c000003e syscall=316 success=yes exit=0 a0=3 a1=7232dad19e20 a2=4 a3=7232dad19f20 items=4 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.448:453): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.448:453): item=0 name="/home/agent/work" inode=18 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:453): item=1 name="/home/agent/work" inode=17 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:453): item=2 name="same" inode=40 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:453): item=3 name="same" inode=40 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.448:453): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.448:454): arch=c000003e syscall=316 success=yes exit=0 a0=ffffff9c a1=7232dad19ea0 a2=ffffff9c a3=7232dad19fa0 items=6 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.448:454): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.448:454): item=0 name="/home/agent/work" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:454): item=1 name="/home/agent/work" inode=16 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:454): item=2 name="again" inode=25 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:454): item=3 name="other" inode=23 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:454): item=4 name="other" inode=25 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:454): item=5 name="again" inode=23 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.448:454): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.448:455): arch=c000003e syscall=2 success=yes exit=5 a0=7232dad19ea0 a1=41 a2=1a4 a3=a42a40 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.448:455): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.448:455): item=0 name="other/inner/" inode=26 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:455): item=1 name="other/inner/i" inode=41 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.448:455): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.448:456): arch=c000003e syscall=316 success=yes exit=0 a0=ffffff9c a1=7232dad19f20 a2=ffffff9c a3=7232dad1a020 items=4 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.448:456): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.448:456): item=0 name="rite/" inode=21 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:456): item=1 name="left/" inode=19 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:456): item=2 name="left/x" inode=22 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=DELETE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:456): item=3 name="rite/x" inode=22 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.448:456): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.448:457): arch=c000003e syscall=2 success=yes exit=5 a0=7232dad19ea0 a1=41 a2=1a4 a3=7fff2a75fcf8 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.448:457): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.448:457): item=0 name="left/x/" inode=22 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:457): item=1 name="left/x/j" inode=42 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.448:457): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.448:458): arch=c000003e syscall=2 success=yes exit=5 a0=7232dad19ea0 a1=41 a2=1a4 a3=7fff2a75fcf8 items=2 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-file"
+type=CWD msg=audit(1798346425.448:458): cwd="/home/agent/work"
+type=PATH msg=audit(1798346425.448:458): item=0 name="rite/x/" inode=20 dev=07:00 mode=040755 ouid=6100 ogid=6100 rdev=00:00 nametype=PARENT cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PATH msg=audit(1798346425.448:458): item=1 name="rite/x/k" inode=43 dev=07:00 mode=0100644 ouid=6100 ogid=6100 rdev=00:00 nametype=CREATE cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1798346425.448:458): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SYSCALL msg=audit(1798346425.448:459): arch=c000003e syscall=231 a0=0 a1=ffffffffffffff78 a2=e7 a3=7232db4132d0 items=0 ppid=1 pid=1992 auid=4294967295 uid=6100 gid=6100 euid=6100 suid=6100 fsuid=6100 egid=6100 sgid=6100 fsgid=6100 tty=(none) ses=4294967295 comm="python3" exe="/usr/bin/python3.12" subj=unconfined key="es-proc"
+type=PROCTITLE msg=audit(1798346425.448:459): proctitle=2F7573722F62696E2F707974686F6E33002D494253002F6F70742F636170747572652F636170747572652E7079006167656E740072656E616D6573
+type=SERVICE_STOP msg=audit(1798346425.462:460): pid=1 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='unit=eval-agent comm="systemd" exe="/usr/lib/systemd/systemd" hostname=? addr=? terminal=? res=success'
+type=USER msg=audit(1798346425.465:461): pid=1997 uid=0 auid=4294967295 ses=4294967295 subj=unconfined msg='text=eval-sandbox end 20260101t000000z-0002 exe="/usr/sbin/auditctl" hostname=? addr=? terminal=? res=success'
