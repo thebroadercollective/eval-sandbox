@@ -138,8 +138,9 @@ recording with 26 wrong paths and about 8 % unknown ones is lost.
 - A record can come late by any amount. The longest seen was 11.5 s, under load.
 - In simulations with 34 million paths, also with threads and starved processes, none was wrong. Unknown were 7 % if processes rename and remove each other's directories all the time, 40 % if threads do.
 - In twelve recordings of ordinary agents 1 of 166,000 paths is unknown.
-- On the VM itself, with the new index: three runs, one of them next to 64 busy programs, gave 0 wrong and 0 unknown paths among 535,136 events each. Records came up to 1.0 s late. The run ended 52 to 64 s after the
-  agent did, and hostlog needed 442 MiB at most.
+- On the VM itself, with the new index, four runs of 535,136 events each had 0 wrong paths. Three of them, one next to 64 busy programs, had no unknown path either; records came up to 1.0 s late, and the run ended 52 to
+  64 s after the agent did. In the fourth the 64 programs had 100 times the agent's weight, so that `churn` took 15 minutes: records came up to 4.9 s late, and 5 paths are unknown. All runs are `complete`, and hostlog
+  needed 442 MiB at most.
 
 ## SSH safety trial (finished code, 2026-12-27)
 

@@ -29,7 +29,7 @@ Results on the VM, all from 2026-12-27 (`plan/spike-results.md` has the details)
 | SSH trial (`tests/vm/sshguard.py`) | passed, 24 checks |
 | Network, registries, gateway under load | passed, 33 live tests |
 | Runs, attacks from inside, failures of each component | passed, no attack succeeded |
-| Load test of file logging (`churn`) with the new directory index | passed three times, once next to 64 busy programs: 0 wrong and 0 unknown paths among 535,000 events each time |
+| Load test of file logging (`churn`) with the new directory index | passed four times, twice next to 64 busy programs: 0 wrong and at most 5 unknown paths among 535,000 events |
 | Real fake-site containers | passed, 36 tests |
 | Acceptance by a new owner, with a real model, a real site and agents that we did not write | passed |
 
@@ -42,10 +42,10 @@ No serious one is known. To be shown on the VM:
 
 ### Still to do
 
-1. **Proxies on the VM:** the network tests with the new code, and a site that resets a connection at once.
-2. **Last adversarial review of the logging side:** `hostlog/`, `supervisor.py`, `toolmatch.py`, `sessions.py`. Fix what it finds.
+1. **Proxies on the VM** (in progress): the network tests with the new code, new tests for what only Linux can show, 200 DNS lookups per second for a minute next to model requests, and the site tests.
+2. **Last adversarial review of the logging side** (in progress): `hostlog/`, `supervisor.py`, `toolmatch.py`, `sessions.py`. Fix what it finds.
 3. **One complete pass on the VM with the final commit:** `tests/vm/installer.py --fresh --downloads`, `tests/e2e/run.py --fresh --tools --internet --real-llm URL`, and the site tests with real containers. In addition:
-   200 DNS lookups per second for a minute must not block the model gateway; an agent that ends with status 7 and `harness_sha256` are right in `summary.json`.
+   an agent that ends with status 7 and `harness_sha256` are right in `summary.json`.
 4. **Repeat the acceptance briefly** with Claude Code and the final code.
 5. **Close the documentation:** this page, `plan/spike-results.md`, a last search for private details, also in the history. Then merge into `main` and push again, and report to the owner.
 
