@@ -168,6 +168,10 @@ with these decisions:
   `supervisor_error`, `dns_dropped_unknown`, `unexpected_file:<path>`; new `ended_by` values `output_failed` and `supervisor_error`. `constants.VERSION` equals pyproject.toml.
 - **For I8:** call `supervisor.recover()` while holding `system.lock()`, and only after refusing if a run is active.
 - **`verify`** also opens every configured site (R4 to R6). A site that does not answer fails the check with a message of its own.
+  The README must say what a pass means: the site's name, address, routing and connections are logged. HTTP requests, bodies and TLS are not covered by `verify`, because it sends
+  the site nothing; the end-to-end tests cover them.
+- **The one exception to "no public addresses":** `verify` tries 1.1.1.1 and its IPv6 counterpart from inside the sandbox, because only an address that would answer proves that the
+  internet is blocked. Unit tests never do.
 - **Real downloads:** the owner allows a few small packages from PyPI and npm, on the test VM and through the registry proxy only. Commits go to the local branch `build`; nothing is pushed.
 
 ## Style
