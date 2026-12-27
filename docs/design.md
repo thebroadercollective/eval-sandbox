@@ -468,6 +468,8 @@ chain, the agent unit's properties together, gap-free audit serials, and accepta
 13. A package that npm 6 or pnpm moves into `node_modules` as a whole directory gives no `package.installed` event. The command and the files are logged.
 14. A tool call can be matched to the wrong program in one rare pattern: a line that names a program without starting it, directly after a line that starts
     the same program without naming it.
+15. An agent that looks for a proxy can find one: by the sandbox's own CA, by mitmproxy's TLS and HTTP/2 habits, and by the refusals of the registry proxy,
+    which give their reason. Error pages name neither mitmproxy nor a private address.
 
 ## 14. Review outcome
 

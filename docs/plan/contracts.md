@@ -160,6 +160,7 @@ with these decisions:
 
 - **Proxy, as built:** an unfinished request line over 8,192 bytes waits instead of being refused; first bytes 14 to 17 (hex) followed by a byte below 10 go to the TLS layer; more
   request lines than the four rules name go to the HTTP layer. HTTP/2 without TLS stays raw TCP. Error pages show the agent neither a backend address nor mitmproxy.
+  All changes to mitmproxy's engine are in `proxy/engine.py`; its test fails if an upgrade moves what they replace.
 - **Tests never contact public addresses.** Use the documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) or loopback. Where an address must count as public, the test
   must not be able to connect to it. This holds for N7 and T11 too.
 
