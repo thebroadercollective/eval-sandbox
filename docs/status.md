@@ -39,8 +39,8 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 
 ### Needed from the owner
 
-- An isolated Proxmox bridge and one fake-site container (`proxmox/README.md`, sections 1 and 3). Later a second network card for the VM (section 2). A snapshot restores the VM's hardware too: roll back to the clean
-  snapshot first, then add the card, then take a new clean snapshot.
+Nothing at the moment. If `proxmox/create-site.sh`, `proxmox/siteserver.py` or `tests/proxmox/eval-site` change, the owner has to install them on the Proxmox host again, because they run as root there. A snapshot
+restores the test VM's hardware too, so its second network card has to be added again after a rollback (`eval-site card`).
 
 ## Decisions of the owner
 
