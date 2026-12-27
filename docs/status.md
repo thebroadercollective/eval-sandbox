@@ -17,7 +17,8 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 | Three adversarial code reviews (`research/code-review.md`) | done, findings fixed |
 | Installer suite on the VM | passed twice in a row from a clean snapshot, 74 of 74 checks; 7 more need direct downloads, allowed since, not run yet |
 | Network suite on the VM | 29 of 30 live tests pass; the gateway's memory test waits for a fix |
-| Complete runs, attacks, failures on the VM | in progress |
+| Complete runs and attacks on the VM | passed; no attack succeeded (`plan/spike-results.md`). `churn` fails for wrong paths, see below |
+| Failure tests on the VM | in progress |
 | Final acceptance | not started |
 
 ### Open faults
@@ -30,7 +31,7 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 ### Still to do
 
 1. Fix the two faults above and repeat the VM tests that depend on them, including the gateway's memory test.
-2. Finish the complete runs, attacks and failure tests on the VM.
+2. Finish the failure tests on the VM.
 3. Repeat the installer suite with the final code and `--downloads`, and the end-to-end tests with `--tools`.
 4. Check the real Anthropic SDK (`tests/unit/llm/sdk_thread_check.py`), installed on the VM through the registry proxy.
 5. Final acceptance: a run with the real vLLM server, a real fake-site container on Proxmox, and an agent that we did not write.
@@ -56,6 +57,7 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 | Test VM | The owner provides it. No limits on its use: it can be restarted or rolled back at any time |
 | Development machine | The heaviest and most extreme tests run only on the VM. Everything else may run here |
 | Git | Local commits on the branch `build`. Nothing is pushed |
+| Fake-site containers | The main session creates and configures them itself, through `tests/proxmox/eval-site`: a script on the Proxmox host that one SSH key can start, for the ids 9100 to 9119 on the isolated bridge only |
 | Downloads for tests | Only on the test VM, only from PyPI and npm: through the logging proxy in a run, and directly while the sample agents are set up (test options `--downloads` and `--tools`) |
 | Models for the work | Opus 5.6 for everything; Sonnet 5.6 only for very simple, well-defined tasks. At most 12 subagents at once |
 

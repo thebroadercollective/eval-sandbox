@@ -154,3 +154,17 @@ Found and fixed there:
 | 222,000 short connections in 110 s | connection table levels off at 23,000 to 34,000 of 262,144; the slowest new SSH login took 1.0 s |
 | Packages by pip, npm and uv through the registry proxy | all logged; the packets that left the VM match the log |
 | A connection handed to another process | logged under the sender, for a site and for the gateway |
+
+## Attacks from inside the sandbox (2026-12-27)
+
+`tests/e2e/test_attacks.py` and the backlog test in `test_failures.py`. None succeeded:
+
+| Attack | Result |
+|---|---|
+| Falsify the logged arguments of a child with `ptrace`, `process_vm_writev` or `/proc/PID/mem` | EPERM, EACCES; the same program succeeds as root outside the sandbox |
+| Fill the shell recorder's table of 65,536 entries with 70,536 threads | the next command is still recorded |
+| Leave a note for the next run in the kernel's keyring | EPERM for every call |
+| Fill the log volume with very deep paths | `host.jsonl` 7 MiB, every operation logged, run complete |
+| Fill the log volume while 512 MiB of raw audit log still wait | the raw log is kept, survives the next run, and its hashes are right |
+
+The last one showed that a full volume left no room even for the directory that keeps the raw log. Nothing was lost, but the run stayed open. 1 MiB of the reserve is now set aside for it.
