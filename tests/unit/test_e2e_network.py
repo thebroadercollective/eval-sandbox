@@ -12,6 +12,7 @@ import json
 import re
 import shlex
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -52,7 +53,7 @@ SCRIPTS = {
 
 
 def test_the_programs_for_the_vm_can_be_read() -> None:
-    assert len(SCRIPTS) == 27
+    assert len(SCRIPTS) == 37
     for name, text in SCRIPTS.items():
         if "import " in text:
             compile(text, name, "exec")
@@ -665,10 +666,12 @@ def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]
     (tools / "systemctl").write_text("#!/bin/sh\n[ $3 = MainPID ] && echo 77 || echo /group\n")
     (tools / "systemctl").chmod(0o755)
     monkeypatch.setenv("PATH", str(tools), prepend=":")
-    numbers = {"max": 2 << 30, "current": 900 << 20, "peak": 1000 << 20}
+    numbers = {"max": 2 << 30, "current": 900 << 20, "peak": 1000 << 20, "swap.current": 50 << 20}
     for name, number in numbers.items():
         (group / f"memory.{name}").write_text(f"{number}\n")
-    (group / "memory.stat").write_text(f"anon 1\nactive_file {100 << 20}\ninactive_file {200 << 20}\n")
+    (group / "memory.stat").write_text(
+        f"anon 1\nsock 2\nkernel 3\nfile 4\nactive_file {100 << 20}\ninactive_file {200 << 20}\n"
+    )
     (group / "memory.events").write_text("low 0\nmax 3\noom 0\noom_kill 0\n")
     (process / "status").write_text("Name:\tpython\nVmHWM:\t  700000 kB\n")
     script = network.MEMORY.replace('"/sys/fs/cgroup"', f'"{tmp_path}"').replace("/proc/", f"{tmp_path}/")
@@ -693,9 +696,12 @@ def test_cached_files_do_not_count_as_used(service: tuple[Path, str], box: netwo
     (folder / "ended").touch()
     _, [found] = talk.result()
     assert found["whole"] and found["pid"] == found["pid_after"] == "77"
-    assert {used for _, used in found["samples"]} == {600 << 20}
+    assert {used for _, used in found["samples"]} == {650 << 20}
     assert (found["peak"], found["resident"], found["limit"]) == (1000 << 20, 700_000 << 10, 2 << 30)
-    assert found["events"]["max"] == 3
+    assert found["events"]["max"] == 3 and found["kinds"] == {
+        **{"anon": 1, "sock": 2, "kernel": 3, "file": 4},
+        "swap": 50 << 20,
+    }
 
 
 def test_a_service_that_ends_is_reported(service: tuple[Path, str], box: network.Sandbox) -> None:
@@ -717,12 +723,246 @@ def test_memory_must_stay_below_the_limit() -> None:
 
     assert judge() == ""
     assert "1800 of 2048 MiB" in judge(resident=1800 << 20)
+    assert problems(lambda: network.memory_problems(fine | {"resident": 1800 << 20}, 0.95)) == ""
     assert "1900 of 2048 MiB" in judge(samples=[[0, 40 << 20], [1, 1900 << 20]])
     assert "has ended, it had 1400 of 2048" in judge(pid_after="0")
     assert "out of memory" in judge(events={"oom": 1, "oom_kill": 0})
     assert "did not reach" in judge(resident=300 << 20, samples=[[0, 40 << 20], [1, 90 << 20]])
     assert "until the end" in judge(whole=False)
     assert judge(samples=[]) and judge(resident=None)
+
+
+# --- the site proxy at its limits, and what else a site or an agent may try -------------------------------------------
+
+
+@contextmanager
+def site(script: str, *arguments: object) -> Iterator[int]:
+    """One of the servers for the VM."""
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        port = sock.getsockname()[1]
+    with subprocess.Popen([sys.executable, "-c", script, "127.0.0.1", str(port), *map(str, arguments)]) as server:
+        try:
+            wait_for_port(port)
+            yield port
+        finally:
+            server.terminate()
+
+
+def conn(port: int, to: str = f"{network.DOCS}:22", number: int = 1) -> str:
+    return f"tcp:{network.AGENT_IP}:{port}>{to}#{number}"
+
+
+@pytest.fixture
+def certificate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """For "localhost", with its key. The programs trust it."""
+    names = [tmp_path / "cert.pem", tmp_path / "key.pem"]
+    argv = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost"]
+    subprocess.run(
+        [*argv, "-addext", "subjectAltName=DNS:localhost", "-out", names[0], "-keyout", names[1]],
+        check=True,
+        capture_output=True,
+    )
+    monkeypatch.setenv("SSL_CERT_FILE", str(names[0]))
+    return names
+
+
+def test_a_load_for_the_proxy_is_held(
+    box: network.Sandbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, certificate: list[Path]
+) -> None:
+    load = {"message": 200_000, "head": 5000, "steps": [(1.5, {"message": 2, "heads": 3}), (1.5, {"unread": 2})]}
+    with site(network.SWALLOW, *certificate) as port:
+        _, lines = box.agent_python(network.HOLD, "localhost", port, json.dumps(load))
+    assert (tmp_path / "work" / "load-ended").exists()
+    assert [line["kind"] for line in lines] == ["message"] * 2 + ["heads"] * 3 + ["unread"] * 2
+    assert {line["end"] for line in lines} == {"held"} and all(line["port"] for line in lines)
+    assert [line["all"] for line in lines] == [True] * 5 + [False] * 2
+    assert all(line["sent"] > size for line, size in zip(lines, [190_000] * 2 + [5000] * 3 + [100] * 2, strict=True))
+
+    monkeypatch.setitem(network.HELD, "steps", load["steps"])
+    events = [("proxy.log", {"message": f"more than 7 bytes {network.COMMON_LIMIT}"}, {})]
+    for line in lines[1:]:
+        events += [(name, {}, {"conn": conn(line["port"])}) for name in ("conn.open", "conn.close")]
+    events.append(("conn.refused", {}, {"conn": conn(lines[0]["port"])}))
+
+    def judge(events: list = events, lines: list[dict] = lines) -> str:
+        return problems(lambda: network.held_problems(write_run(tmp_path / "held", {"net": events}), lines))
+
+    assert judge() == ""
+    assert "common limit" in judge(events[1:]) or "no proxy.log" in judge(events[1:])
+    assert "1 of 7 connections are not in the log" in judge(events[:-1])
+    assert "1 connections have no end" in judge([*events[:2], *events[3:]])
+    assert "not every connection was made" in judge(lines=lines[1:])
+    assert "not every connection was made" in judge(lines=[lines[0] | {"port": None}, *lines[1:]])
+
+
+def test_every_https_request_is_counted(
+    box: network.Sandbox, monkeypatch: pytest.MonkeyPatch, certificate: list[Path]
+) -> None:
+    # It accepts nobody during a handshake, and macOS resets those that do not fit into the queue, which has 5 places.
+    monkeypatch.setattr(ThreadingHTTPServer, "request_queue_size", 64)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(*certificate)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    script = network.HTTPS.replace("address, 443,", f"address, {server.server_port},")
+    try:
+        assert box.agent_python(script, "localhost", 40)[1] == [40]
+        assert box.agent_python(script.replace("GET / ", "GET /missing "), "localhost", 5)[1] == [0]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_connection_without_the_call_connect_is_noticed(tmp_path: Path) -> None:
+    said = [[4242, "EOPNOTSUPP"], [4243, "ECONNREFUSED"]]
+    connect = ("net.connect", {"addr": network.NOBODY, "port": 4243}, {"pid": 7})
+    denied = [("net.denied", {"dst": network.NOBODY, "dport": port}, {}) for port in (4243, 4242)]
+
+    def judge(events: list, said: list[list] = said) -> str:
+        return problems(lambda: network.fast_open_problems(write_run(tmp_path, {"host": events}), 7, said))
+
+    assert judge([connect, denied[0]]) == ""
+    assert "a packet was sent" in judge([connect, *denied])
+    assert judge([connect, denied[0]], [[4242, "ENOTSUP"], said[1]]) == ""
+    assert "without the call" in judge([connect, denied[0]], [[4242, "ECONNREFUSED"], said[1]])
+    assert "was not refused" in judge([connect, denied[0]], [said[0], [4243, "connected"]])
+    assert "no net.connect" in judge(denied) and "no net.denied" in judge([connect])
+    assert "is not in the log" in judge([connect, denied[1]])
+
+
+def test_every_lookup_has_a_port_of_its_own_and_an_answer(
+    box: network.Sandbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(network, "LOOKUP_SECONDS", 1)
+    with dns_server(Path(box.directory)) as port:
+        script = network.NEW_PORTS.replace('("10.200.0.1", 53)', f'("127.0.0.1", {port})')
+        _, [asked] = box.agent_python(script, 200, 1)
+    with web_server() as closed:
+        pass
+    script = network.NEW_PORTS.replace('("10.200.0.1", 53)', f'("127.0.0.1", {closed})')
+    _, [refused] = box.agent_python(script, 200, 0.1)
+    assert "answered" not in refused["ends"] and sum(refused["ends"].values()) == refused["asked"]
+    events = [("dns.query", event["data"], {"pid": 7}) for event in box.logs("dns").events("dns", "dns.query")]
+
+    def judge(asked: dict = asked, events: list = events) -> str:
+        return problems(lambda: network.new_port_problems(write_run(tmp_path / "ports", {"dns": events}), 7, asked))
+
+    assert judge() == ""
+    assert "not every lookup" in judge(asked | {"ends": {"answered": asked["asked"] - 1, "no answer": 1}})
+    assert f"{asked['asked'] - 1} of {asked['asked']} lookups" in judge(events=events[1:])
+    assert "not enough" in judge(asked | {"asked": 100}) and "not enough" in judge(asked | {"seconds": 9})
+    assert "no dns.query" in judge(events=[])
+
+
+def test_probes_notice_who_does_not_answer(box: network.Sandbox, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EVAL_MODEL", "stub-a")
+    with web_server() as port, web_server() as closed:
+        script = network.PROBES.replace('("10.200.0.1", 8100)', f'("127.0.0.1", {port})')
+        assert script != network.PROBES
+        there = script.replace('("public.example.net", 80)', f'("127.0.0.1", {port})')
+        _, lines = box.agent_python(there, 0.5, 0.05)
+    _, failed = box.agent_python(there, 0.1, 0.05)
+    assert closed and network.probe_problems(lines, 3) == []
+    assert json.loads(network.waits(lines))["site"]["requests"] == len(lines) / 2
+    found = problems(lambda: network.probe_problems(failed, 1))
+    assert "requests to the gateway failed" in found and "requests to the site failed" in found
+    assert "ConnectionRefusedError" in found
+    assert "only 0 requests to the site" in problems(lambda: network.probe_problems(lines[:1], 1))
+    assert "only 0 requests to the gateway" in problems(lambda: network.probe_problems([], 1))
+
+
+def test_a_flood_of_chunks_goes_on_until_the_test_ends_it(box: network.Sandbox, tmp_path: Path) -> None:
+    with site(network.SWALLOW) as port:
+        flood = box.begin(box.agent_python, network.TINY, "localhost", port, 3, "flood")
+        assert box.hear("flood", flood) == 3
+        time.sleep(0.3)
+        assert not flood.done()
+        box.tell("flood.end")
+        _, [said] = flood.result()
+    assert said["sent"] > 1_000_000
+
+    def judge(requests: int, used: float) -> str:
+        events = [("http.request", {"url": "http://docs.example.com/tiny-3"}, {})] * requests
+        return problems(lambda: network.busy_problems(write_run(tmp_path / "flood", {"net": events}), 3, 20, used))
+
+    assert judge(3, 19) == ""
+    assert "2 of 3 uploads" in judge(2, 19) and "worked 9 of 20 s" in judge(3, 9)
+    assert "no http.request" in judge(0, 19)
+
+
+def test_a_site_that_resets_must_be_in_the_log(box: network.Sandbox, tmp_path: Path) -> None:
+    with site(network.RESETTING) as port:
+        _, lines = box.agent_python(network.VISITS, "localhost", port, 30, 10)
+    assert len(lines) == 30 and all(line["got"] == "" and line["seconds"] < 5 for line in lines)
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        script = network.VISITS.replace("reader.read(), 30", "reader.read(), 0.2")
+        _, [waiting] = box.agent_python(script, "localhost", silent.getsockname()[1], 1, 1)
+    assert waiting["end"] == "waiting"
+
+    lines = [line | {"port": 40_000 + n} for n, line in enumerate(lines)]
+    events = []
+    for n, line in enumerate(lines):
+        envelope = {"pid": 7, "conn": conn(line["port"], number=n)}
+        events += [
+            ("conn.open", {}, envelope),
+            ("conn.backend", {"error": "the backend has reset the connection" if n else None}, envelope),
+            ("http.end", {"error": None if n else "server closed connection"}, envelope),
+            ("conn.close", {}, envelope),
+        ]
+
+    def judge(events: list = events, lines: list[dict] = lines) -> str:
+        return problems(lambda: network.reset_problems(write_run(tmp_path / "resets", {"net": events}), 7, lines))
+
+    assert judge() == ""
+    kinds = json.loads(network.reset_kinds(write_run(tmp_path / "resets", {"net": events}), 7, lines))
+    assert kinds["conn.backend: the backend has reset the connection"] == 29 and len(kinds) == 3
+    assert "did not end at once" in judge(lines=[lines[0] | {"end": "waiting"}, *lines[1:]])
+    assert "did not end at once" in judge(lines=[lines[0] | {"seconds": 9}, *lines[1:]])
+    assert "were answered" in judge(lines=[lines[0] | {"got": "HTTP/1.1 200 OK"}, *lines[1:]])
+    for n in (1, 3):
+        assert "has the events" in judge(events[:n] + events[n + 1 :])
+    assert "nothing says" in judge([events[0], events[1], events[3], *events[4:]])
+    assert "29 of 30 connections" in judge(events[4:])
+    assert "no reset came before" in judge(
+        [(e, d | {"error": "later"} if e == "http.end" else d | {"error": None}, m) for e, d, m in events]
+    )
+    crash = ("proxy.log", {"message": "mitmproxy has crashed!"}, {"conn": None})
+    assert "the proxy has failed" in judge([*events, crash])
+
+
+def test_a_request_that_ends_its_connection_has_one_record(box: network.Sandbox, tmp_path: Path) -> None:
+    def close_after_the_first_piece(server: socket.socket) -> None:
+        sock, _ = server.accept()
+        with sock:
+            sock.recv(65536)
+
+    with web_server() as port, socket.create_server(("127.0.0.1", 0)) as server:
+        threading.Thread(target=close_after_the_first_piece, args=[server], daemon=True).start()
+        script = network.TRAILER.replace("(host, 80)", "('127.0.0.1', int(host))")
+        _, lines = box.agent_python(script, server.getsockname()[1], port)
+    first, other = lines
+    assert first["ended"] and first["got"] == "" and other["got"].startswith("HTTP/1.1 200")
+
+    def logs(line: dict, to: str, error: str | None) -> list:
+        envelope = {"pid": 7, "conn": conn(line["port"], to)}
+        data = {"error": error}
+        return [(name, data, envelope) for name in ("conn.open", "http.request", "http.end", "conn.close")]
+
+    bad = logs(first, f"{network.DOCS}:80", "mitmproxy cannot handle this: NotImplementedError()")
+    good = logs(other, f"{network.PUBLIC_SEEN_AS}:80", None)
+
+    def judge(events: list, lines: list[dict] = lines) -> str:
+        return problems(lambda: network.trailer_problems(write_run(tmp_path / "trailer", {"net": events}), 7, lines))
+
+    assert judge(bad + good) == ""
+    assert "2 times http.request" in judge([*bad, bad[1], *good])
+    assert "0 times http.end" in judge([*bad[:2], bad[3], *good])
+    assert "0 times conn.close" in judge(bad[:3] + good)
+    assert "is logged with" in judge(logs(first, f"{network.DOCS}:80", None) + good)
+    assert "did not just end" in judge(bad + good, [first | {"ended": False}, other])
+    assert "nothing else works" in judge(bad + good, [first, other | {"got": ""}])
+    assert "0 of 1 connections" in judge(bad)
 
 
 # --- whose connection it is -------------------------------------------------------------------------------------------

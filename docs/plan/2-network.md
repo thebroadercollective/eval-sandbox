@@ -589,12 +589,12 @@ being decided, it handles everything it has received so far again with each new 
 that never happened, and filled the memory and the disk.
 
 **Memory.** The unit has 2 GB. Measured on the VM with 1,000 connections of the worst kinds at once (both sides send and nobody reads; heads of 250 kB in both
-directions, with TLS; unfinished WebSocket messages of 15 MB), some of them closed and opened again: 1.3 to 1.55 GiB, of which 420 MiB are the kernel's socket buffers. `MAX_HELD` counts
+directions, with TLS; unfinished WebSocket messages of 15 MB), some of them closed and opened again: 1.25 to 1.5 GiB, of which up to 420 MiB are the kernel's socket buffers. `MAX_HELD` counts
 neither those nor what a new connection needs at its beginning, so a lower limit would save hardly anything. Without a limit for all together, 46 unfinished messages
 reached 2 GiB. The same class `Budget` limits the gateway.
 
 What an ended connection has held must also go. Its objects refer to each other, and Python looks for such cycles by the number of objects, not by their size. 38 connections with
-15 MB each, again and again, reached 2 GiB within 35 s. So after every 64 MB that ended connections have held, we make Python look (`_Garbage`). That takes 10 to 60 ms, and 0.3 s with
+15 MB each, again and again, reached 2 GiB within 35 s, which ended the run if the VM had no swap. So after every 64 MB that ended connections have held, we make Python look (`_Garbage`). That takes 10 to 60 ms, and 0.3 s with
 1,000 connections.
 
 **One connection must not hold up the others.** mitmproxy handles everything from one read without a pause, and piece by
@@ -608,8 +608,8 @@ piece: 88 kB/s of chunks of one byte delayed everybody else by 30 s. Therefore:
 - The time limits for connecting and for TLS handshakes count only while the process was not held up (`Deadline`), so
   the log does not blame a site for a delay of our own.
 
-With 200 connections that all send such data at full speed, another request took 1.6 s at most on the development
-machine; with one of them, 0.4 s.
+On the VM, another request took 0.2 s (median) and 0.26 s (longest) next to one connection that sends such data at full
+speed, and 0.2 s and 2.5 s next to 200 of them.
 
 **Both sides send at once.** mitmproxy reads on from one side only when *both* have taken what was sent to them. If a
 site takes no more until it has got rid of its own data, both wait forever. We wait only for the other side.

@@ -27,10 +27,10 @@ Results on the VM, all from 2026-12-27 (`plan/spike-results.md` has the details)
 |---|---|
 | Installer (`tests/vm/installer.py`), also with sample agents that download packages | passed |
 | SSH trial (`tests/vm/sshguard.py`) | passed, 24 checks |
-| Network, registries, gateway under load | passed, 33 live tests |
+| Network, registries, gateway under load | passed, 40 live tests, with the proxy fixes of the last review |
 | Runs, attacks from inside, failures of each component | passed, no attack succeeded |
 | Load test of file logging (`churn`) with the new directory index | passed four times, twice next to 64 busy programs: 0 wrong and at most 5 unknown paths among 535,000 events |
-| Real fake-site containers | passed, 36 tests |
+| Real fake-site containers | passed, 36 tests, with the same code |
 | Acceptance by a new owner, with a real model, a real site and agents that we did not write | passed |
 
 ### Open faults
@@ -40,12 +40,11 @@ Results on the VM, all from 2026-12-27 (`plan/spike-results.md` has the details)
 
 To be shown on the VM:
 
-- **Proxies (R6, R10).** The last review found that one connection could fill the log with requests that never happened, hold up all others, or use up the memory. Fixed, and the reviewer's attacks fail now, but only
-  on the development machine so far. A site that resets a connection right after accepting it behaves differently on Linux. (`proxy/engine.py`, `proxy/addon.py`, `budget.py`)
+- the fixes of the last review of the logging side.
 
 ### Still to do
 
-1. **Proxies on the VM** (in progress): the network tests with the new code, new tests for what only Linux can show, 200 DNS lookups per second for a minute next to model requests, and the site tests.
+1. **Two proxy tests** fail now and then when the development machine is busy: find out whether the tests or the product are at fault (in progress).
 2. **Findings of the last review of the logging side** (in progress): fix them, repeat the reviewer's proofs, and run its `*_vm` scripts on the VM, because it could not try the kernel's part.
 3. **One complete pass on the VM with the final commit:** `tests/vm/installer.py --fresh --downloads`, `tests/e2e/run.py --fresh --tools --internet --real-llm URL`, and the site tests with real containers. In addition:
    an agent that ends with status 7 and `harness_sha256` are right in `summary.json`.

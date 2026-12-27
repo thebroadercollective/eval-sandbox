@@ -179,6 +179,19 @@ system's resolver, finds a site's name, and its queries are in the log.
 | The gateway at all its limits at once | peak 1,232 of 2,048 MiB, no request missing in the log |
 | New connections to the gateway at the same moment | 300 and 600: all served, the slowest after 0.3 and 0.6 s. 1,500: 1,024 served, 476 refused and logged |
 
+After the last review of the network side, with commit c7b750b: 40 live tests, `clients`, `registry` and the 36 tests with real containers pass. New there:
+
+| What | Result |
+|---|---|
+| A site that resets at once, 500 connections | all end within 0.18 s, the log has the reason |
+| 200 DNS lookups per second for 60 s | 11,999 of 11,999 answered; 272 model and site requests next to them all succeed, the slowest in 0.02 s |
+| A request with a chunked trailer, which made mitmproxy repeat itself | one `http.request`, one `http.end`, the connection is closed, the next request works |
+| The site proxy with 1,000 connections of the worst kinds | peak 1,332 of 2,048 MiB, run complete |
+| 1,500 ended HTTPS connections | 97 MiB at most, no growth |
+| Another request next to 1 and 200 connections that send chunks of one byte | 0.26 and 2.5 s at most, 0.2 s in the median |
+
+Two faults were found only here: the proxy kept every ended TLS connection until the end of the run, and it freed large unfinished messages too late, so that an agent could end its run within 35 seconds. Both are fixed.
+
 ## Attacks from inside the sandbox (2026-12-27)
 
 `tests/e2e/test_attacks.py` and the backlog test in `test_failures.py`. None succeeded:

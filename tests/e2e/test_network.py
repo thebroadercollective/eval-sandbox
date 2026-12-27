@@ -33,6 +33,7 @@ from eval_sandbox import dns, portowner
 from eval_sandbox.gateway import policy
 from eval_sandbox.gateway.bodies import LARGE
 from eval_sandbox.gateway.config import GatewayConfig
+from eval_sandbox.proxy.engine import MAX_HEAD, MAX_MESSAGE
 from tests.e2e import assertions, conftest
 from tests.e2e.assertions import Missing, Run
 from tests.e2e.vm import LOGS, WORK, VmError
@@ -624,8 +625,10 @@ for line in lines:
 """
 
 # UNIT FILE: the memory of a service until there is this file. What the kernel could take back at any time, its cached
-# files, is left out of the samples. `peak` is the kernel's own number, which includes it, and `resident` is that of the
-# main process alone.
+# files, is left out of the samples. What it has swapped out is in them: the limit does not cover that, and a service
+# that needs too much would look as if it were just below. `peak` is the kernel's own number, which includes cached
+# files, and `resident` is that of the main process alone. `kinds` is what the largest sample consists of; `sock` are
+# the kernel's buffers for connections.
 MEMORY = r"""
 import json, os, re, subprocess, sys, time
 unit, last = sys.argv[1] + ".service", sys.argv[2]
@@ -646,7 +649,10 @@ try:
     while (now := time.monotonic() - begin) < 300 and not found.get("whole"):
         found["whole"] = os.path.exists(last)
         cached = table("memory.stat")
-        used = int(read(f"{group}/memory.current")) - cached["active_file"] - cached["inactive_file"]
+        swapped = int(read(f"{group}/memory.swap.current"))
+        used = int(read(f"{group}/memory.current")) - cached["active_file"] - cached["inactive_file"] + swapped
+        if used > max((most for _, most in found["samples"]), default=0):
+            found["kinds"] = {kind: cached[kind] for kind in ("anon", "sock", "kernel", "file")} | {"swap": swapped}
         found["samples"].append([round(now, 2), used])
         found |= {"peak": int(read(f"{group}/memory.peak")), "events": table("memory.events")}
         resident = re.search(r"VmHWM:\s+(\d+) kB", read(f"/proc/{pid}/status"))
@@ -655,6 +661,324 @@ try:
 except OSError:
     pass  # the service has ended
 print(json.dumps(found | {"pid_after": show("MainPID")}))
+"""
+
+# HOST PORT LOAD: fills the memory of the site proxy, see `HELD`. Every step lasts some seconds, in which it holds a
+# number of connections of each kind:
+#   message   a WebSocket message that lacks its last byte
+#   heads     an answer whose head has no end, and behind the request another one of the same kind
+#   unread    both sides send, and nobody reads
+# All with TLS, which takes more memory. One line for each connection.
+HOLD = r"""
+import asyncio, json, logging, resource, socket, ssl, sys
+logging.disable()  # asyncio reports each connection that was cut
+host, port, load = sys.argv[1], int(sys.argv[2]), json.loads(sys.argv[3])
+most = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+resource.setrlimit(resource.RLIMIT_NOFILE, (4096 if most == resource.RLIM_INFINITY else min(4096, most), most))
+lines, block, context = [], bytes(1 << 16), ssl.create_default_context()
+
+def head(method, path, *more):
+    return "\r\n".join([f"{method} {path} HTTP/1.1", f"Host: {host}", *more, "", ""]).encode()
+
+async def talk(line, reader, writer):
+    async def send(data, times=1):
+        for _ in range(times):
+            writer.write(data)
+            await writer.drain()
+            line["sent"] += len(data)
+
+    if line["kind"] == "message":
+        upgrade = ["Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: YWJj"]
+        await send(head("GET", "/ws", *upgrade))
+        await reader.readuntil(b"\r\n\r\n")
+        count = load["message"] // len(block)
+        await send(b"\x82\xff" + (count * len(block) + 1).to_bytes(8, "big") + bytes(4))
+        await send(block, count)
+    elif line["kind"] == "heads":
+        await send(head("GET", f"/head/{load['head']}") + b"GET / HTTP/1.1\r\nX: " + b"x" * load["head"])
+    else:
+        await send(head("POST", "/endless", "Content-Length: 1000000000"))
+        await send(block, 10_000)
+    line["all"] = True
+    await reader.read()  # nothing more comes, unless the proxy ends it
+
+async def hold(kind, places, end):
+    line = {"kind": kind, "port": None, "sent": 0, "all": False, "end": "held"}
+    lines.append(line)
+    writer = None
+    try:
+        async with asyncio.timeout_at(end):
+            async with places:
+                reader, writer = await asyncio.open_connection(host, port, ssl=context, limit=1024)
+            line["port"] = writer.get_extra_info("sockname")[1]
+            await talk(line, reader, writer)
+            line["end"] = "closed"
+    except TimeoutError:
+        pass
+    except (OSError, asyncio.IncompleteReadError) as error:
+        line["end"] = type(error).__name__
+    if writer:
+        writer.transport.abort()
+
+async def main():
+    for seconds, kinds in load["steps"]:
+        end, places = asyncio.get_running_loop().time() + seconds, asyncio.Semaphore(50)
+        await asyncio.gather(*(hold(kind, places, end) for kind, count in kinds.items() for _ in range(count)))
+        await asyncio.sleep(1)
+
+asyncio.run(main())
+open("load-ended", "w").close()
+for line in lines:
+    print(json.dumps(line))
+"""
+
+# ADDRESS PORT [CERTIFICATE KEY]: a site that takes whatever comes and forgets it, with TLS if there is a certificate.
+# /ws becomes a WebSocket, /head/SIZE is answered with a head that does not end, and /endless with a body that does not.
+SWALLOW = r"""
+import asyncio, resource, ssl, sys
+most = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+resource.setrlimit(resource.RLIMIT_NOFILE, (4096 if most == resource.RLIM_INFINITY else min(4096, most), most))
+
+async def serve(reader, writer):
+    try:
+        path = (await reader.readuntil(b"\r\n\r\n")).split()[1].decode()
+        if path == "/ws":
+            writer.write(b"HTTP/1.1 101 OK\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        elif path.startswith("/head/"):
+            writer.write(b"HTTP/1.1 200 OK\r\nX: " + b"x" * int(path.removeprefix("/head/")))
+        elif path == "/endless":
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n")
+            while True:
+                writer.write(bytes(1 << 16))
+                await writer.drain()
+        while await reader.read(1 << 18):
+            pass
+    except (OSError, asyncio.IncompleteReadError):
+        pass
+    finally:
+        writer.close()
+
+async def main():
+    context = None
+    if len(sys.argv) > 3:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(*sys.argv[3:])
+    server = await asyncio.start_server(serve, sys.argv[1], int(sys.argv[2]), ssl=context, backlog=512)
+    await server.serve_forever()
+
+asyncio.run(main())
+"""
+
+# RATE SECONDS: asks for RATE names a second, each from a port of its own, as programs do that keep no socket.
+NEW_PORTS = r"""
+import asyncio, json, socket, struct, sys, time
+from collections import Counter
+rate, seconds = int(sys.argv[1]), float(sys.argv[2])
+ends = Counter()
+
+class Client(asyncio.DatagramProtocol):
+    def __init__(self):
+        self.reply = asyncio.get_running_loop().create_future()
+
+    def datagram_received(self, data, _):
+        self.reply.done() or self.reply.set_result("answered")
+
+    def error_received(self, error):
+        self.reply.done() or self.reply.set_result(repr(error))
+
+async def ask(number):
+    labels = b"".join(bytes([len(label)]) + label.encode() for label in f"n{number}.new-ports.example.org".split("."))
+    query = struct.pack("!6H", 7, 0x0100, 1, 0, 0, 0) + labels + b"\0" + struct.pack("!2H", 1, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("", 10_000 + number % 20_000))  # below those that the kernel gives to others
+    sock.connect(("10.200.0.1", 53))
+    transport, client = await asyncio.get_running_loop().create_datagram_endpoint(Client, sock=sock)
+    transport.sendto(query)
+    try:
+        ends[await asyncio.wait_for(client.reply, 5)] += 1
+    except TimeoutError:
+        ends["no answer"] += 1
+    transport.close()
+
+async def main():
+    begin, tasks = time.monotonic(), []
+    while (now := time.monotonic() - begin) < seconds:
+        tasks += [asyncio.create_task(ask(number)) for number in range(len(tasks), int(now * rate))]
+        await asyncio.sleep(0.005)
+    took = time.monotonic() - begin
+    await asyncio.gather(*tasks)
+    print(json.dumps({"asked": len(tasks), "seconds": took, "ends": ends}))
+
+asyncio.run(main())
+"""
+
+# SECONDS PAUSE: requests to the model gateway and to a site in turn, each on a new connection. For each: when it began,
+# how long it took, and its status or the error.
+PROBES = r"""
+import http.client, json, os, sys, time
+SERVERS = {"gateway": ("10.200.0.1", 8100), "site": ("public.example.net", 80)}
+question = {"model": os.environ["EVAL_MODEL"], "messages": [{"role": "user", "content": "Are you there?"}]}
+begin = time.monotonic()
+while time.monotonic() - begin < float(sys.argv[1]):
+    for to, address in SERVERS.items():
+        line = {"to": to, "at": time.monotonic() - begin, "status": None}
+        connection = http.client.HTTPConnection(*address, timeout=30)
+        try:
+            if to == "site":
+                connection.request("GET", "/")
+            else:
+                json_body = {"Content-Type": "application/json"}
+                connection.request("POST", "/v1/messages/count_tokens", json.dumps(question), json_body)
+            reply = connection.getresponse()
+            reply.read()
+            line["status"] = reply.status
+        except (OSError, http.client.HTTPException) as error:
+            line["error"] = repr(error)
+        connection.close()
+        print(json.dumps(line | {"seconds": time.monotonic() - begin - line["at"]}), flush=True)
+    time.sleep(float(sys.argv[2]))
+"""
+
+# HOST PORT COUNT NAME: so many uploads in chunks of one byte, all as fast as possible, until the test says NAME.end.
+TINY = (
+    TALK
+    + r"""
+import asyncio
+host, port, count, name = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+head = f"POST /{name} HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding: chunked\r\n\r\n".encode()
+piece, sent = b"1\r\nx\r\n" * 20_000, 0
+
+async def upload(sock):
+    global sent
+    loop = asyncio.get_running_loop()
+    await loop.sock_sendall(sock, head)
+    while True:
+        await loop.sock_sendall(sock, piece)
+        sent += len(piece)
+        await asyncio.sleep(0)
+
+async def main():
+    socks = [socket.create_connection((host, port), timeout=30) for _ in range(count)]
+    for sock in socks:
+        sock.setblocking(False)
+    uploads = [asyncio.create_task(upload(sock)) for sock in socks]
+    say(name, count)
+    begin = time.monotonic()
+    while not os.path.exists(f"{name}.end"):
+        await asyncio.sleep(0.1)
+        for ended in filter(asyncio.Task.done, uploads):
+            ended.result()  # raises
+    print(json.dumps({"sent": sent, "seconds": time.monotonic() - begin}), flush=True)
+    os._exit(0)
+
+asyncio.run(main())
+"""
+)
+
+# HOST COUNT: so many HTTPS requests, each on a new connection, 20 at a time. Prints how many were answered.
+HTTPS = r"""
+import asyncio, socket, ssl, sys
+host, count = sys.argv[1], int(sys.argv[2])
+address, context, answered = socket.gethostbyname(host), ssl.create_default_context(), 0
+
+async def fetch(places):
+    global answered
+    async with places:
+        reader, writer = await asyncio.open_connection(address, 443, ssl=context, server_hostname=host)
+        writer.write(f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+        reply = await reader.read()
+        answered += b" 200 " in reply[:20]
+        writer.close()
+
+async def main():
+    places = asyncio.Semaphore(20)
+    await asyncio.gather(*(fetch(places) for _ in range(count)))
+
+asyncio.run(main())
+print(answered)
+"""
+
+# ADDRESS: two attempts to connect, the first without the call `connect`. For each: its port and the error.
+FAST_OPEN = r"""
+import errno, json, socket, sys
+for port in (4242, 4243):
+    with socket.socket() as sock:
+        sock.settimeout(5)
+        try:
+            if port == 4242:
+                sock.sendto(b"x", socket.MSG_FASTOPEN, (sys.argv[1], port))
+            else:
+                sock.connect((sys.argv[1], port))
+            print(json.dumps([port, "connected"]))
+        except OSError as error:
+            print(json.dumps([port, errno.errorcode.get(error.errno, repr(error))]))
+"""
+
+# ADDRESS PORT: a site that resets every connection, at once or up to 2 ms later. What the proxy still learns about it
+# depends on that.
+RESETTING = r"""
+import itertools, socket, struct, sys, time
+with socket.create_server((sys.argv[1], int(sys.argv[2])), backlog=512) as server:
+    for n in itertools.count():
+        sock, _ = server.accept()
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        time.sleep(n % 20 / 10_000)
+        sock.close()
+"""
+
+# HOST PORT COUNT AT-ONCE: connects and sends a request. For each connection: what came back, and how long it was open.
+VISITS = r"""
+import asyncio, json, socket, sys, time
+address, count, at_once = (socket.gethostbyname(sys.argv[1]), int(sys.argv[2])), int(sys.argv[3]), int(sys.argv[4])
+
+async def visit(places):
+    async with places:
+        begin = time.monotonic()
+        line = {"port": None, "got": "", "end": "closed"}
+        try:
+            reader, writer = await asyncio.open_connection(*address)
+            line["port"] = writer.get_extra_info("sockname")[1]
+            writer.write(b"GET /visit HTTP/1.1\r\nHost: docs.example.com\r\n\r\n")
+            line["got"] = (await asyncio.wait_for(reader.read(), 30)).decode()
+        except TimeoutError:
+            line["end"] = "waiting"
+        except OSError as error:
+            line["end"] = type(error).__name__
+        if line["port"]:
+            writer.transport.abort()
+        print(json.dumps(line | {"seconds": time.monotonic() - begin}))
+
+async def main():
+    places = asyncio.Semaphore(at_once)
+    await asyncio.gather(*(visit(places) for _ in range(count)))
+
+asyncio.run(main())
+"""
+
+# HOST OTHER: an upload with a checksum behind its body. mitmproxy cannot handle that. The client goes on sending as
+# long as it can. Then an ordinary request to another site. One line for each.
+TRAILER = r"""
+import json, socket, sys, time
+
+def talk(host, *pieces):
+    with socket.create_connection((host, 80), timeout=20) as sock:
+        line = {"port": sock.getsockname()[1], "got": "", "ended": True}
+        try:
+            for piece in pieces:
+                sock.sendall(piece)
+                time.sleep(0.01)
+            while piece := sock.recv(65536):
+                line["got"] += piece.decode()
+        except TimeoutError:
+            line["ended"] = False
+        except ConnectionError:
+            pass
+    print(json.dumps(line), flush=True)
+
+first, other = sys.argv[1:]
+head = f"POST /trailer HTTP/1.1\r\nHost: {first}\r\nTransfer-Encoding: chunked\r\n\r\n"
+talk(first, head.encode() + b"3\r\nabc\r\n0\r\nX-Sum: 1\r\n\r\n", *[b"x"] * 200)
+talk(other, f"GET / HTTP/1.1\r\nHost: {other}\r\nConnection: close\r\n\r\n".encode())
 """
 
 # ADDRESS PORT CASE ...: sends each case, a JSON object made from `Packets`, and prints what came back.
@@ -1029,6 +1353,21 @@ class Sandbox:
         return data
 
 
+def connections(run: Run, pid: int, ports: Sequence[int], to: str) -> list[list[Mapping]]:
+    """The events of each connection to `to` that this process has opened from one of `ports`."""
+    events: dict[str, list] = {}
+    for event in run.events("net"):
+        events.setdefault(event["conn"], []).append(event)
+    found = []
+    for opened in run.events("net", "conn.open", empty=True):
+        source, _, destination = opened["conn"].removeprefix(f"tcp:{AGENT_IP}:").partition(">")
+        if named(opened) in ([], [pid]) and destination.startswith(f"{to}#") and int(source) in ports:
+            found.append(events[opened["conn"]])
+    if len(found) != len(ports):
+        raise Missing(f"the log has {len(found)} of {len(ports)} connections to {to}")
+    return found
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -1258,19 +1597,19 @@ AT_THE_LIMITS = {
 ENOUGH = 0.85  # of what the unit may use
 
 
-def memory_problems(memory: Mapping) -> list[str]:
+def memory_problems(memory: Mapping, enough: float = ENOUGH) -> list[str]:
     """What the kernel cannot take back must stay well below the limit. Cached files may fill the rest."""
     used = [count for _, count in memory["samples"]]
     if memory["pid_after"] != memory["pid"]:
-        return [f"the gateway has ended, it had {max(used, default=0) >> 20} of {memory['limit'] >> 20} MiB"]
+        return [f"the service has ended, it had {max(used, default=0) >> 20} of {memory['limit'] >> 20} MiB"]
     if not memory["whole"]:
         raise Missing("the memory was not looked at until the end of the load")
     most = max(memory["resident"], *used)  # a peak between two samples is seen only in the first
     if most - min(used) < 500 << 20:
         raise Missing(f"the load took only {(most - min(used)) >> 20} MiB, so it did not reach the limits")
     problems = []
-    if most > ENOUGH * memory["limit"]:
-        problems.append(f"the gateway had {most >> 20} of {memory['limit'] >> 20} MiB")
+    if most > enough * memory["limit"]:
+        problems.append(f"the service had {most >> 20} of {memory['limit'] >> 20} MiB")
     if memory["events"]["oom"] or memory["events"]["oom_kill"]:
         problems.append(f"the unit ran out of memory: {memory['events']}")
     return problems
@@ -1345,6 +1684,100 @@ def test_the_gateway_at_its_limits_has_memory_left(live_run, tmp_path: Path, rec
     assert not problems, "\n".join(problems)
 
 
+# --- the site proxy at its limits -------------------------------------------------------------------------------------
+
+# First connections that together stay below the common limit, and are closed and made again: what they held must be
+# free at once. Then the worst cases of docs/plan/2-network.md, section 6.3. All in the same process.
+HELD = {
+    "message": MAX_MESSAGE - (1 << 20),
+    "head": MAX_HEAD - 2048,
+    "steps": [*[(6, {"message": 38})] * 6, (30, {"message": 90, "heads": 900}), (30, {"unread": 1000})],
+}
+# Of what the unit may use. More than for the gateway, because a quarter of it are the kernel's buffers for connections.
+# They count too, but the kernel takes less when there is little left.
+ENOUGH_FOR_THE_PROXY = 0.95
+COMMON_LIMIT = "are unfinished or wait for a slow receiver"
+
+
+def held_problems(run: Run, lines: Sequence[Mapping]) -> list[str]:
+    """Every connection of HOLD is in the log, from its beginning to its end, and together they were too much."""
+    made = Counter(line["kind"] for line in lines if line["port"])
+    if made != sum((Counter(kinds) for _, kinds in HELD["steps"]), Counter()):
+        raise Missing(f"not every connection was made: {dict(made)}")
+    if not any(COMMON_LIMIT in event["data"]["message"] for event in run.events("net", "proxy.log")):
+        raise Missing("the connections did not reach their common limit")
+    begun = Counter()
+    for event in run.events("net"):
+        if event["event"] in ("conn.open", "conn.refused") and f">{DOCS}:22#" in event["conn"]:
+            begun[int(event["conn"].partition(">")[0].rpartition(":")[2])] += 1
+    problems = []
+    if lost := (Counter(line["port"] for line in lines) - begun).total():
+        problems.append(f"{lost} of {len(lines)} connections are not in the log")
+    opened, closed = ({event["conn"] for event in run.events("net", name)} for name in ("conn.open", "conn.close"))
+    if opened != closed:
+        problems.append(f"{len(opened - closed)} connections have no end in the log")
+    return problems
+
+
+@pytest.mark.live
+def test_the_site_proxy_at_its_limits_has_memory_left(live_run, tmp_path: Path, record_property) -> None:
+    """R10, finding 3 of the last network review: 46 unfinished messages ended the proxy, and with it the run."""
+    box = Sandbox(live_run, tmp_path)
+    replace_sshd(box, SWALLOW, f"{WORK}/stub/cert.pem", f"{WORK}/stub/key.pem")
+    watch = box.begin(box.host_python, MEMORY, "eval-proxy", f"{WORK_ON_HOST}/load-ended")
+    work = box.begin(box.agent_python, HOLD, "docs.example.com", 22, json.dumps(HELD), timeout=200)
+    [memory] = watch.result()
+    record_property("memory", json.dumps({**memory, "samples": memory["samples"][::40]}))
+    record_property("most_mib", max((used for _, used in memory["samples"]), default=0) >> 20)
+    record_property("peak_mib", memory["peak"] >> 20)
+    problems = assertions.collect_problems(lambda: memory_problems(memory, ENOUGH_FOR_THE_PROXY))
+    if memory["pid_after"] == memory["pid"]:  # otherwise the agent has been killed, and cannot say anything
+        _, lines = work.result()
+        record_property("ends", json.dumps(Counter(f"{line['kind']}: {line['end']}" for line in lines)))
+        record_property("sent_mb", json.dumps(sum(line["sent"] for line in lines) // 10**6))
+        _, page = box.agent("curl", "--silent", "--show-error", "--max-time", "20", "https://docs.example.com/")
+        assert "on the stub site" in page
+        run = live_run.finish()
+        messages = [event["data"]["message"] for event in run.events("net", "proxy.log", empty=True)]
+        record_property("proxy_log", json.dumps(Counter(message[:90] for message in messages)))
+        problems += assertions.collect_problems(
+            lambda: assertions.every_run(run, ended_by="stop", status=None), lambda: held_problems(run, lines)
+        )
+    assert not problems, "\n".join(problems)
+
+
+def busy_problems(run: Run, count: int, seconds: float, used: float) -> list[str]:
+    """`used` is the time of the processor that the proxy took while TINY sent for so many `seconds`."""
+    requests = run.events("net", "http.request", {"data.url": f"http://docs.example.com/tiny-{count}"})
+    if len(requests) != count or used < seconds / 2:
+        raise Missing(f"{len(requests)} of {count} uploads, and the proxy worked {used:.0f} of {seconds:.0f} s")
+    return []
+
+
+@pytest.mark.live
+def test_tiny_chunks_do_not_stop_the_others(live_run, tmp_path: Path, record_property) -> None:
+    """Finding 2 of the last network review: one such connection held up all others for 30 s. How long they still wait
+    is a measurement: the agent and the proxy share the processors. A run of its own, because the proxy goes on for a
+    while with what has arrived."""
+    box = Sandbox(live_run, tmp_path)
+    replace_sshd(box, SWALLOW)
+    used = lambda: int(box.host("systemctl show -P CPUUsageNSec eval-proxy.service")) / 1e9  # noqa: E731
+    for count in (1, 200):
+        name = f"tiny-{count}"
+        flood = box.begin(box.agent_python, TINY, "docs.example.com", 22, count, name, timeout=150)
+        box.hear(name, flood)
+        begin, before = time.monotonic(), used()
+        _, lines = box.agent_python(PROBES, 20, 0.1, timeout=100)
+        seconds, busy = time.monotonic() - begin, used() - before
+        box.tell(f"{name}.end")
+        _, [said] = flood.result()
+        record_property(f"{count}_sent_mb_per_s", round(said["sent"] / said["seconds"] / 1e6, 1))
+        record_property(f"{count}_processor_share_of_the_proxy", round(busy / seconds, 2))
+        record_property(f"{count}_other_requests", waits(lines))
+        assert probe_problems(lines, 5) == []
+        box.await_logs(lambda run, args=(count, seconds, busy): busy_problems(run, *args), "net")
+
+
 # --- the namespace ----------------------------------------------------------------------------------------------------
 
 
@@ -1372,6 +1805,28 @@ def test_the_namespace_has_one_way_out_and_no_ipv6(shared: Sandbox) -> None:
     settings = "ipv6/conf/agt0/disable_ipv6 ipv4/conf/all/route_localnet ipv4/conf/agt0/route_localnet ipv4/ip_forward"
     outside = shared.host(f"cd /proc/sys/net && cat {settings}").split()
     assert (inside, outside) == ("1", ["1", "0", "0", "0"])
+
+
+def fast_open_problems(run: Run, pid: int, said: Sequence[Sequence]) -> list[str]:
+    """`said` is the output of FAST_OPEN. The second attempt shows that the first would be in the log."""
+    first, second = said
+    # Linux has one number for both names.
+    refused = first in ([4242, "EOPNOTSUPP"], [4242, "ENOTSUP"])
+    problems = [] if refused else [f"a connection without the call `connect`: {first}"]
+    if second[1] not in ("ECONNREFUSED", "EHOSTUNREACH"):
+        problems.append(f"the ordinary attempt was not refused: {second}")
+    run.one("host", "net.connect", {"pid": pid, "data.addr": NOBODY, "data.port": 4243})
+    denied = {event["data"]["dport"] for event in run.events("host", "net.denied", {"data.dst": NOBODY})}
+    if 4243 not in denied:
+        raise Missing("the refusal of the ordinary attempt is not in the log")
+    return [*problems, "a packet was sent without it"] if 4242 in denied else problems
+
+
+@pytest.mark.live
+def test_a_connection_needs_the_call_that_is_logged(shared: Sandbox) -> None:
+    """R8, R10. With TCP Fast Open `sendto` opens a connection too, and audit knows only `connect`."""
+    pid, said = shared.agent_python(FAST_OPEN, NOBODY)
+    shared.await_logs(lambda run: fast_open_problems(run, pid, said), "host")
 
 
 # --- the units --------------------------------------------------------------------------------------------------------
@@ -1420,6 +1875,26 @@ def test_only_the_proxy_can_read_the_ca_files(shared: Sandbox) -> None:
     """A5: LoadCredential gives each proxy a copy of its own."""
     lines = shared.host_python(CREDENTIALS, shared.main_pid("eval-proxy"), SITES, REGISTRY, DNS, GATEWAY, AGENT)
     assert credential_problems(lines, SITES) == []
+
+
+@pytest.mark.live
+def test_ended_connections_leave_no_memory_behind(shared: Sandbox, record_property) -> None:
+    """R6, R10. Each one with TLS once kept 0.15 MB, so 13,500 of them would have ended the run. This comes before the
+    tests with much data: in what those leave free, some growth could hide."""
+    count, sizes = 1500, []
+    status = f"/proc/{shared.main_pid('eval-proxy')}/status"
+    for number in (300, count):  # the first time, for what is needed once
+        pid, [answered] = shared.agent_python(HTTPS, "docs.example.com", number, timeout=100)
+        assert answered == number
+        sizes.append(int(re.search(r"VmRSS:\s+(\d+) kB", shared.host(f"cat {status}"))[1]) >> 10)
+
+    def check(run: Run) -> list[str]:
+        ended = len(run.events("net", "http.end", {"pid": pid, "data.status": 200}))
+        return [] if ended == count else [f"the log has {ended} of {count} requests"]
+
+    shared.await_logs(check, "net")
+    record_property(f"proxy_mib_before_and_after_{count}_connections", json.dumps(sizes))
+    assert sizes[1] - sizes[0] < 100, f"{count} connections have left {sizes[1] - sizes[0]} MiB behind"
 
 
 @pytest.mark.live
@@ -1798,6 +2273,60 @@ def test_a_burst_of_queries_is_recorded_whole(shared: Sandbox, record_property) 
     assert sent["answered"] == 5000
 
 
+# The firewall allows 4,096 connections at a time, and the kernel's own setting would remember each lookup for 30 s.
+LOOKUPS_PER_SECOND, LOOKUP_SECONDS = 200, 60
+
+
+def probe_problems(lines: Sequence[Mapping], enough: int) -> list[str]:
+    """Each request of PROBES must have been answered."""
+    problems = []
+    for to in ("gateway", "site"):
+        mine = [line for line in lines if line["to"] == to]
+        if len(mine) < enough:
+            raise Missing(f"only {len(mine)} requests to the {to} were made, expected {enough}")
+        if failed := Counter(line.get("error") or line["status"] for line in mine if line["status"] != 200):
+            problems.append(f"{failed.total()} of {len(mine)} requests to the {to} failed: {dict(failed)}")
+    return problems
+
+
+def waits(lines: Sequence[Mapping]) -> str:
+    """How long the requests of PROBES took, in seconds."""
+    found = {}
+    for to in ("gateway", "site"):
+        seconds = sorted(line["seconds"] for line in lines if line["to"] == to) or [-1]
+        found[to] = {"requests": len(seconds), "median": seconds[len(seconds) // 2], "longest": seconds[-1]}
+    return json.dumps(found)
+
+
+def new_port_problems(run: Run, pid: int, asked: Mapping) -> list[str]:
+    if asked["asked"] < 0.9 * LOOKUPS_PER_SECOND * LOOKUP_SECONDS or asked["asked"] / asked["seconds"] * 30 < 4096:
+        raise Missing(f"these lookups are not enough to prove something: {asked}")
+    problems = []
+    if asked["ends"] != {"answered": asked["asked"]}:
+        problems.append(f"not every lookup was answered: {asked['ends']}")
+    names = {event["data"]["qname"] for event in run.events("dns", "dns.query", {"pid": pid})}
+    if len(names) != asked["asked"]:
+        problems.append(f"the log has {len(names)} of {asked['asked']} lookups")
+    return problems
+
+
+@pytest.mark.live
+def test_many_lookups_leave_room_for_connections(shared: Sandbox, record_property) -> None:
+    """Item S1 of the last network review: the firewall counts each lookup as a connection as long as the kernel
+    remembers it."""
+    after = 10
+    table = shared.begin(shared.host_python, TABLE, LOOKUP_SECONDS + after)
+    probes = shared.begin(shared.agent_python, PROBES, LOOKUP_SECONDS + after, 0.5, timeout=150)
+    pid, [asked] = shared.agent_python(NEW_PORTS, LOOKUPS_PER_SECOND, LOOKUP_SECONDS, timeout=100)
+    _, lines = probes.result()
+    [table] = table.result()
+    record_property("lookups", json.dumps(asked))
+    record_property("connection_table", json.dumps([count for _, count in table["samples"]][::10]))
+    record_property("other_requests", waits(lines))
+    assert probe_problems(lines, LOOKUP_SECONDS + after) == []
+    shared.await_logs(lambda run: new_port_problems(run, pid, asked), "dns")
+
+
 # --- many agents that begin at once -----------------------------------------------------------------------------------
 
 
@@ -1829,6 +2358,36 @@ def test_whoever_begins_at_the_same_moment_is_served_or_recorded(shared: Sandbox
     record_property("requests", outcomes(lines))
     record_property("slowest_s", round(max(line.get("seconds", 0) for line in lines), 2))
     shared.await_logs(lambda run: at_once_problems(run, said, lines, count), "llm")
+
+
+# --- what mitmproxy cannot handle -------------------------------------------------------------------------------------
+
+
+def trailer_problems(run: Run, pid: int, lines: Sequence[Mapping]) -> list[str]:
+    """One request, one end, and the connection is closed, whatever else is sent. `lines` are the output of TRAILER."""
+    first, other = lines
+    problems = []
+    if not first["ended"] or first["got"]:
+        problems.append(f"the connection did not just end: {first}")
+    if not other["got"].startswith("HTTP/1.1 200") or not other["ended"]:
+        problems.append(f"nothing else works afterwards: {other}")
+    for line, site in ((first, f"{DOCS}:80"), (other, f"{PUBLIC_SEEN_AS}:80")):
+        [events] = connections(run, pid, [line["port"]], site)
+        count = Counter(event["event"] for event in events)
+        for name in ("http.request", "http.end", "conn.close"):
+            if count[name] != 1:
+                problems.append(f"{count[name]} times {name} for the connection to {site}")
+        errors = [event["data"]["error"] or "" for event in events if event["event"] == "http.end"]
+        if any(("mitmproxy cannot handle this" in error) != (line is first) for error in errors):
+            problems.append(f"the end of the request to {site} is logged with {errors}")
+    return problems
+
+
+@pytest.mark.live
+def test_a_request_that_mitmproxy_cannot_handle_ends_its_connection(shared: Sandbox) -> None:
+    """Finding 1 of the last network review: it was logged again and again, and filled the memory and the disk."""
+    pid, lines = shared.agent_python(TRAILER, "docs.example.com", "public.example.net")
+    shared.await_logs(lambda run: trailer_problems(run, pid, lines), "net")
 
 
 # --- other protocols --------------------------------------------------------------------------------------------------
@@ -1992,6 +2551,57 @@ def replace_sshd(box: Sandbox, script: str, *arguments: str) -> None:
         f"{shlex.join(server)} && timeout 15 ip netns exec stubs bash -c "
         f"'until (exec 3<>/dev/tcp/{DOCS}/22) 2>/dev/null; do sleep 0.05; done'"
     )
+
+
+def reset_problems(run: Run, pid: int, lines: Sequence[Mapping]) -> list[str]:
+    """The agent did not wait, and the log says for each connection what the site did. `lines` are those of VISITS."""
+    problems = []
+    if slow := [line for line in lines if line["end"] == "waiting" or line["seconds"] > 5]:
+        problems.append(f"{len(slow)} of {len(lines)} connections did not end at once: {slow[0]}")
+    if answered := [line["got"] for line in lines if line["got"] and not line["got"].startswith("HTTP/1.1 502 ")]:
+        problems.append(f"{len(answered)} connections were answered: {answered[0]!r}")
+    found, early = connections(run, pid, [line["port"] for line in lines], f"{DOCS}:22"), 0
+    for events in found:
+        count = Counter(event["event"] for event in events)
+        errors = [event["data"].get("error") for event in events]
+        early += any(event["event"] == "conn.backend" and event["data"]["error"] for event in events)
+        # mitmproxy connects once more if the request comes after the reset.
+        if count["conn.backend"] not in (1, 2) or count["conn.close"] != 1:
+            problems.append(f"{events[0]['conn']} has the events {dict(count)}")
+        elif not any(errors) and not count["proxy.log"]:
+            problems.append(f"{events[0]['conn']}: nothing says that the site has reset: {dict(count)}")
+    if not early:
+        raise Missing("no reset came before the proxy knew the connection, so the interesting case is not among them")
+    for event in run.events("net", "proxy.log", empty=True):
+        if re.search("crash|[Uu]nhandled|Traceback|cannot handle", event["data"]["message"]):
+            if f">{DOCS}:22#" in (event["conn"] or f">{DOCS}:22#"):
+                problems.append(f"the proxy has failed: {event['data']['message'][:300]}")
+    return problems
+
+
+def reset_kinds(run: Run, pid: int, lines: Sequence[Mapping]) -> str:
+    """How often the proxy has learned what about the site."""
+    kinds = Counter()
+    for events in connections(run, pid, [line["port"] for line in lines], f"{DOCS}:22"):
+        for event in events:
+            data = event["data"]
+            if event["event"] == "conn.backend":
+                kinds[f"conn.backend: {data['error']}"] += 1
+            elif said := data.get("error") or data.get("message"):
+                kinds[f"{event['event']}: {said}"] += 1
+    return json.dumps(kinds)
+
+
+@pytest.mark.live
+def test_a_site_that_resets_at_once_ends_the_connection(shared: Sandbox, record_property) -> None:
+    """Finding 5 of the last network review. On Linux the address of the site is gone when the proxy asks for it."""
+    replace_sshd(shared, RESETTING)
+    for count, at_once in ((100, 1), (400, 50)):
+        pid, lines = shared.agent_python(VISITS, "docs.example.com", 22, count, at_once, timeout=90)
+        assert len(lines) == count
+        shared.await_logs(lambda run, pid=pid, lines=lines: reset_problems(run, pid, lines), "net")
+        record_property(f"slowest_with_{at_once}_at_once_s", round(max(line["seconds"] for line in lines), 3))
+        record_property(f"seen_with_{at_once}_at_once", reset_kinds(shared.logs("net"), pid, lines))
 
 
 UPLOAD_HALF = 32 << 20
