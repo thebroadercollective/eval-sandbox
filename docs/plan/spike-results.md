@@ -147,7 +147,7 @@ recording with 26 wrong paths and about 8 % unknown ones is lost.
 
 ## SSH safety trial (finished code, 2026-12-27)
 
-`tests/vm/sshguard.py` runs all 24 checks of the trial on a clean VM in about 21 minutes: no login, Ctrl-C once and twice, a closed session, `kill -9` at every stage, reboots, logins that must
+`tests/vm/sshguard.py` runs all 23 checks of the trial on a clean VM in about 21 minutes: no login, Ctrl-C once and twice, a closed session, `kill -9` at every stage, reboots, logins that must
 not count, IPv6. All pass.
 
 - **Found there:** systemd refuses the sixth start of `ssh.service` within ten seconds. sshd is then already stopped and `ssh.socket` fails with it, so nothing listens on port 22
@@ -286,7 +286,7 @@ Everything at once with the code of commit `35a078d`, from a clean VM. After it,
 | `churn` | 535,009 file events, 0 wrong, 0 without a path |
 | The two that failed were too strict, the logs were right | `uv` removed a directory, and its number went to a new one within a millisecond: 8 of 2,091 paths are `null`. After a hard reset of the VM the end of `shellinput.log` was torn, and the summary gives that as one more reason why the run is `incomplete` |
 
-Afterwards with commit `e97cf09`: `tests/vm/sshguard.py`, 24 of 24; `verify`, the parts `host` and `llm-sh`, and the hard reset with the corrected test pass as well.
+Afterwards with commit `e97cf09`: `tests/vm/sshguard.py`, 23 of 23; `verify`, the parts `host` and `llm-sh`, and the hard reset with the corrected test pass as well.
 
 **The trial of a new owner, repeated** with `README.md`, a clean VM, the real model, a real fake-site container and Claude Code 2.1.358:
 

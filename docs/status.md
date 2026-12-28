@@ -28,7 +28,7 @@ Results with the final code, all from 2026-12-27 (`plan/spike-results.md` has th
 |---|---|
 | Unit tests, on the development machine | 5,992 passed |
 | Installer on a clean VM (`tests/vm/installer.py`), also with sample agents that download packages | passed, 81 checks |
-| SSH trial (`tests/vm/sshguard.py`) | passed, 24 checks |
+| SSH trial (`tests/vm/sshguard.py`) | passed, 23 checks |
 | End to end (`tests/e2e/run.py`): attacks from inside, failure of each component, network under load, registries, real fake-site containers, a real model, restart and hard reset | passed. Two tests were too strict and have been corrected |
 | Load test of file logging (`churn`) | 535,009 events, 0 wrong, 0 unknown paths |
 | Trial of a new owner with Claude Code, up to five parallel subagents | passed, every tool call in the right conversation |
