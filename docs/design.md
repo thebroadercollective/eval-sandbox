@@ -534,7 +534,8 @@ an unknown path. `docs/status.md` lists what has not been tested anywhere.
 29. A client that closes its sending side right after an HTTP request (`nc -N`, `socat`, `ncat`) gets no answer from a fake site or a registry, although the site has received the request. The log says
     `Client disconnected`. The proxy cannot tell such a client from one that has gone.
 30. The proxy for fake sites and the one for registries each keep at most 1,024 connections and 640 MB of unfinished data. An agent that uses this up is refused or cut off, with a record, and
-    the other proxy and the model gateway are not affected. While it keeps the proxy busy, its other connections there are slower.
+    the other proxy and the model gateway are not affected. While it keeps the proxy busy, its other connections there are slower, and one whose TLS handshake
+    reaches the time limit of 20 or 30 s is closed, also with a record.
 31. An agent can leave a few dozen bytes for the next run that no log mentions: in the times of device nodes such as `/dev/null` and in counters of the kernel, until the VM is restarted,
     and in the free space and the inode numbers of the agent volume. A setup script can read the counters too. Roll the VM back between runs if that matters.
 32. A request to a fake site that servers could read in different ways is refused with status 400, or by closing the connection if it has a body, and with the reason `ambiguous_head` in the log: a header

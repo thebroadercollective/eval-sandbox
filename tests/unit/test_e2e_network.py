@@ -769,7 +769,8 @@ def certificate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[Path]:
 def test_a_load_for_the_proxy_is_held(
     box: network.Sandbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, certificate: list[Path]
 ) -> None:
-    load = {"message": 200_000, "head": 5000, "steps": [(1.5, {"message": 2, "heads": 3}), (1.5, {"unread": 2})]}
+    # 3 s, because the TLS handshakes are part of it, and all processors may be busy with other tests.
+    load = {"message": 200_000, "head": 5000, "steps": [(3, {"message": 2, "heads": 3}), (3, {"unread": 2})]}
     with site(network.SWALLOW, *certificate) as port:
         _, lines = box.agent_python(network.HOLD, "localhost", port, json.dumps(load))
     assert (tmp_path / "work" / "load-ended").exists()

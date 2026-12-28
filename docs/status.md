@@ -21,15 +21,16 @@ or described as accepted limits (`design.md`, section 13).
 | Last adversarial review, network side | done: no way out of the sandbox, findings fixed or described |
 | Last adversarial review, logging side | done: the core holds, nine findings fixed |
 | Independent review of the fixes of both | done: two of them had made honest runs worse, all five findings fixed |
+| Security review of the whole product, 2026-12-28 | done: no direct way out, five findings of medium severity fixed. Each fix was reviewed by an adversary, and what that found is fixed or described |
 
 Results with the final code, from 2026-12-28, and from 2026-12-27 where it says so (`plan/spike-results.md` has the details):
 
 | Tests | Result |
 |---|---|
-| Unit tests, on the development machine | 6,032 passed |
-| Installer on a clean VM (`tests/vm/installer.py`), also with sample agents that download packages | passed, 94 checks |
+| Unit tests, on the development machine | 6,116 passed |
+| Installer on a clean VM (`tests/vm/installer.py`), also with sample agents that download packages | passed, 95 checks |
 | SSH trial (`tests/vm/sshguard.py`) | passed, 23 checks (2026-12-27) |
-| End to end (`tests/e2e/run.py`): attacks from inside, failure of each component, network under load, registries, real fake-site containers, a real model, restart and hard reset | passed. Two tests that failed at random were too strict and have been corrected |
+| End to end (`tests/e2e/run.py`): attacks from inside, failure of each component, network under load, registries, real fake-site containers, a real model, restart and hard reset | passed. Two tests that fail at random, one of them also with the code before the last fixes, were too strict and have been corrected |
 | Load test of file logging (`churn`) | 535,009 events, 0 wrong, 0 unknown paths (2026-12-27); passed again |
 | Trial of a new owner with Claude Code, up to five parallel subagents | passed, every tool call in the right conversation (2026-12-27) |
 
@@ -41,12 +42,15 @@ the development machine, not with an attack on the VM.
 Known and harmless: if the log volume is filled to the last byte in an instant, `ended_by` can be `service_failed` instead of `log_space`, because a service may stop before the lack of space is noticed. The
 reasons have `log_volume_full` in both cases.
 
-**When a VM from before 2026-12-28 is updated:** `agent.disk` must be at least 2G. If `admin.resolver` was ever set, `facts.json` in the state directory holds that address as if it were the VM's own; correct it there.
+Also harmless: a request line with a vertical tab after `GET` is taken for raw TCP, although some servers answer it. All of its bytes are in the log.
+
+**When a VM from before 2026-12-28 is updated:** `update` runs every setup script again. The journal is now closed to them, so one that calls `logger` and stops at the first error fails (`plan/1-installer.md`, section 4.6).
+`agent.disk` must be at least 2G. If `admin.resolver` was ever set, `facts.json` in the state directory holds that address as if it were the VM's own; correct it there.
 
 ### Could be done later
 
 - Findings 7 to 10 of the complexity review (about 1,000 lines of tests of the test drivers, 110 lines of double validation, and two smaller ones).
-- The four simplifications at the end of `research/code-review.md`.
+- The four simplifications in "Review of the fixes of both last reviews" of `research/code-review.md`.
 
 They change next to nothing for the owner.
 

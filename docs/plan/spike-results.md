@@ -352,3 +352,25 @@ What remains, seen on the VM: the times of 8 device nodes in `/dev` still show t
 | TLS, new connections, the ended ones kept as mitmproxy does | 2.2 GB after 26,000 | 350, falling to 123 |
 | TLS, new connections, the ended ones forgotten | 84 to 87 MB over 16,000 | about 500 |
 | HTTP, new connections, the ended ones forgotten | 80 MB over 15,000 | 1,000 |
+
+**Local ports.** On the VM, 6 threads send small requests with a body to `siteserver.py` on the stub network for 50 s, with only 4,000 local ports, so that they run out soon:
+
+| `tcp_tw_reuse` | Answers | Failures |
+|---|---|---|
+| 2, the default | 4,000, one for each port | everything after them |
+| 1, as we set it | 16,209, about 325 per second to the end | none |
+
+**The site proxy at its limits** (`test_the_site_proxy_at_its_limits_has_memory_left`) failed at random: one of 2,218 connections was not made. The code before the fixes does the same, in one of six runs. The proxy is so
+busy then that a TLS handshake, which takes 0.01 s as a rule, can reach the limit of 20 or 30 s. The log has such a connection and the reason. The test now accepts it if the log says so.
+
+**The complete pass** with the final code of the product (commit `e010182`), each half from a clean VM:
+
+| What | Result |
+|---|---|
+| `tests/vm/installer.py --fresh --downloads` | all 95 checks pass |
+| Unit tests on the development machine | 6,116 of 6,116 pass |
+| `tests/e2e/run.py --fresh --tools --internet --real-llm URL`, with the real containers | 162 of 163 pass, and the last one after the correction below |
+| Before it, installed over the version before the fixes: `verify`, `clients`, `registry`, `llm-sh`, `host` and the live tests of attacks, sites and network | pass |
+
+The last one, `test_a_site_that_resets_at_once_ends_the_connection`, said that the log had 399 of 400 connections. It had all 400. The kernel had replaced the source port of one, because another program had used it 3 s before
+for another site (`2-network.md`, "Replaced source ports"), and the test looked for the program's own port. It now accepts another port if the log shows that earlier connection.
