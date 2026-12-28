@@ -169,7 +169,7 @@ with these decisions:
   All changes to mitmproxy's engine are in `proxy/engine.py`; its test fails if an upgrade moves what they replace. Each proxy keeps at most 1,024 connections and 640 MB of unfinished data, a request or
   an answer at most 1,000 headers. The class `Budget` in `budget.py` counts for the gateway too.
 - **A site must read the same requests as the log shows.** A head that servers could read in another way is refused (`ambiguous_head`), except an absolute URL with another `Host` header, of which the log has both; an interim answer ends the connection; and a connection to a site is not
-  used again after a request with a body (`2-network.md`, section 6.4).
+  used again after a request with a body, `HEAD`, 204 or 304 (`2-network.md`, section 6.4).
 - **At most 100 threads in one process on the development machine**, in tests and in experiments. On 2026-12-27 a script with 1,500 threads crashed the kernel of macOS. Open many
   connections from one thread; larger loads run only on the VM.
 - **Tests never contact public addresses.** Use the documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) or loopback. Where an address must count as public, the test

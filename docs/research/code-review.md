@@ -157,7 +157,9 @@ Each fix then had an adversarial reviewer of its own, and so had the corrections
 | 2 | Times of device nodes and counters of the kernel carry a few dozen bytes | described (`design.md`, section 13) |
 | 2 | systemd goes on without the namespace if it cannot make one | `verify` notices it for the agent unit, the installer's test on the VM for the setup unit |
 | 4 | Two `Expect` headers, `head` in small letters and HTTP/2.0 in the request line lead to the same false log | fixed: refused, and an interim answer ends the connection |
-| 4 | So does every site whose server does not read the bodies of requests. Tried with 13 kinds of server | fixed: no second request on a connection to a site after one with a body. That the site carries out the hidden request is described |
+| 4 | So does every site whose server does not read the bodies of requests, or sends a body with `HEAD`, 204 or 304. Tried with 13 kinds of server | fixed: after such a request the connection to the site is not used again. That the site carries out the hidden request is described |
+| 4 | The first version of that made mitmproxy keep every ended connection to a site while the client stayed: 2 GB after 24,000 small requests over TLS. It also met a gap in mitmproxy: the end of a later connection by a TLS alert went unnoticed for up to an hour | fixed: ended connections are forgotten, and later connections use our TLS layer. 16,000 requests leave the memory as it was |
+| 4 | With a connection for each request, 470 requests with a body per second to one site use up the local ports | fixed: `tcp_tw_reuse` |
 | 5 | **A message of the highest priority to the journal** reaches every terminal unescaped. Shown on the VM | fixed: the setup unit cannot reach the journal, so `logger` fails there |
 | 1 | Claimed: files in `/dev/shm` whose names begin with a dot, or thousands of long names, survive the cleaning | refuted on the VM: systemd removes them all |
 | 2 | Claimed: a socket that the kernel still serves after its program has ended keeps pages in the cache | refuted on the VM: the kernel refuses the necessary socket filter |

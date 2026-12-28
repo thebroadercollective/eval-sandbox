@@ -73,8 +73,9 @@ mitmproxy and aiohttp are pinned with hashes in one virtual environment, `/opt/e
 package. Everything else we write uses only the standard library. Ubuntu's own mitmproxy (8.1.1) is too old.
 
 The proxies start mitmproxy's engine through an entry point of our own, not `mitmdump`, which would add its own protocol
-detection and addons. All our changes to the engine are in `proxy/engine.py`: limits for one connection, no second request on
-a connection to a site after one with a body, and error pages that show the agent neither a backend address nor mitmproxy.
+detection and addons. All our changes to the engine are in `proxy/engine.py`: limits for one connection, a new connection to a
+site where a careless server could get out of step, and error pages that show the agent neither a backend address nor
+mitmproxy.
 
 We answer DNS ourselves because mitmproxy fails to log malformed queries (R7) and hides which server was addressed.
 
@@ -420,6 +421,7 @@ cancelled and the boot-time files are written, so a reboot in between is also sa
 | `ip_forward=0`, `io_uring_disabled=2`, `unprivileged_userns_clone=0`, `yama.ptrace_scope=2` | containment and audit coverage |
 | `core_pattern=core` | `LimitCORE=0` has no effect while cores are piped to a program |
 | `rmem_max=4194304` | a burst of DNS queries must not overflow the responder's socket |
+| `tcp_tw_reuse=1` | the site proxy often needs a new connection to a site, and would run out of local ports at 470 per second |
 | Agent unit: no capabilities, `NoNewPrivileges`, `RestrictSUIDSGID`, `RestrictNamespaces`, `SystemCallArchitectures=native`, `RestrictAddressFamilies` = unix, inet, inet6, netlink | the uid cannot change; no vsock, packet or `AF_ALG` sockets |
 | Agent unit: empty `/run`, private `/tmp` and `/var/tmp` on the agent volume, `ProtectSystem=strict`, `ProtectProc=invisible`, no access to our log, state and configuration directories | no host daemons, other processes hidden, no writable place that the directory index does not know |
 | Agent unit and setup unit: `PrivateIPC=yes`, `RemoveIPC=yes`. Agent unit: no keyring calls. Before each of them starts, the kernel's cache of files is emptied | nothing of one run is left for the next run or for a setup script, apart from item 31 in section 13 |
@@ -539,8 +541,8 @@ an unknown path. `docs/status.md` lists what has not been tested anywhere.
     line folded over two lines, a lone CR or a NUL in a header, `head` in small letters, a version other than HTTP/1.x. No client in use that we know sends these. An absolute URL with another `Host`
     header is passed on: `url` in the log has the host of the URL, `headers` has the other one, and most servers go by the header.
 33. If the server of a fake site does not read the bodies of requests, an agent can hide a request in one. The site carries it out, and the log shows it only as a body. No answer to it comes back.
-    `siteserver.py` reads them, or closes the connection. Because of such servers the proxy opens a new connection to the site after each request with a body, so a login that is tied to the connection,
-    such as NTLM, begins again.
+    `siteserver.py` reads them, or closes the connection. Because of careless servers the proxy opens a new connection to the site after each request with a body, and after answers that must have none.
+    So logins that are tied to the connection, such as NTLM, do not work for requests with a body. A site that sends more than its `Content-Length` says can still put an answer in the place of the next.
 
 ## 14. Review outcome
 

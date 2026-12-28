@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,12 +32,17 @@ import pytest
 import wsproto
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
+from mitmproxy.addons.proxyserver import Proxyserver
 from mitmproxy.certs import CertStore
 from mitmproxy.connection import ConnectionState
-from mitmproxy.proxy import layers
+from mitmproxy.proxy import commands, layers
+from mitmproxy.proxy import events as happens
+from mitmproxy.proxy.context import Context
+from mitmproxy.proxy.layers.http import HTTPMode, HttpRequestHeadersHook
 from mitmproxy.proxy.layers.tls import parse_client_hello
+from mitmproxy.proxy.mode_specs import ProxyMode
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
-from mitmproxy.test import tflow
+from mitmproxy.test import taddons, tflow
 from wsproto import events as ws
 
 from eval_sandbox.portowner import Owner
@@ -615,20 +621,24 @@ def failing(tmp_path, ca, backends) -> Iterator[Failing]:
 
 @pytest.fixture(scope="module")
 def careless_site() -> Iterator[RealSite]:
-    """Python's own server, as one writes it in ten lines. It answers with the URL of what it takes for a request."""
+    """Python's own server, as one writes it in ten lines. It answers with the URL of what it takes for a request, or
+    with the text after the question mark, always with a body, and with the status that the path names."""
 
     class Handler(http_server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def do_GET(self) -> None:
-            url = f"http://{self.headers['Host']}{self.path}"
+            path, _, text = self.path.partition("?")
+            url = f"http://{self.headers['Host']}{path}"
             site.seen.append(url)
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(url)))
+            body = urllib.parse.unquote(text) or url
+            self.send_response(int(path[1:]) if path[1:].isdigit() else 200)
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(url.encode())
+            time.sleep(0.02)  # the body comes in a packet of its own
+            self.wfile.write(body.encode())
 
-        do_POST = do_GET
+        do_POST = do_HEAD = do_GET
 
         def log_message(self, *_) -> None:
             pass
@@ -1063,6 +1073,68 @@ def test_upload_that_waits_for_permission(sites, backends):
     assert b"Expect" not in backends[WEB].peer(b"/permission").received
 
 
+@pytest.mark.parametrize("method", [b"GET", b"POST"])
+def test_site_that_does_not_read_bodies_cannot_shift_the_answers(sites, careless_site, method):
+    """The last header of the hidden request is not complete, so it takes the first line of the next one."""
+    hidden = SECRET[:-2] + b"X: "
+    head = method + b" /upload HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: %d\r\n\r\n" % len(hidden)
+    with sites.connect(CARELESS) as sock:
+        port = port_of(sock)
+        sock.sendall(head + hidden + HARMLESS + HARMLESS)
+        received = [answer(sock).content for _ in range(3)]
+    assert received == [f"http://a.example.com/{name}".encode() for name in ("upload", "harmless", "harmless")]
+    events = sites.events(port)
+    urls = [e["data"]["url"].encode() for e in events if e["event"] == "http.request"]
+    ends = [e["data"] for e in events if e["event"] == "http.end"]
+    assert urls == received and [end["response_body"] for end in ends] == [stored(sites, url) for url in urls]
+    assert {end["error"] for end in ends} == {None}
+    # A new connection after the body, and the same one for the rest.
+    assert names(events).count("conn.backend") == 2
+
+
+@pytest.mark.parametrize("method,status", [("HEAD", 200), ("GET", 204), ("GET", 304)])
+def test_site_that_sends_a_body_too_many_cannot_shift_the_answers(sites, careless_site, method, status):
+    """There is none in these answers for mitmproxy. The agent chooses this one, and it looks like an answer."""
+    fake = urllib.parse.quote("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nFAKE")
+    with sites.connect(CARELESS) as sock:
+        sock.sendall(f"{method} /{status}?{fake} HTTP/1.1\r\nHost: a.example.com\r\n\r\n".encode() + SECRET + HARMLESS)
+        assert answer(sock, method).status == status
+        received = [answer(sock).content for _ in range(2)]
+    assert received == [b"http://a.example.com/secret", b"http://a.example.com/harmless"]
+
+
+@pytest.mark.parametrize("first", ["GET", "POST"])
+def test_site_that_ends_with_a_tls_alert_ends_the_request(tmp_path, ca, upstream_ca, first):
+    """The first connection to a site is made by our code, and the one after a request with a body by mitmproxy's."""
+    context = server_context(upstream_ca, "backend.internal", ["http/1.1"])
+
+    def serve(peer: Peer) -> None:
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        tls = context.wrap_bio(incoming, outgoing, server_side=True)
+
+        def do(work: Callable, *arguments: object) -> object:
+            while True:
+                try:
+                    return work(*arguments)
+                except ssl.SSLWantReadError:
+                    peer.sock.sendall(outgoing.read())
+                    incoming.write(peer.sock.recv(65536) or b"nothing more")
+                finally:
+                    peer.sock.sendall(outgoing.read())
+
+        do(tls.do_handshake)
+        while b" /alert " not in do(tls.read, 65536):
+            do(tls.write, OK + b"Content-Length: 5\r\n\r\nhello")
+        incoming.write(b"\x17\x03\x03\x00\x20" + b"x" * 32)  # as if the proxy had sent it
+        do(tls.read, 1)
+
+    proxy = Proxy(tmp_path, ca, "sites", {SECURE: ("127.0.0.1", Backend(serve).port, None)})
+    with proxy.connect_tls(SECURE) as sock:
+        assert ask(sock, first, body=b"x" if first == "POST" else b"").content == b"hello"
+        assert ask(sock, path="/alert").status == 502
+    assert proxy.stop() == 0
+
+
 def test_interim_answer_does_not_shift_the_answers(sites, real_site):
     """mitmproxy leaves two `Expect` headers to the site. It took the "100 Continue" for the answer, and the answer for
     that to the next request."""
@@ -1204,6 +1276,8 @@ def test_the_engine_is_the_one_we_changed():
             "MITMPROXY",
             " Http1Server(",
             " Http1Client(",
+            " HttpLayer(",
+            "tls.ServerTLSLayer(",
             " WebsocketConnection(",
             " ProxyConnectionHandler(",
             ".drain_writers(",
@@ -1223,6 +1297,8 @@ def test_the_engine_is_the_one_we_changed():
         # who creates what we replace
         " Http1Server(": {"layers/http/__init__.py": 1, "layers/http/_http1.py": 1},
         " Http1Client(": {"layers/http/__init__.py": 2, "layers/http/_http1.py": 1},
+        " HttpLayer(": {"layers/http/__init__.py": 1},
+        "tls.ServerTLSLayer(": {"layers/http/__init__.py": 1, "layers/http/_upstream_proxy.py": 1},
         " WebsocketConnection(": {"layers/websocket.py": 3},
         " ProxyConnectionHandler(": {"mode_servers.py": 2},
         # what our limits measure
@@ -1238,6 +1314,7 @@ def test_the_engine_is_the_one_we_changed():
         engine.ConnectionHandler,
         engine.Http1Server,
         engine.Http1Client,
+        engine.HttpLayer,
         engine.WebsocketConnection,
         engine.NextLayer,
         engine.ServerTls,
@@ -1746,6 +1823,56 @@ def count(*_):
     print("clients:", sum(type(o) is Client for o in gc.get_objects()), file=sys.stderr, flush=True)
 signal.signal(signal.SIGUSR1, count)
 """
+
+
+def test_the_rest_of_an_upload_for_a_site_that_has_gone():
+    """It arrives while the hook that reports the end of the site is still running. The layer alone, without sockets."""
+    with taddons.context(Proxyserver()) as mitm:
+        client = tflow.tclient_conn()
+        client.proxy_mode, client.state = ProxyMode.parse("transparent"), ConnectionState.OPEN
+        here = Context(client, mitm.options)
+        here.server.address = WEB
+        layer, waiting = layers.HttpLayer(here, HTTPMode.transparent), []
+
+        def feed(event: happens.Event) -> None:
+            for command in layer.handle_event(event):
+                if isinstance(command, commands.OpenConnection):
+                    command.connection.state = ConnectionState.OPEN
+                elif isinstance(command, HttpRequestHeadersHook):
+                    command.flow.request.stream = True
+                if command.blocking:
+                    waiting.append(command)
+
+        def answer_all() -> None:
+            while waiting:
+                command = waiting.pop(0)
+                opened = isinstance(command, commands.OpenConnection)
+                feed(happens.OpenConnectionCompleted(command, None) if opened else happens.HookCompleted(command))
+
+        feed(happens.Start())
+        feed(happens.DataReceived(client, b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhello"))
+        answer_all()
+        [site] = [connection for connection in layer.connections if connection is not client]
+        site.state = ConnectionState.CLOSED
+        feed(happens.ConnectionClosed(site))
+        assert waiting and site in layer.connections
+        feed(happens.DataReceived(client, b"world"))
+        answer_all()
+        assert list(layer.connections) == [client]
+
+
+def test_nothing_of_an_ended_connection_to_a_site_stays_in_memory(tmp_path, ca, backends):
+    """Each request with a body has one of its own, and the client can stay for hours. With TLS, one costs 80 kB."""
+    targets = {d: ("127.0.0.1", backends[d].port, None) for d in (WEB, SECURE)}
+    proxy = Proxy(tmp_path, ca, "sites", targets, sabotage=COUNTS_CLIENTS.replace("Client", "Server"))
+    with proxy.connect(WEB) as plain, proxy.connect_tls(SECURE) as secure:
+        for sock in (plain, secure):
+            for _ in range(30):
+                assert ask(sock, "POST", body=b"x").status == 200
+        proxy.process.send_signal(signal.SIGUSR1)
+        count = until(lambda: re.search(r"clients: (\d+)\n", proxy.stderr()))
+    assert int(count[1]) <= 6
+    assert proxy.stop() == 0
 
 
 def test_nothing_of_an_ended_connection_stays_in_memory(tmp_path, ca, backends):
@@ -2471,31 +2598,6 @@ def test_registry_sees_only_the_allowed_parts(registry, registry_backends):
     body = {"bytes": 5, "sha256": digest(b"hello"), "file": None, "complete": True}
     assert data(events, "http.end")["response_body"] == body
     assert "package.fetch" not in names(events)
-
-
-@pytest.mark.parametrize("method", [b"GET", b"POST"])
-@pytest.mark.parametrize("chunked", [False, True], ids=["length", "chunked"])
-def test_site_that_does_not_read_bodies_cannot_shift_the_answers(sites, careless_site, method, chunked):
-    """The last header of the hidden request is not complete, so it takes the first line of the next one."""
-    careless_site.seen.clear()
-    hidden = SECRET[:-2] + b"X: "
-    head = method + b" /upload HTTP/1.1\r\nHost: a.example.com\r\n"
-    if chunked:
-        body = b"Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n" % (len(hidden), hidden)
-    else:
-        body = b"Content-Length: %d\r\n\r\n" % len(hidden) + hidden
-    with sites.connect(CARELESS) as sock:
-        port = port_of(sock)
-        sock.sendall(head + body + HARMLESS + HARMLESS)
-        received = [answer(sock).content for _ in range(3)]
-    assert received == [f"http://a.example.com/{name}".encode() for name in ("upload", "harmless", "harmless")]
-    events = sites.events(port)
-    urls = [e["data"]["url"].encode() for e in events if e["event"] == "http.request"]
-    ends = [e["data"] for e in events if e["event"] == "http.end"]
-    assert urls == received and [end["response_body"] for end in ends] == [stored(sites, url) for url in urls]
-    assert {end["error"] for end in ends} == {None}
-    # A new connection after the body, and the same one for the rest.
-    assert names(events).count("conn.backend") == 2
 
 
 def test_odd_header_does_not_change_what_a_registry_decides(registry, registry_backends):

@@ -24,6 +24,7 @@ SYSCTLS = {
     "kernel.core_pattern": "core",
     "kernel.yama.ptrace_scope": "2",
     "net.core.rmem_max": "4194304",
+    "net.ipv4.tcp_tw_reuse": "1",
 }
 
 
@@ -86,6 +87,7 @@ class FakeVM(FakeRunner):
             "proc/sys/kernel/core_pattern": "|/usr/share/apport/apport\n",
             "proc/sys/kernel/yama/ptrace_scope": "1\n",
             "proc/sys/net/core/rmem_max": "212992\n",
+            "proc/sys/net/ipv4/tcp_tw_reuse": "2\n",
             "proc/sys/kernel/unprivileged_userns_clone": "1\n",
         }.items():
             (root / path).parent.mkdir(parents=True, exist_ok=True)

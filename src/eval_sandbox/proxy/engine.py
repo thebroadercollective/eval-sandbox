@@ -12,8 +12,11 @@ request or an answer, a WebSocket message or a ClientHello, for the time a backe
 all connections hold together. It handles everything that came with one read without a pause, piece by piece.
 
 After an error of its own, mitmproxy carries on with the same connection, and may handle the same data again. Here such
-a connection ends at once. And a connection to a site is not used again after a request with a body, because mitmproxy
-cannot know whether the site has read it.
+a connection ends at once.
+
+What a site must not do: answer one request with the answer to another. Where a careless server can get out of step with
+mitmproxy, its connection is not used again. mitmproxy keeps everything about a connection to a site until the client
+leaves; here it is forgotten when it has ended.
 
 HTTP/2 is off, so mitmproxy's code for it is not changed here. `ClientTls` refuses clients that speak nothing else.
 """
@@ -540,13 +543,39 @@ class Http1Client(_Http1, _http1.Http1Client):
         yield from ()
 
     def mark_done(self, *, request: bool = False, response: bool = False) -> layer.CommandGenerator[None]:
-        """A site that does not read the body of a request takes it for the next request. The answer to that must not
-        pass for the answer to a later request of the agent, so that one gets a new connection."""
-        had_body = self.request is not None and http1.expected_http_body_size(self.request) != 0
+        """Some servers do not read the body of a request, and take it for the next request. Some send a body where
+        there must be none, and mitmproxy takes that for the next answer. So the next request of the agent gets a new
+        connection: otherwise it could get, and the log could show, the answer to something else."""
+        asked, answered = self.request, self.response
         yield from super().mark_done(request=request, response=response)
-        if had_body and self.request is None and self.conn.state is not ConnectionState.CLOSED:
+        if asked is None or answered is None or self.request is not None:
+            return  # not done, or closed already
+        in_step = (
+            http1.expected_http_body_size(asked) == 0
+            and asked.method != "HEAD"
+            and answered.status_code not in (204, 304)
+        )
+        if not in_step and self.conn.state is not ConnectionState.CLOSED:
             yield commands.CloseConnection(self.conn)
             self.state = self.done
+
+
+class HttpLayer(layers.HttpLayer):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._ended: list[Connection] = []
+
+    def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:
+        yield from super()._handle_event(event)
+        if isinstance(event, events.ConnectionClosed) and event.connection is not self.context.client:
+            self._ended.append(event.connection)  # this was its last event
+        if self._ended:
+            # A request may still send the rest of its body to a site that has gone. Also one that is no longer in
+            # `streams`, but waits for the answer to a command.
+            used = [child.context.server for child in (*self.streams.values(), *self.command_sources.values())]
+            for connection in [connection for connection in self._ended if connection not in used]:
+                self._ended.remove(connection)
+                self.connections.pop(connection, None)
 
 
 class _Unreadable(CloseConnection):
@@ -623,4 +652,6 @@ _replace(layer, "NextLayer", NextLayer)
 _replace(_http1, "make_error_response", _http1_error)
 _replace(http_layers, "Http1Server", Http1Server)
 _replace(http_layers, "Http1Client", Http1Client)
+_replace(layers, "HttpLayer", HttpLayer)
+_replace(tls, "ServerTLSLayer", ServerTls)  # for the later connections to a site. The addon makes the first
 _replace(websocket, "WebsocketConnection", WebsocketConnection)

@@ -418,6 +418,7 @@ def test_kernel_settings():
         "kernel.core_pattern": "core",
         "kernel.yama.ptrace_scope": "2",
         "net.core.rmem_max": "4194304",
+        "net.ipv4.tcp_tw_reuse": "1",
     }
 
 

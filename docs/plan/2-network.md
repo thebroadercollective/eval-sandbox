@@ -403,7 +403,7 @@ cannot pass silently.
 | `http2` | `False` | `False` | no requirement needs it, and it cost much code: limits for what waits, many streams per connection, trailers. Clients that also speak HTTP/1.1 use that, others are refused (section 6.3) |
 | `http3` | `False` | `False` | UDP is rejected anyway |
 | `tcp_timeout` | `3600` | `120` | seconds without any traffic before a connection is closed |
-| `connect_addr` | `None` | `"0.0.0.0"` | binding to an IPv4 address makes asyncio skip IPv6 results |
+| `connect_addr` | `None` | `"0.0.0.0"` | binding to an IPv4 address makes asyncio skip IPv6 results. Sites must not have it: `tcp_tw_reuse` works only if `connect` chooses the port |
 | `validate_inbound_headers` | `True` | `True` | refuses header names that are not tokens, and unclear lengths. It does not look at header values, see *ambiguous heads* in section 6.4 |
 | `store_streamed_bodies` | `False` | `False` | bodies would stay in memory |
 | `stream_large_bodies`, `body_size_limit` | `None` | `None` | the addon streams everything |
@@ -683,12 +683,21 @@ An *interim answer* has a similar effect: mitmproxy takes it for the final one, 
 next request. mitmproxy answers `Expect: 100-continue` itself and does not pass it on, but it passes on two `Expect`
 headers, or a list, and ordinary servers then send `100 Continue`. So any interim answer ends the connection.
 
-*A site that does not read bodies* takes the body of a request for the next request. Handlers written in a few lines with
-Python's `http.server` do that. So a connection to a site is not used again after a request with a body
-(`engine.Http1Client.mark_done`), and the answer to the hidden request reaches nobody. What stays open: such a site still
-carries out the hidden request, and the log shows it only as the body of the other one. The price is one more
-`conn.backend`, over TLS also one more `tls.server`, after each request with a body, and a login that is tied to the
-connection, such as NTLM, begins again. `siteserver.py` reads bodies, or closes the connection.
+*Careless servers* get out of step in two ways. Some do not read the body of a request, and take it for the next request.
+Some send a body with the answer to `HEAD` or with status 204 or 304, and mitmproxy takes that for the next answer.
+Handlers written in a few lines with Python's `http.server` do both. So a connection to a site is not used again after a
+request with a body, after `HEAD`, and after 204 and 304 (`engine.Http1Client.mark_done`): what comes too much reaches
+nobody. `siteserver.py` reads bodies, or closes the connection, and sends none where there must be none. What stays open:
+
+- A site that does not read bodies carries out the hidden request, and the log shows it only as the body of the other one.
+- A site that sends more than its `Content-Length` says can still put an answer in the place of the next one, if the rest
+  comes later. If it comes at once, the connection ends.
+
+The price is one more `conn.backend`, over TLS also one more `tls.server`, for the next request. Over TLS, small requests
+with a body are half as fast: 500 per second instead of 930 on the development machine. Logins that are tied to the
+connection, such as NTLM, do not work for requests with a body. mitmproxy would keep each of these connections until the
+client leaves, 80 kB with TLS, so `engine.HttpLayer` forgets them when they have ended. `tcp_tw_reuse` (plan 1,
+section 2) keeps the proxy from running out of ports.
 
 An absolute URL whose host is not the one in the `Host` header is passed on. `url` in the log has the host of the URL,
 `headers` the other one, and most servers go by the header.
