@@ -573,13 +573,21 @@ def test_a_link_in_place_of_a_directory_is_refused(vm):
         provision.ensure_directories()
 
 
+def test_homes_of_earlier_runs_are_closed_to_other_users(vm):
+    provision.ensure_directories()
+    provision.ensure_volumes(make_config(), FACTS)
+    os.chmod(constants.AGENT_DATA, 0o711)  # as older versions made it
+    assert any(constants.AGENT_DATA in change for change in provision.ensure_volumes(make_config(), FACTS))
+    assert mode(constants.AGENT_DATA) == 0o700
+
+
 def test_volumes_on_an_empty_vm(vm):
     """The fake mount fails if anything was created below the mount point before."""
     provision.ensure_directories()
     assert not Path(constants.LOG_ROOT).exists() and not Path(constants.AGENT_DATA).exists()
     provision.ensure_volumes(make_config(), FACTS)
     assert vm.mounted == {constants.LOG_ROOT, constants.AGENT_DATA}
-    assert mode(constants.LOG_ROOT) == mode(constants.AGENT_DATA) == 0o711
+    assert (mode(constants.LOG_ROOT), mode(constants.AGENT_DATA)) == (0o711, 0o700)
     assert mode(f"{constants.LOG_ROOT}/audit") == mode(f"{constants.LOG_ROOT}/system") == 0o700
     assert vm.filesystems == {
         f"{constants.STATE}/volumes/log.img": 2 * G,

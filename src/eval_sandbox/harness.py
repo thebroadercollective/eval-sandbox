@@ -41,7 +41,7 @@ def fingerprint(h: Harness) -> str:
     try:
         return _hash_tree(h.source, json.dumps(["setup", h.setup]))
     except OSError as e:
-        raise system.SandboxError(f"harness.{h.name}.source: cannot read {e.filename}: {e.strerror}") from e
+        raise system.SandboxError(f"harness.{h.name}.source: cannot read {e.filename!r}: {e.strerror}") from e
 
 
 def installed(name: str) -> dict[str, str] | None:
@@ -152,7 +152,7 @@ def install(h: Harness, log: IO[str] | None) -> None:
         try:
             sha256 = _hash_tree(new)
         except OSError as e:
-            raise system.SandboxError(f'harness "{h.name}": cannot read {e.filename}: {e.strerror}') from e
+            raise system.SandboxError(f'harness "{h.name}": cannot read {e.filename!r}: {e.strerror}') from e
         if os.path.lexists(tree):
             os.rename(tree, old)
         os.rename(new, tree)
@@ -183,6 +183,7 @@ def _build(h: Harness, new: str, log: IO[str] | None) -> None:
 
 
 def _run_setup(h: Harness, build: str) -> None:
+    system.forget_files()  # what an agent could have left there for this script
     started = time.strftime("%Y%m%dt%H%M%Sz", time.gmtime())
     log_path = f"{constants.LOG_ROOT}/system/setup-{h.name}-{started}.log"
     with (
@@ -211,12 +212,16 @@ def setup_command(h: Harness, build: str) -> list[str]:
         "ProtectSystem=strict",
         f"ReadWritePaths={tree}",
         "ProtectHome=yes",
+        # An agent can open its home to every user, and the homes of earlier runs are kept. This script has internet.
+        # journald writes messages of the highest priority to the owner's terminal as they are.
+        f"InaccessiblePaths={constants.LOG_ROOT} {constants.STATE} {constants.ETC} /run/systemd/journal",
         "PrivateTmp=yes",
         "PrivateDevices=yes",
         "NoNewPrivileges=yes",
         "CapabilityBoundingSet=",
         "RestrictSUIDSGID=yes",
-        "RemoveIPC=yes",  # also what it left in /dev/shm, which is the host's even with PrivateDevices
+        "PrivateIPC=yes",  # RemoveIPC does not find shared memory that was given to another user
+        "RemoveIPC=yes",  # what it left in /dev/shm, which is the host's even with PrivateDevices and PrivateIPC
         "KillMode=control-group",
         # At once: if systemd has to wait for a process that ignores SIGTERM, it calls the whole setup a failure.
         "KillSignal=SIGKILL",

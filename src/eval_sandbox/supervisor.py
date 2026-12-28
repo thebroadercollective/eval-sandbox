@@ -410,6 +410,9 @@ def agent_argv(limits: Limits, req: Request, tty_path: str | None) -> list[str]:
         "ProtectSystem=strict",
         f"InaccessiblePaths={constants.LOG_ROOT} {constants.STATE} {constants.ETC} /dev/mqueue",
         "ProtectProc=invisible",
+        # The kernel deletes all shared memory, semaphores and queues of a namespace with its last process. RemoveIPC
+        # alone does not find those that were given to another user. It is there for /dev/shm.
+        "PrivateIPC=yes",
         "RemoveIPC=yes",
         "UMask=0022",
         "NoNewPrivileges=yes",
@@ -1034,6 +1037,7 @@ class Supervisor(_Run):
         )
 
     def _prepare(self) -> None:
+        system.forget_files()
         if skipped := rundir.prepare_agent_dirs(self.run_id, self.req.workdir):
             more = f" and {len(skipped) - 20} more" if len(skipped) > 20 else ""
             self.warn("workdir_skipped", f"not copied into the work directory: {', '.join(skipped[:20])}{more}")

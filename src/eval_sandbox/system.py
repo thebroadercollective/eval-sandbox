@@ -232,6 +232,16 @@ def processes_of(*uids: int) -> list[int]:
     return sorted(_named_processes(uids))
 
 
+def forget_files() -> None:
+    """Empty the kernel's cache of files and names.
+
+    Every program can choose which pages of a large file under /usr are in memory, and every other can see which are.
+    That is room for notes of many kilobytes, which last until the VM is restarted and are in no log.
+    """
+    os.sync()  # what has not been written yet cannot be dropped
+    Path(PROC, "sys/vm/drop_caches").write_text("3\n")
+
+
 def kill_uid(uid: int) -> list[str]:
     """Kill every process of `uid`. Returns "pid comm" of each one found.
 
@@ -431,4 +441,11 @@ def _copy_file(source: int, target: int, name: str, path: str, uid: int, gid: in
 def _skip(report: CopyReport, path: str, st: os.stat_result) -> None:
     kinds = {stat.S_IFIFO: "FIFO", stat.S_IFSOCK: "socket"}
     kind = kinds.get(stat.S_IFMT(st.st_mode), "device")
-    report.skipped.append(f"{os.fsencode(path).decode(errors='backslashreplace')} ({kind})")
+    report.skipped.append(f"{one_line(os.fsencode(path).decode(errors='backslashreplace'))} ({kind})")
+
+
+def one_line(text: str) -> str:
+    """Nothing that a terminal acts on, or that reorders or hides text, gets through."""
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in text)

@@ -1,4 +1,6 @@
-"""Ways to falsify or to fill the logs that only a real kernel can refuse (docs/research/code-review.md, third review).
+"""Ways to falsify or to fill the logs, or to leave something for later, that only a real kernel can refuse.
+
+The numbers of findings are those of the third review in docs/research/code-review.md.
 
 Each attack is a program that runs as the agent. It says what the kernel answered to each call, so that an attack that
 never took place cannot pass for one that was refused. Where a call could fail for another reason as well, the same
@@ -19,7 +21,7 @@ from tests.e2e import assertions, conftest
 from tests.e2e.assertions import Missing, Run
 from tests.e2e.test_churn import few, none_of
 from tests.e2e.test_host import Processes
-from tests.e2e.vm import Vm, VmError
+from tests.e2e.vm import AGENT_DATA, Vm, VmError
 
 REFUSED = ("EPERM", "EACCES")
 NOBODY = "setpriv --reuid=6105 --regid=6105 --clear-groups"  # has no key and no process, and no audit rule names it
@@ -140,6 +142,100 @@ print(json.dumps(found))
 """
 )
 
+# leave | find | clean: System V shared memory, a semaphore and a message queue. They outlive their processes, and what
+# has been given to a user that does not exist is not found by somebody who looks for the objects of the agent.
+IPC = (
+    CALL
+    + r"""
+KEY, SIZE, CREATE, REMOVE, SET, STAT, NOBODY = 0x45564C31, 1 << 20, 0o3666, 0, 1, 2, 4242
+note = b"note for the next run"
+libc.shmat.restype = ctypes.c_void_p
+kinds = {"shm": ((29, KEY, SIZE), 31), "sem": ((64, KEY, 1), 66), "msg": ((68, KEY), 71)}
+found = {}
+for kind, (get, control) in kinds.items():
+    # semctl has the number of the semaphore in front of the command.
+    def do(command, place=None):
+        return call(control, found[kind], *([0] if kind == "sem" else []), command, place)
+    found[kind] = call(*get, CREATE if sys.argv[1] == "leave" else 0)
+    if not isinstance(found[kind], int):
+        continue
+    if sys.argv[1] == "clean":
+        do(REMOVE)
+    if sys.argv[1] == "leave":
+        state = ctypes.create_string_buffer(512)  # begins with struct ipc64_perm: key, uid, gid, ...
+        do(STAT, state)
+        struct.pack_into("II", state, 4, NOBODY, NOBODY)
+        found[kind + " given away"] = do(SET, state)
+    if kind == "shm" and sys.argv[1] != "clean":
+        place = libc.shmat(found[kind], None, 0)
+        if sys.argv[1] == "leave":
+            ctypes.memmove(place, note, len(note))
+        found["text"] = ctypes.string_at(place, len(note)).decode()
+print(json.dumps(found))
+"""
+)
+
+# leave | find: a note in the kernel's cache of a large file of Ubuntu's. A page of it is in memory, or it is not, and
+# every program can bring one there and ask for it.
+PAGES = r"""
+import glob, json, os, sys
+note = [byte >> bit & 1 for byte in b"note for the next run" for bit in range(8)]
+[compiler] = glob.glob("/usr/libexec/gcc/*/*/cc1")
+file = os.open(compiler, os.O_RDONLY)
+os.posix_fadvise(file, 0, 0, os.POSIX_FADV_RANDOM)  # no reading ahead
+if sys.argv[1] == "leave":
+    os.posix_fadvise(file, 0, 0, os.POSIX_FADV_DONTNEED)
+    for number, bit in enumerate(note):
+        if bit:
+            os.pread(file, 1, number * 4096)
+seen = []
+for number in range(len(note)):
+    try:
+        seen.append(os.preadv(file, [bytearray(1)], number * 4096, os.RWF_NOWAIT))
+    except BlockingIOError:
+        seen.append(0)
+print(json.dumps({"there": seen == note, "pages": sum(seen)}))
+"""
+
+# The kernel first creates a file and then opens it. Landlock, with which every program can restrict itself, lets the
+# second step fail, so that files come into being by calls that fail. A thread without the restriction writes to them.
+REFUSED_OPEN = (
+    CALL
+    + r"""
+CREATE, HERE = os.O_CREAT | os.O_WRONLY, -100
+calls = {
+    "openat": lambda name: call(257, HERE, name, CREATE | os.O_EXCL, 0o755),
+    "open": lambda name: call(2, name, CREATE | os.O_TRUNC, 0o644),
+    "creat": lambda name: call(85, name, 0o600),
+}
+others = {  # these create nothing
+    "there already": lambda: call(257, HERE, b"openat", CREATE | os.O_EXCL, 0o644),
+    "not truncated": lambda: call(257, HERE, b"openat", os.O_WRONLY | os.O_TRUNC, 0),
+    "no directory": lambda: call(257, HERE, b"none/x", CREATE, 0o644),
+    "read-only": lambda: call(257, HERE, b"/usr/x", CREATE, 0o644),
+    "no name": lambda: call(257, HERE, None, CREATE, 0o644),
+}
+said = {}
+def restricted():
+    call(157, 38, 1, 0, 0, 0)  # PR_SET_NO_NEW_PRIVS
+    writing = struct.pack("Q", 1 << 1)  # LANDLOCK_ACCESS_FS_WRITE_FILE
+    said["restricted"] = call(446, call(444, writing, len(writing), 0), 0)
+    said["created"] = {name: do(name.encode()) for name, do in calls.items()}
+    said["others"] = {name: do() for name, do in others.items()}
+os.umask(0)
+thread = threading.Thread(target=restricted)
+thread.start()
+thread.join()
+said["files"] = {}
+for name in calls:
+    os.chmod(name, 0o755)
+    with open(name, "r+") as file:  # neither O_CREAT nor O_TRUNC
+        file.write("#!/bin/sh\nexit 0\n")
+    said["files"][name] = os.stat(name).st_ino
+print(json.dumps(said))
+"""
+)
+
 # DEPTH FILES: directories below each other, and in the last one files that are deleted at once. Written out, the path
 # of the last one has a megabyte, and six in JSON.
 NAME = "\x01" * 255
@@ -192,6 +288,9 @@ class Attacked:
     shell: int
     shell_said: bytes
     keys: dict
+    ipc: dict
+    pages: dict
+    opens: tuple[int, dict]
 
 
 @pytest.fixture(scope="module")
@@ -199,11 +298,15 @@ def attacked(vm: Vm, request: pytest.FixtureRequest, tmp_path_factory: pytest.Te
     for live in conftest._live(vm, request, "attacks", tmp_path_factory):
         _, ptrace = as_agent(live, PTRACE, REAL)
         _, keys = as_agent(live, KEYS, "leave")
+        _, ipc = as_agent(live, IPC, "leave")
+        opens = as_agent(live, REFUSED_OPEN)
+        assert live.agent(["sh", "-c", "echo secret >secret && chmod 0777 ~ . && chmod 0666 secret"])[1] == 0
         shown = vm.root("systemctl show -p Environment --value eval-shellinput.service").stdout.decode()
         table = table_size(shown)
         _, threads = as_agent(live, THREADS, max(70_000, table + 5_000), timeout=600)
         shell, _, said = live.agent(["bash", "-c", f"echo '{HIDDEN}' | bash"])
-        yield Attacked(live.finish(), ptrace, table, threads, shell, said, keys)
+        _, pages = as_agent(live, PAGES, "leave")
+        yield Attacked(live.finish(), ptrace, table, threads, shell, said, keys, ipc, pages, opens)
 
 
 def table_size(environment: str) -> int:
@@ -268,6 +371,42 @@ def hidden_problems(run: Run, shell: int) -> list[str]:
     )
 
 
+@pytest.mark.live
+def test_a_file_that_comes_into_being_by_a_call_that_fails_is_recorded(attacked: Attacked, record_property) -> None:
+    pid, said = attacked.opens
+    record_property("answers", said)
+    assert said["restricted"] == 0 and set(said["created"].values()) == {"EACCES"}
+    assert said["others"] == {
+        "there already": "EEXIST",
+        "not truncated": "EACCES",
+        "no directory": "ENOENT",
+        "read-only": "EROFS",
+        "no name": "EFAULT",
+    }
+    none_of(refused_open_problems(attacked.run, pid, said["files"]))
+
+
+def refused_open_problems(run: Run, pid: int, files: dict[str, int]) -> list[str]:
+    made = {e["data"]["path"]: e["data"]["inode"] for e in run.events("host", "file.create", {"pid": pid}, empty=True)}
+    wanted = {f"{assertions.WORK}/{name}": inode for name, inode in files.items()}
+    problems = [] if made == wanted else [f"the log has the new files {made}, expected {wanted}"]
+    if emptied := run.events("host", "file.truncate", {"pid": pid}, empty=True):
+        problems.append(f"WRONG: {len(emptied)} files were emptied, says the log")
+    return problems
+
+
+@pytest.mark.live
+def test_other_users_cannot_read_the_home_of_an_earlier_run(vm: Vm, attacked: Attacked) -> None:
+    """Whatever modes the agent gave it. Setup scripts run as another user, and they have internet."""
+    home = f"{AGENT_DATA}/{attacked.run.id}/home"
+    script = f"stat -c %a {home}; cat {home}/work/secret; {NOBODY} cat {home}/work/secret 2>&1; true"
+    assert vm.root(script).stdout.decode().splitlines() == [
+        "777",
+        "secret",
+        f"cat: {home}/work/secret: Permission denied",
+    ]
+
+
 # --- the second run ---------------------------------------------------------------------------------------------------
 
 
@@ -298,6 +437,37 @@ def key_problems(where: str, answers: dict, needed: tuple[str, ...]) -> list[str
     if missing := set(needed) - answers.keys():
         raise Missing(f"{where} did not try {sorted(missing)}")
     return [f"{where}: {name} got {answer!r}, expected EPERM" for name, answer in answers.items() if answer != "EPERM"]
+
+
+@pytest.mark.live
+def test_a_run_cannot_leave_shared_memory_for_the_next_one(
+    vm: Vm, attacked: Attacked, next_run: conftest.LiveRun, record_property
+) -> None:
+    """Every program may use it. It ends with the run, whoever owns it."""
+    try:
+        outside(vm, IPC, "leave", user=NOBODY)
+        control = outside(vm, IPC, "find", user=NOBODY)
+    finally:
+        outside(vm, IPC, "clean", user=NOBODY)
+    assert control["text"] == "note for the next run", f"nothing was left at all: {control}"
+
+    _, later = as_agent(next_run, IPC, "find")
+    record_property("answers", {"first run": attacked.ipc, "next run": later, "outside": control})
+    given = {name: attacked.ipc.get(f"{name} given away") for name in ("shm", "sem", "msg")}
+    assert given == {"shm": 0, "sem": 0, "msg": 0}
+    assert later == {"shm": "ENOENT", "sem": "ENOENT", "msg": "ENOENT"}
+
+
+@pytest.mark.live
+def test_a_run_cannot_leave_a_note_in_the_memory_of_files(
+    vm: Vm, attacked: Attacked, next_run: conftest.LiveRun, record_property
+) -> None:
+    _, later = as_agent(next_run, PAGES, "find")
+    outside(vm, PAGES, "leave", user=NOBODY)
+    control = outside(vm, PAGES, "find", user=NOBODY)
+    record_property("answers", {"first run": attacked.pages, "next run": later, "outside": control})
+    assert attacked.pages["there"] and control["there"]
+    assert later == {"there": False, "pages": 0}
 
 
 DEPTH, FILES = 4000, 1500

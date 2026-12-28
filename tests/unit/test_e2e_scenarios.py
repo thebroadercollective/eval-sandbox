@@ -111,7 +111,8 @@ def test_scripts_for_the_vm_are_valid(name: str) -> None:
 
 def test_programs_for_the_vm_can_be_compiled() -> None:
     ours = (failures.FLOOD, failures.FORK_BOMB, failures.MEMORY_HOG, failures.SEND, churn_tests.SAMPLER)
-    for text in (*ours, attacks.PTRACE, attacks.THREADS, attacks.KEYS, attacks.DEEP):
+    theirs = (attacks.PTRACE, attacks.THREADS, attacks.KEYS, attacks.IPC, attacks.PAGES, attacks.REFUSED_OPEN)
+    for text in (*ours, *theirs, attacks.DEEP):
         compile(text, "program", "exec")
 
 
@@ -881,7 +882,7 @@ def test_refused_packets_are_compared_with_their_calls(tmp_path: Path) -> None:
 
 
 # --- the attacks ------------------------------------------------------------------------------------------------------
-# Three of the programs make system calls by number, and here those numbers mean something else. Only DEEP can run.
+# Most of the programs make system calls by number, and here those numbers mean something else. Only DEEP can run.
 
 
 def attack_log(folder: Path, *events: tuple[str, dict, int]) -> Run:
@@ -929,6 +930,18 @@ def test_a_keyring_that_answers_is_noticed() -> None:
     assert attacks.key_problems("here", refused | {"search": 123456}, ("search",))
     with pytest.raises(Missing):
         attacks.key_problems("here", refused, ("search", "add"))
+
+
+def test_a_missing_file_is_noticed(tmp_path: Path) -> None:
+    files = {"openat": 5, "creat": 6}
+    made = [("file.create", {"path": f"{assertions.WORK}/{name}", "inode": n}, 7) for name, n in files.items()]
+    other = ("file.create", {"path": f"{assertions.WORK}/other", "inode": 9}, 8)
+    emptied = ("file.truncate", {"path": f"{assertions.WORK}/openat", "inode": 5}, 7)
+    assert attacks.refused_open_problems(attack_log(tmp_path / "good", *made, other), 7, files) == []
+    assert "expected" in attacks.refused_open_problems(attack_log(tmp_path / "one", made[0]), 7, files)[0]
+    assert "expected" in attacks.refused_open_problems(attack_log(tmp_path / "none", other), 7, files)[0]
+    [problem] = attacks.refused_open_problems(attack_log(tmp_path / "emptied", *made, emptied), 7, files)
+    assert "WRONG" in problem
 
 
 @pytest.fixture(scope="module")

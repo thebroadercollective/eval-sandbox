@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import inspect
 import io
 import json
@@ -50,6 +51,7 @@ def builder(root, monkeypatch) -> Builder:
     monkeypatch.setattr(provision, "LINGER", f"{root}/linger")
     monkeypatch.setattr(system, "kill_uid", lambda uid: fake.events.append(f"kill {uid}") or [])
     monkeypatch.setattr(system, "processes_of", lambda *uids: fake.survivors)
+    monkeypatch.setattr(system, "forget_files", lambda: fake.events.append("forget files"))
     copy_tree = system.copy_tree
 
     def recorded(src, dst, **owner):
@@ -249,7 +251,7 @@ def test_reinstalling_replaces_the_whole_tree(builder, source):
 
 
 def test_setup_command_is_the_reviewed_one(source):
-    """Section 4.6 of the installer plan, plus RemoveIPC and the shell. Each property is a restriction."""
+    """Section 4.6 of the installer plan. Each property is a restriction."""
     h = make(source, name="n", setup="./bin/setup.sh")
     assert harness.setup_command(h, "/var/lib/eval-sandbox/build/n") == [
         *("systemd-run", "--unit=eval-setup-n", "--wait", "--collect", "--pipe", "--quiet"),
@@ -257,8 +259,11 @@ def test_setup_command_is_the_reviewed_one(source):
         *("-p", "User=eval-build", "-p", "Group=eval-build", "-p", "WorkingDirectory=/opt/harness/n"),
         *("-p", "BindPaths=/var/lib/eval-sandbox/build/n:/opt/harness/n"),
         *("-p", "ProtectSystem=strict", "-p", "ReadWritePaths=/opt/harness/n", "-p", "ProtectHome=yes"),
+        "-p",
+        "InaccessiblePaths=/var/log/eval-sandbox /var/lib/eval-sandbox /etc/eval-sandbox /run/systemd/journal",
         *("-p", "PrivateTmp=yes", "-p", "PrivateDevices=yes", "-p", "NoNewPrivileges=yes"),
-        *("-p", "CapabilityBoundingSet=", "-p", "RestrictSUIDSGID=yes", "-p", "RemoveIPC=yes"),
+        *("-p", "CapabilityBoundingSet=", "-p", "RestrictSUIDSGID=yes"),
+        *("-p", "PrivateIPC=yes", "-p", "RemoveIPC=yes"),
         *("-p", "KillMode=control-group", "-p", "KillSignal=SIGKILL", "-p", "RuntimeMaxSec=3300"),
         *("-p", "UMask=0022", "-p", "LimitCORE=0"),
         *("--setenv=HOME=/opt/harness/n", "--setenv=XDG_CACHE_HOME=/tmp/cache"),
@@ -306,7 +311,7 @@ def test_nothing_is_copied_before_everything_of_the_script_is_dead(builder, sour
     harness.install(make(source, setup="agent"), None)
     end = ["stop eval-setup-x.service", f"kill {BUILD_UID}"]
     # The first pair is for a unit that outlived an interrupted `apply`.
-    assert builder.events == [*end, "copy source to x", "setup", *end, "copy x to .x.new"]
+    assert builder.events == [*end, "copy source to x", "forget files", "setup", *end, "copy x to .x.new"]
 
 
 def test_a_surviving_process_stops_the_installation(builder, source):
@@ -430,6 +435,34 @@ def test_a_tree_that_cannot_be_copied_is_a_message(builder, source):
         failed_install(builder, make(source, setup="agent"), 'harness "x": cannot copy')
     finally:
         sys.setrecursionlimit(limit)
+
+
+# Sets the clipboard, begins a line of its own, clears the screen (as one character, U+009B), and turns text around.
+EVIL = "\x1b]52;c;ZXZpbA==\x07\r\nharness \x9b2J\u202e"
+
+
+def test_names_that_a_script_chose_cannot_control_the_terminal(builder, source, capsys):
+    builder.script = lambda build: os.mkfifo(build / EVIL)
+    log = io.StringIO()
+    harness.install(make(source, setup="agent"), log)
+    for text in (capsys.readouterr().out, log.getvalue()):
+        assert text.isascii() and text.count("\n") == 1 and text[:-1].isprintable()
+        assert "not copied: \\x1b]52;c;ZXZpbA==\\x07\\r\\nharness \\x9b2J\\u202e (FIFO)" in text
+
+
+@pytest.mark.parametrize("where", ["source", "result of the script"])
+def test_names_in_error_messages_cannot_control_the_terminal(builder, source, monkeypatch, where):
+    """Copying never uses whole paths, but hashing does, and these can become too long."""
+
+    def fails(root, start=""):
+        if bool(start) == (where == "source"):
+            raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), f"{root}/{EVIL}")
+        return "0" * 64
+
+    monkeypatch.setattr(harness, "_hash_tree", fails)
+    with pytest.raises(system.SandboxError, match="cannot read .*: File name too long") as caught:
+        harness.install(make(source, setup="agent"), None)
+    assert str(caught.value).isprintable()
 
 
 # --- prune ------------------------------------------------------------------------------------------------------------

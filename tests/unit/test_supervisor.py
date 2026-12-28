@@ -527,6 +527,7 @@ def new_machine(root: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], Mac
     monkeypatch.setattr(supervisor._Guard, "end", lambda guard: now["machine"].guards.pop(guard, None))
     monkeypatch.setattr(system, "processes_of", processes_of)
     monkeypatch.setattr(system, "kill_uid", kill_uid)
+    monkeypatch.setattr(system, "forget_files", lambda: now["machine"].step("forget files"))
     monkeypatch.setattr(supervisor, "_rebuild", rebuild)
 
     def make() -> Machine:
@@ -604,6 +605,7 @@ def test_a_good_run_goes_through_every_step_in_order(machine: Machine) -> None:
     current = f"{constants.AGENT_DATA}/current"
     assert [step.replace(f" {RUN}", "") for step in steps] == [
         "emit run.start",
+        "forget files",
         f"rm -rf --one-file-system -- {current}",
         "dpkg-query -W -f ${Package}\t${Version}\t${db:Status-Status}\n",
         "nft -j list counters table inet eval_sandbox",
@@ -2029,6 +2031,7 @@ def expected_argv(tty: bool) -> list[str]:
         "ProtectSystem=strict",
         "InaccessiblePaths=/var/log/eval-sandbox /var/lib/eval-sandbox /etc/eval-sandbox /dev/mqueue",
         "ProtectProc=invisible",
+        "PrivateIPC=yes",
         "RemoveIPC=yes",
         "UMask=0022",
         "NoNewPrivileges=yes",

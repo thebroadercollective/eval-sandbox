@@ -300,15 +300,16 @@ def ensure_volumes(cfg: Config, facts: Facts) -> list[str]:
     """The two file systems of fixed size, so that the agent cannot use up the space of the logs."""
     units = {os.path.basename(file.path): file for file in render.render_all(cfg, facts) if file.action == "volume"}
     changes = []
-    for image, where, size in (
-        (f"{constants.STATE}/volumes/log.img", constants.LOG_ROOT, cfg.logging.volume_size),
-        (f"{constants.STATE}/volumes/agent.img", constants.AGENT_DATA, cfg.agent.disk),
+    for image, where, size, mode in (
+        (f"{constants.STATE}/volumes/log.img", constants.LOG_ROOT, cfg.logging.volume_size, 0o711),
+        # Only for root: it has the homes of all runs, and an agent can open its home to every user.
+        (f"{constants.STATE}/volumes/agent.img", constants.AGENT_DATA, cfg.agent.disk, 0o700),
     ):
         changes += _ensure_image(image, size)
         changes += _ensure_mounted(where, units[mount_unit(where)])
         changes += _ensure_filesystem_size(image, size)
         # Only now: below an unmounted mount point, these would land on the root disk.
-        changes += _ensure_directory(where, 0o711)
+        changes += _ensure_directory(where, mode)
     for name in ("audit", "system"):
         changes += _ensure_directory(f"{constants.LOG_ROOT}/{name}", 0o700)
     return changes

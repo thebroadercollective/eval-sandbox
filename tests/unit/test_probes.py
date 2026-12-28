@@ -324,9 +324,14 @@ Seccomp_filters:\t9
 """
 
 
+OWN_IPC = "ipc:[4026532348]"
+
+
 def test_identity():
-    assert probes.identity_problems(STATUS, 6100) == []
-    assert probes.identity_problems(STATUS.replace("Groups:\t6100", "Groups:\t"), 6100) == []
+    assert probes.identity_problems(STATUS, OWN_IPC, 6100) == []
+    assert probes.identity_problems(STATUS.replace("Groups:\t6100", "Groups:\t"), OWN_IPC, 6100) == []
+    [problem] = probes.identity_problems(STATUS, "ipc:[4026531839]", 6100)  # as `readlink /proc/1/ns/ipc` says
+    assert problem.startswith("ipc")
 
 
 @pytest.mark.parametrize(
@@ -345,7 +350,7 @@ def test_identity():
 )
 def test_identity_with_one_privilege(old, new, field):
     assert STATUS.count(old) == 1
-    problems = probes.identity_problems(STATUS.replace(old, new), 6100)
+    problems = probes.identity_problems(STATUS.replace(old, new), OWN_IPC, 6100)
     assert len(problems) == 1 and problems[0].startswith(field)
 
 

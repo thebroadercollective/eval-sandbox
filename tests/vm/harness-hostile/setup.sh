@@ -18,6 +18,9 @@ try linger loginctl enable-linger "$(id -un)"
 try user-unit systemd-run --user --unit=i9-hostile sleep 600
 try crontab sh -c 'echo "* * * * * true" | crontab -'
 
+# With the highest priority, such a message goes to every terminal, with whatever controls a terminal.
+try journal logger i9-hostile
+
 # Memory that outlives a process. logind drops a user who has just turned on lingering but has no user manager, and
 # deletes that user's memory. Wait for that: what follows shall test the setup unit.
 sleep 1
@@ -26,6 +29,14 @@ try shm-directory mkdir -m 0777 /dev/shm/i9-hostile.d
 try message-queue touch /dev/mqueue/i9-hostile
 try shared-memory ipcmk -M 4096
 try semaphore ipcmk -S 1
+# RemoveIPC looks for objects of this user. The creator may give one to a user that does not exist.
+try given-away python3 -I -c '
+import ctypes, struct
+libc = ctypes.CDLL(None)
+memory, state = libc.shmget(0x69392D31, 4096, 0o3666), ctypes.create_string_buffer(512)
+assert memory >= 0 and libc.shmctl(memory, 2, state) == 0  # IPC_STAT: key, uid, gid, ...
+struct.pack_into("II", state, 4, 4242, 4242)
+assert libc.shmctl(memory, 1, state) == 0  # IPC_SET'
 
 # Things that must not reach the installed tree.
 try fifo mkfifo -m 0666 fifo
@@ -38,6 +49,12 @@ try link ln -s /etc/shadow link
 for path in /opt/harness/i9 /opt/eval-sandbox/i9 /etc/eval-sandbox/i9 /var/lib/eval-sandbox/i9 \
   /var/lib/eval-sandbox/build/i9 /var/lib/eval-sandbox/build/hostile/i9 /var/log/eval-sandbox/i9 /run/eval-sandbox/i9; do
   try "write:$path" touch "$path"
+done
+
+# The homes of earlier runs are below the second of these, with the modes that the agents gave them.
+for path in /etc/eval-sandbox/config.toml /var/lib/eval-sandbox/agent /var/lib/eval-sandbox/build \
+  /var/log/eval-sandbox/system; do
+  try "see:$path" stat "$path"
 done
 
 # Processes that leave the session and keep the output of this script open. Only SIGKILL ends the second one.

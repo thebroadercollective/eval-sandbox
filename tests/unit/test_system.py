@@ -6,6 +6,7 @@ import socket
 import stat
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,16 @@ def python(code: str) -> list[str]:
 
 def mode(path: Path) -> int:
     return stat.S_IMODE(path.lstat().st_mode)
+
+
+def test_files_are_written_before_they_are_forgotten(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    said = tmp_path / "sys/vm/drop_caches"
+    said.parent.mkdir(parents=True)
+    before = []
+    monkeypatch.setattr(system, "PROC", str(tmp_path))
+    monkeypatch.setattr(os, "sync", lambda: before.append(said.exists()))
+    system.forget_files()
+    assert (before, said.read_text()) == ([False], "3\n")
 
 
 # --- run --------------------------------------------------------------------------------------------------------------
@@ -453,6 +464,14 @@ def test_copy_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert (dst / "plain").stat().st_mtime_ns // 1000 == old // 1000
     assert (report.files, report.bytes) == (4, 3_000_004)
     assert report.skipped == ["socket (socket)", "sub/fifo (FIFO)"]
+
+
+def test_what_copy_tree_skipped_can_be_printed(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    os.mkfifo(src / "a\x1b[2J\nb\u202e\N{LATIN SMALL LETTER E WITH ACUTE}")
+    skipped = system.copy_tree(src, tmp_path / "dst", **ME).skipped
+    assert [unicodedata.normalize("NFC", line) for line in skipped] == ["a\\x1b[2J\\nb\\u202e\xe9 (FIFO)"]
 
 
 def test_copy_tree_gives_everything_to_the_owner_but_directories_last(

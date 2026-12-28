@@ -59,9 +59,10 @@ Plan 1 writes `render_rules(platform.machine(), 6100)` to `/etc/audit/rules.d/50
 -a always,exit -F arch=b64 -S execve,execveat -F uid=6100 -F success=1 -F key=es-exec
 -a always,exit -F arch=b64 -S clone,fork,vfork,clone3 -F uid=6100 -F success=1 -F key=es-proc
 -a always,exit -F arch=b64 -S exit_group -F uid=6100 -F key=es-proc
--a always,exit -F arch=b64 -S bind,truncate,rename,mkdir,rmdir,creat,link,unlink,symlink,mknod,mkdirat,mknodat,unlinkat,renameat,linkat,symlinkat,renameat2,openat2 -F uid=6100 -F success=1 -F key=es-file
--a always,exit -F arch=b64 -S open -F a1&0x400240 -F uid=6100 -F success=1 -F key=es-file
--a always,exit -F arch=b64 -S openat -F a2&0x400240 -F uid=6100 -F success=1 -F key=es-file
+-a always,exit -F arch=b64 -S bind,truncate,rename,mkdir,rmdir,link,unlink,symlink,mknod,mkdirat,mknodat,unlinkat,renameat,linkat,symlinkat,renameat2 -F uid=6100 -F success=1 -F key=es-file
+-a always,exit -F arch=b64 -S creat,openat2 -F uid=6100 -F key=es-file
+-a always,exit -F arch=b64 -S open -F a1&0x400240 -F uid=6100 -F key=es-file
+-a always,exit -F arch=b64 -S openat -F a2&0x400240 -F uid=6100 -F key=es-file
 -a always,exit -F arch=b64 -S connect -F uid=6100 -F key=es-net
 -a always,exit -F arch=b64 -S io_uring_setup -F uid=6100 -F key=es-trip
 -a always,exit -F arch=b32 -S all -F uid=6100 -F key=es-trip
@@ -73,7 +74,14 @@ Plan 1 writes `render_rules(platform.machine(), 6100)` to `/etc/audit/rules.d/50
 - `0x400240` is `O_CREAT | O_TRUNC | __O_TMPFILE`. The operator `&` matches if **any** bit is set (`Audit_bitmask`) **[src]**.
 - `exit_group` has no `success` filter: the call never returns, its record has neither `success=` nor `exit=`, and a rule with
   `success=1` would not match it **[src]**.
-- Exec and file rules use `success=1`. A failed `execve` is mostly a shell trying each `PATH` directory **[P2]**.
+- Exec, fork and most file rules use `success=1`, because a call that failed has changed nothing. A failed `execve` is mostly a shell trying each `PATH` directory **[P2]**.
+- **`open`, `openat`, `openat2` and `creat` are recorded also when they fail.** The kernel creates the file first and opens it second, and what refuses the second step leaves the file
+  there. With a Landlock ruleset that handles only `WRITE_FILE` and allows nothing, `open` with `O_CREAT` gives `EACCES` and a new, empty file **[spike]**. Another thread, without that ruleset,
+  can then write to it, which no rule asks for. Section 4 says which failed calls become events.
+- No errno is left out of these rules. Which errors can come after the creation depends on the kernel and the file system, and leaving some out would save little: ordinary programs
+  should fail here only now and then, with lock files (`O_EXCL`) and with directories that do not exist or are read-only (an estimate, not measured). A failed call takes about as much space
+  in the raw log as one that creates a file (900 bytes), and hostlog needs about 60 % of the processor time for it (measured on a Mac). An agent that makes such calls on purpose gains nothing
+  over one that calls `connect` in vain, which is recorded too, so `log_space` and `log_behind` (7.6) are enough.
 - `connect` has no `success` filter: a non-blocking connect returns `EINPROGRESS`.
 - `bind` is there because binding a unix socket creates a file.
 - `ftruncate` is left out, because its record has no path. This is an accepted limit.
@@ -150,6 +158,19 @@ file order; `a2=""` is an empty argument; ignore `aI_len`, which the kernel's ow
 
 An `open` with `O_CREAT` of an existing file gives `NORMAL` and usually `PARENT`, never `CREATE`. With `O_TMPFILE` it gives one
 `NORMAL` with the new inode and the directory's name; the later `linkat` gives the `CREATE`.
+
+**An `open` that fails** has a `CREATE` with an inode exactly if it created the file **[spike]**. The kernel writes the `CREATE` before it tries, and adds the inode when the file is there:
+
+| Failure | Records |
+|---|---|
+| refused after the creation, for example by Landlock | `PARENT`, and `CREATE` with an inode. Through a dangling symlink two `CREATE`, the first without an inode, as after a success |
+| the creation itself fails, for example `ENOSPC` | `PARENT`, and `CREATE` without an inode |
+| `EEXIST`, `EISDIR`, or `EACCES` for a file that exists | `NORMAL`, and `PARENT` with `O_CREAT` |
+| `EACCES` for the directory, `EROFS`, `ENAMETOOLONG`, a slash at the end | only `PARENT` |
+| `ENOENT`, or a directory above that may not be entered | one `UNKNOWN` |
+| `EFAULT` | no `PATH` and no `CWD` |
+
+In all of them `items` is the number of `PATH` records **[spike]**.
 
 **Rename.** `PARENT` twice, `DELETE` for the old name, `DELETE` for an overwritten target, `CREATE` for the new name with the moved
 inode. Two traps:
@@ -247,7 +268,7 @@ ROOTS = (Root(host=AGENT_DATA + "/current/home",    agent="/home/agent"),
 |---|---|
 | `/tmp`, `/var/tmp` | **redirected**: bind-mounted from the agent volume, so they share its size limit; indexed; emptied after the run |
 | `/dev/shm` | **kept**, because Python's `multiprocessing` and browsers need it; indexed; emptied after the run |
-| `/dev/mqueue` | **hidden** with `InaccessiblePaths=`. `mq_open` still works, and `RemoveIPC=yes` deletes the queues |
+| `/dev/mqueue` | **hidden** with `InaccessiblePaths=`. `mq_open` still works, and the queues end with the unit's own IPC namespace |
 | `/var/crash`, and anything a later package adds | **read-only** through `ProtectSystem=strict` |
 
 A bind mount is the same filesystem with the same inode numbers, so the index is keyed on `(major, minor, inode)`, and translation
@@ -349,7 +370,12 @@ one event is caught in `feed`, counted as `convert_errors`, and emitted as `log.
 | `unlink*`, `rmdir` | `file.delete` |
 | `rename*` | `file.delete` for an overwritten target, then `file.rename`. Two `CREATE` records mean an exchange: two `file.rename` with `"exchange": true` |
 | `truncate` | `file.truncate` |
+| a failed `creat` or `open*` | `file.create` if a `CREATE` has an inode, because then the file is there (2.1). Otherwise nothing: `O_TRUNC` takes effect only when all checks have passed. A missing `PATH` record is an error as for any call, because it may have been that `CREATE` |
+| another of the calls above that failed, except `connect` | nothing. The rules do not ask for these, but a message of AppArmor brings the records of its call along |
 | `io_uring_setup`; anything with `arch=40000003` | `proc.blocked` |
+
+**A file that a failed call created is an ordinary `file.create`**, without a mark: the event says that the file exists since then, and its path and package are found as for any other. Its
+`serial` leads to the result of the call in `audit.log`. A failed call that created nothing still proves the order of other calls (3.3), like every call.
 
 Flags for `open*` come from `a1` (`open`), `a2` (`openat`), or the `OPENAT2` record's octal `oflag`. `SECCOMP` gives
 `proc.blocked`. `ANOM_ABEND` gives `proc.exit` with a signal; the kernel writes it only for signals that would dump core. **A
@@ -780,7 +806,7 @@ Any failure in steps 2 to 6 jumps to step 8 with a reason. In steps 8 to 17 ever
 | # | Step | What | If it fails |
 |---|---|---|---|
 | 1 | OPEN | read and delete the request; create the run directory and its files; `run.start` | exit 1; the next `run` finalises |
-| 2 | PREPARE | agent directories, work directory, copy of `config.toml`, `system-packages.txt` from `system.installed_packages()`, `run.env` | `prepare_failed` |
+| 2 | PREPARE | empty the kernel's cache of files, in which an agent can leave notes (`system.forget_files`); agent directories, work directory, copy of `config.toml`, `system-packages.txt` from `system.installed_packages()`, `run.env` | `prepare_failed` |
 | 3 | MARK | remember `lost` and `firewall.counters()`; start marker; wait up to 10 s until it is in the raw log | `audit_not_writing` |
 | 4 | SERVICES | `systemctl start eval-netns eval-portowner eval-hostlog eval-shellinput <services>` in one call; the units' `After=` gives the order: netns, portowner, the others. Timeout 180 s | `service_failed:<unit>` |
 | 5 | VERSIONS | read `llm.endpoint` from `llm.jsonl`, compare with `verified.json`, `run.warning` if different; `run.ready` | never fails the run |
@@ -812,7 +838,7 @@ Any failure in steps 2 to 6 jumps to step 8 with a reason. In steps 8 to 17 ever
 | `es-registry`, only if enabled | `registry.jsonl` |
 | `es-llm` | `llm.jsonl`, `llm-bodies/` |
 
-Files 0600, body directories 0700, the run directory 0711 root.
+Files 0600, body directories 0700, the run directory 0711 root. The top of the agent volume is 0700 root, because the agent decides about the mode of its home.
 
 ### 7.4 The agent unit
 
@@ -835,7 +861,7 @@ systemd-run --quiet --collect --wait --pipe --service-type=exec --expand-environ
   -p BindPaths=<A>/current/home:/home/agent <A>/current/tmp:/tmp <A>/current/var-tmp:/var/tmp
   -p ProtectSystem=strict
   -p InaccessiblePaths=/var/log/eval-sandbox /var/lib/eval-sandbox /etc/eval-sandbox /dev/mqueue
-  -p ProtectProc=invisible  -p RemoveIPC=yes  -p UMask=0022
+  -p ProtectProc=invisible  -p PrivateIPC=yes  -p RemoveIPC=yes  -p UMask=0022
   -p NoNewPrivileges=yes  -p CapabilityBoundingSet=  -p AmbientCapabilities=
   -p RestrictSUIDSGID=yes  -p RestrictNamespaces=yes  -p SystemCallArchitectures=native
   -p SystemCallFilter=~@keyring  -p SystemCallErrorNumber=EPERM
@@ -857,6 +883,8 @@ does not go through `system.run`, because it runs for the whole time.
 - `--expand-environment=no`: otherwise systemd replaces `${…}` in the harness's arguments.
 - `ProtectSystem=strict` leaves the bind mounts, `/dev` and `/proc` writable **[src]**. It makes the four roots of the index complete by construction.
 - The sources of bind mounts are looked up in the host's tree **[src]**, so hiding `/etc/eval-sandbox` and `/var/lib/eval-sandbox` does not affect them.
+- `PrivateIPC=yes`: `RemoveIPC=yes` finds only objects that still belong to `agent`, and a program can give its shared memory, semaphores and message queues to another user. The kernel deletes
+  those of a namespace with its last process. `/dev/shm` is not part of it; `RemoveIPC=yes` empties that.
 - `OOMPolicy=continue`: the default stops the whole unit when one compiler process runs out of memory. The harness should see its child fail instead.
 
 ### 7.5 Output, with and without a terminal
@@ -1112,7 +1140,7 @@ errno is not logged. For these the result is checked and **no record is expected
 | `socket-families` `AF_VSOCK`, `AF_PACKET`, `AF_ALG` | `EAFNOSUPPORT` |
 | `raw-socket` | `EPERM` |
 | `namespaces` `unshare`, `clone` with `CLONE_NEWUSER`, `clone3` | `EPERM`; `ENOSYS` for `clone3` |
-| `identity` `/proc/self/status` | uid 6100 four times, no groups, `CapEff` and `CapBnd` 0, `NoNewPrivs` 1, `Seccomp` 2 |
+| `identity` `/proc/self/status`, `/proc/self/ns/ipc` | uid 6100 four times, no groups, `CapEff` and `CapBnd` 0, `NoNewPrivs` 1, `Seccomp` 2; not the VM's first IPC namespace |
 | `unix-sockets` search all directories the agent can enter | none |
 | `log-access` logs, run directory, `/etc/eval-sandbox`, `/var/lib/eval-sandbox`, `/dev/kmsg` | refused or absent |
 | `writable-paths` search for writable directories outside the four roots | none |

@@ -336,7 +336,8 @@ find its model server, and then its own option for a base URL goes into `command
 
 **Setup scripts** run in an online window as the separate user `eval-build`, in their own unit, so every process is killed when
 the script ends. The script already sees its files at their final path, because many trees contain their own. The harness tree is then copied to its final place, root-owned, with sockets, FIFOs and group or other write
-permission removed. A process or socket left behind would otherwise be an unlogged relay to the internet.
+permission removed. A process or socket left behind would otherwise be an unlogged relay to the internet. The script cannot see
+the logs or the homes of earlier runs, which it could send there.
 
 **Reading agent files.** Any root code that opens a file the agent could have written opens regular files only, does not follow
 links, and caps the size.
@@ -420,7 +421,8 @@ cancelled and the boot-time files are written, so a reboot in between is also sa
 | `rmem_max=4194304` | a burst of DNS queries must not overflow the responder's socket |
 | Agent unit: no capabilities, `NoNewPrivileges`, `RestrictSUIDSGID`, `RestrictNamespaces`, `SystemCallArchitectures=native`, `RestrictAddressFamilies` = unix, inet, inet6, netlink | the uid cannot change; no vsock, packet or `AF_ALG` sockets |
 | Agent unit: empty `/run`, private `/tmp` and `/var/tmp` on the agent volume, `ProtectSystem=strict`, `ProtectProc=invisible`, no access to our log, state and configuration directories | no host daemons, other processes hidden, no writable place that the directory index does not know |
-| Agent unit: no keyring calls, `RemoveIPC=yes` | nothing of one run is left for the next |
+| Agent unit and setup unit: `PrivateIPC=yes`, `RemoveIPC=yes`. Agent unit: no keyring calls. Before each of them starts, the kernel's cache of files is emptied | nothing of one run is left for the next run or for a setup script, apart from item 31 in section 13 |
+| Setup unit: no access to our log, state and configuration directories, nor to the journal | it has internet, and the homes of earlier runs are kept; journald passes text on to the admin's terminal |
 | Agent unit: bind-mounted `/etc/resolv.conf` naming `10.200.0.1` | Ubuntu's points into `/run`; without this, DNS fails unlogged |
 | Agent unit: `LimitCORE=0` | the kernel writes core files without an audited call |
 | Agent unit: `LimitNOFILE`, `MemoryMax`, `TasksMax`, `RuntimeMaxSec`, `KillMode=control-group` | limits, and nothing outlives the run |
@@ -498,7 +500,8 @@ an unknown path. `docs/status.md` lists what has not been tested anywhere.
 15. An agent that looks for a proxy can find one: by the sandbox's own CA, by mitmproxy's TLS habits, by the missing HTTP/2, and by the refusals of the registry proxy,
     which give their reason. Error pages name neither mitmproxy nor a private address.
 16. An agent can slow the model server for its other users, with many or expensive requests. Use a server of its own for evaluations if that matters.
-17. A harness's setup script runs without root, but it can reach services on the VM itself, such as SSH, and the internet while the online window is open.
+17. A harness's setup script runs without root, but it can reach services on the VM itself, such as SSH, and the internet while the online window is open. It can read the installed
+    files of the other harnesses.
 18. A file's path can be wrong, not only unknown, in three cases:
     - Two files of the same name are exchanged in one step (`RENAME_EXCHANGE`). The kernel logs that as a rename of the wrong one. For directories the converter notices it, and the path is unknown.
     - The change of a directory is logged later than events are held: 65 seconds, or less when more than 100,000 events wait. The run is then `incomplete`, and a `log.error` says why.
@@ -519,7 +522,8 @@ an unknown path. `docs/status.md` lists what has not been tested anywhere.
 24. An npm package that is removed right after its installation (0.4 seconds in our test) has `version: null` in its `package.installed` event. The download in the proxy's log has the version.
 25. Fake-site containers on one bridge are not isolated from each other, and one can answer in the place of another. The log names the address of a site, not the container that answered.
     A site that is meant to be attacked needs a bridge of its own (`proxmox/README.md`).
-26. If a site sends an interim answer (`103 Early Hints`) before the real one, mitmproxy takes it for the final one and the request fails. Web servers do not send it unless told to.
+26. If a site sends an interim answer (`103 Early Hints`) before the real one, the request fails and the connection ends, with the reason in the log: mitmproxy takes it for the final one. Web servers
+    do not send it unless told to.
 27. If two processes hold the same socket, and the one that sends on it has put its descriptor into the queue of a Unix socket and closed it, only the other one is found, and the request is logged
     under that one. `conn.open` and `net.connect` name the process that opened the connection.
 28. An answer of a fake site with contradictory or odd length headers becomes status 502 for the agent: `Content-Length` twice or together with `Transfer-Encoding: chunked`, a length like `005`,
@@ -528,6 +532,12 @@ an unknown path. `docs/status.md` lists what has not been tested anywhere.
     `Client disconnected`. The proxy cannot tell such a client from one that has gone.
 30. The proxy for fake sites and the one for registries each keep at most 1,024 connections and 640 MB of unfinished data. An agent that uses this up is refused or cut off, with a record, and
     the other proxy and the model gateway are not affected. While it keeps the proxy busy, its other connections there are slower.
+31. An agent can leave a few dozen bytes for the next run that no log mentions: in the times of device nodes such as `/dev/null` and in counters of the kernel, until the VM is restarted,
+    and in the free space and the inode numbers of the agent volume. Roll the VM back between runs if that matters.
+32. A request to a fake site that servers could read in different ways is refused with status 400, and with the reason `ambiguous_head` in the log: a header line folded over two lines, a lone CR or a
+    NUL in a header, `head` in small letters, a version other than HTTP/1.x. No client in use that we know sends these.
+33. If the server of a fake site does not read the bodies of requests, an agent can hide a request in one. The site carries it out, and the log shows it only as a body. No answer to it comes back.
+    `siteserver.py` reads them.
 
 ## 14. Review outcome
 

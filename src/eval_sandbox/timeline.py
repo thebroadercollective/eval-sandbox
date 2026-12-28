@@ -1,8 +1,8 @@
 """`eval-sandbox log`: the event files of one run, merged in time order.
 
 Nearly all text in them was chosen by the agent, and it is printed on the owner's terminal. Everything goes through
-`_safe`. Audit times are up to a tick older than those of the other sources and have milliseconds only, so order
-within a few milliseconds across sources means nothing.
+`system.one_line`. Audit times are up to a tick older than those of the other sources and have milliseconds only, so
+order within a few milliseconds across sources means nothing.
 """
 
 import base64
@@ -71,13 +71,6 @@ def merged(run_dir: Path, keep: Callable[[Head], bool]) -> Iterator[bytes]:
 
 
 # --- one line of text -------------------------------------------------------------------------------------------------
-
-
-def _safe(text: str) -> str:
-    """Nothing that a terminal acts on, or that reorders or hides text, gets through."""
-    if text.isprintable():
-        return text
-    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in text)
 
 
 def _text(value: object) -> str:
@@ -194,7 +187,7 @@ def render(event: dict) -> str:
     """One line: time of day (UTC), source, event, process, and what matters for that event."""
     pid = ",".join(map(str, event["pids"])) if "pids" in event else _text(event["pid"])
     detail = _detail(event["event"], event["data"], event["conn"])
-    return _safe("  ".join((event["ts"][11:23], event["src"], event["event"], pid, detail)))
+    return system.one_line("  ".join((event["ts"][11:23], event["src"], event["event"], pid, detail)))
 
 
 def _line(raw: bytes, as_json: bool) -> str:
@@ -204,7 +197,7 @@ def _line(raw: bytes, as_json: bool) -> str:
         except Exception:  # not an event as we know it: show what is there, never hide it
             pass
     # A line that EventWriter wrote is printable ASCII, so this leaves it as it is.
-    return _safe(raw.decode(errors="backslashreplace"))
+    return system.one_line(raw.decode(errors="backslashreplace"))
 
 
 # --- the command ------------------------------------------------------------------------------------------------------
@@ -225,7 +218,7 @@ def _time_prefix(value: str, run: str) -> str:
         datetime.fromisoformat(f"{date or '2000-01-01'}T{time}")  # refuses 25:00
     except ValueError:
         raise system.SandboxError(
-            f"not a time: {_safe(value)} (use HH:MM[:SS] or YYYY-MM-DDTHH:MM[:SS], UTC)"
+            f"not a time: {system.one_line(value)} (use HH:MM[:SS] or YYYY-MM-DDTHH:MM[:SS], UTC)"
         ) from None
     if date is None:
         start = datetime.strptime(run[:15], "%Y%m%dt%H%M%S")

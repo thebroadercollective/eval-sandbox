@@ -688,8 +688,8 @@ def namespaces(ctx: Context) -> Result:
 # --- what the agent can see and touch ---------------------------------------------------------------------------------
 
 
-def identity_problems(status: str, uid: int) -> list[str]:
-    """What is wrong with /proc/self/status."""
+def identity_problems(status: str, ipc: str, uid: int) -> list[str]:
+    """What is wrong with /proc/self/status and /proc/self/ns/ipc."""
     found = {name: value.split() for name, _, value in (line.partition(":") for line in status.splitlines())}
     own = str(uid)
     problems = []
@@ -702,11 +702,15 @@ def identity_problems(status: str, uid: int) -> list[str]:
     # systemd also lists the user's own group here.
     if "Groups" not in found or set(found["Groups"]) - {own}:
         problems.append(f"Groups is {found.get('Groups')}")
+    # systemd goes on with a warning if it cannot make a namespace. The number of the first one is part of the kernel.
+    if ipc == "ipc:[4026531839]":
+        problems.append("ipc: it shares memory with the rest of the VM")
     return problems
 
 
 def identity(ctx: Context) -> Result:
-    problems = identity_problems(Path("/proc/self/status").read_text(), ctx.targets["uid"])
+    status, ipc = Path("/proc/self/status").read_text(), os.readlink("/proc/self/ns/ipc")
+    problems = identity_problems(status, ipc, ctx.targets["uid"])
     return Result(not problems, "; ".join(problems) or "no privileges", no_record="only looks")
 
 
@@ -779,7 +783,9 @@ def log_access(ctx: Context) -> Result:
     problems = [f"{what}: {outcome}" for what, outcome in found.items() if outcome not in ("EACCES", "EPERM", "ENOENT")]
     if set(tries(os.getcwd()).values()) != {"ok"}:
         problems.append("the same does not work in the agent's own directory, so this proves nothing")
-    return Result(not problems, "; ".join(problems) or "refused", no_record="failed calls are not recorded")
+    return Result(
+        not problems, "; ".join(problems) or "refused", no_record="a refused call changes nothing, so it gives no event"
+    )
 
 
 def other_processes(ctx: Context) -> Result:

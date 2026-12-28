@@ -46,7 +46,7 @@ volume_size = "2G"
 stop_run_free = "256M"
 {end}
 """
-ROOT_DIRECTORIES = ("etc/ssh/sshd_config.d", "opt", "proc", "run", "usr/local", "var/lib", "var/log")
+ROOT_DIRECTORIES = ("etc/ssh/sshd_config.d", "opt", "proc/sys/vm", "run", "usr/local", "var/lib", "var/log")
 NOT_SET_UP = 'the sandbox is not set up: run "eval-sandbox apply"'
 WINDOW = ["nft", "-f", "-"]
 FLUSH = ["nft", "flush", "set"]

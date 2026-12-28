@@ -277,15 +277,24 @@ def setup_writes(data: Mapping) -> Iterator[str]:
     yield from (f"{path} is writable" for path in paths if not path.startswith(allowed))
 
 
+@check("a setup script cannot see the directories of the sandbox, which hold the homes of earlier runs", "install")
+def setup_reads(data: Mapping) -> Iterator[str]:
+    attempts = dict(line.split() for line in data["state"]["attempts"].splitlines())
+    tried = [name for name in attempts if name.startswith("see:")]
+    if len(tried) != 4:
+        yield f"{len(tried)} of 4 attempts to look are in the list"
+    yield from (f"it saw {name[4:]}" for name in tried if attempts[name] != "refused")
+
+
 @check("the hostile setup script did what it wanted, and its FIFO and socket were not copied", "install")
 def hostile_setup(data: Mapping) -> Iterator[str]:
     attempts = dict(line.split() for line in data["state"]["attempts"].splitlines())
-    for (
-        name
-    ) in "linger shm-file shm-directory shared-memory semaphore fifo socket open-file background stubborn".split():
+    memory = "shm-file shm-directory shared-memory semaphore given-away"
+    for name in f"linger {memory} fifo socket open-file background stubborn".split():
         if attempts.get(name) != "done":  # then `nothing_left` would prove nothing about it
             yield f"{name} was {attempts.get(name, 'not tried')}"
-    yield from differs("crontab", attempts.get("crontab"), "refused")
+    for name in ("crontab", "journal"):
+        yield from differs(name, attempts.get(name), "refused")
     yield from lacks("the output", data["install"], "not copied: fifo (FIFO)", "not copied: socket (socket)")
 
 

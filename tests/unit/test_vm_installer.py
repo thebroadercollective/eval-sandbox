@@ -54,10 +54,11 @@ BEFORE = {
 }
 ATTEMPTS = "\n".join(
     [
-        *(f"{name} refused" for name in ("user-unit", "crontab", "setuid")),
-        *(f"{name} done" for name in "linger shm-file shm-directory shared-memory semaphore".split()),
+        *(f"{name} refused" for name in ("user-unit", "crontab", "journal", "setuid")),
+        *(f"{name} done" for name in "linger shm-file shm-directory shared-memory semaphore given-away".split()),
         *(f"{name} done" for name in "fifo socket open-file background stubborn".split()),
         *(f"write:/place{number} refused" for number in range(8)),
+        *(f"see:/place{number} refused" for number in range(4)),
     ]
 )
 NOT_SET_UP = result(
@@ -389,11 +390,15 @@ DAMAGE = [
     ("install", "generated/units/names", [], "units_verify"),
     ("install", "state/writable", "/tmp\n/var/crash\n", "setup_writes"),
     ("install", "state/writable", "", "setup_writes"),
-    ("install", "state/attempts", ATTEMPTS.replace("place3 refused", "place3 done"), "setup_writes"),
+    ("install", "state/attempts", ATTEMPTS.replace("write:/place3 refused", "write:/place3 done"), "setup_writes"),
     ("install", "state/attempts", ATTEMPTS.replace("write:/place3 refused\n", ""), "setup_writes"),
+    ("install", "state/attempts", ATTEMPTS.replace("see:/place3 refused", "see:/place3 done"), "setup_reads"),
+    ("install", "state/attempts", ATTEMPTS.replace("see:/place3 refused", ""), "setup_reads"),
     ("install", "state/attempts", ATTEMPTS.replace("stubborn done", "stubborn refused"), "hostile_setup"),
+    ("install", "state/attempts", ATTEMPTS.replace("given-away done", "given-away refused"), "hostile_setup"),
     ("install", "state/attempts", ATTEMPTS.replace("linger done\n", ""), "hostile_setup"),
     ("install", "state/attempts", ATTEMPTS.replace("crontab refused", "crontab done"), "hostile_setup"),
+    ("install", "state/attempts", ATTEMPTS.replace("journal refused", "journal done"), "hostile_setup"),
     ("reboot", "state/packages/snapd", "1", "packages"),
     ("reboot", "state/packages", {"sudo": "1"}, "packages"),
     ("reboot", "before/packages", {}, "packages"),
@@ -672,9 +677,9 @@ def test_setup_scripts_are_valid_and_executable(path: Path) -> None:
 def test_the_hostile_script_makes_every_attempt_that_a_check_asks_for() -> None:
     text = (VM_TESTS / "harness-hostile" / "setup.sh").read_text()
     made = set(re.findall(r"^try ([a-z-]+) ", text, re.M))
-    assert {line.split()[0] for line in ATTEMPTS.splitlines() if "write:" not in line} <= made
-    places = re.search(r"^for path in (.*?); do$", text, re.M | re.S)[1].replace("\\\n", " ").split()
-    assert len(places) == 8
+    assert {line.split()[0] for line in ATTEMPTS.splitlines() if ":" not in line} <= made
+    places = re.findall(r"^for path in (.*?); do$", text, re.M | re.S)
+    assert [len(place.replace("\\\n", " ").split()) for place in places] == [8, 4]
 
 
 def test_the_slow_script_and_the_driver_agree() -> None:

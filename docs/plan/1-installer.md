@@ -929,7 +929,8 @@ group entry fails with status 216 [spike].
   `/usr/sbin/nologin`.
 - Check: name, uid and gid match; the password field in `/etc/shadow` starts with `!`; no other group; no line in `/etc/subuid` or `/etc/subgid` (removed
   with `usermod --del-subuids`/`--del-subgids`). A name or uid used otherwise is an error: `uid 6100 belongs to "<name>": eval-sandbox needs a clean VM`.
-- `agent` and `eval-build` are added to `/etc/cron.deny` and `/etc/at.deny`; `/var/lib/systemd/linger/agent` is removed; `user@6100.service` is masked.
+- `agent` and `eval-build` are added to `/etc/cron.deny` and `/etc/at.deny`; their files in `/var/lib/systemd/linger` are removed; `user@6100.service` and
+  `user@6105.service` are masked. A user manager would run outside of the units that confine them.
 
 **Directories**
 
@@ -939,7 +940,8 @@ group entry fails with status 216 [spike].
 | `/etc/eval-sandbox/ca` | root 0700 |
 | `/var/lib/eval-sandbox`, `/var/lib/eval-sandbox/build` | root 0711 |
 | `/var/lib/eval-sandbox/{volumes,harness}` | root 0700 |
-| `/var/log/eval-sandbox` and `/var/lib/eval-sandbox/agent` (tops of the volumes) | root 0711 |
+| `/var/log/eval-sandbox` (top of the log volume) | root 0711 |
+| `/var/lib/eval-sandbox/agent` (top of the agent volume) | root 0700 |
 | `/var/log/eval-sandbox/{audit,system}` | root 0700 |
 
 `config.toml` is 0600.
@@ -1072,15 +1074,25 @@ setuid bits and open files would have to be cleaned up in place. Instead the bui
      -p User=eval-build -p Group=eval-build -p WorkingDirectory=/opt/harness/<name>
      -p BindPaths=/var/lib/eval-sandbox/build/<name>:/opt/harness/<name>
      -p ProtectSystem=strict -p ReadWritePaths=/opt/harness/<name> -p ProtectHome=yes
+     -p InaccessiblePaths=/var/log/eval-sandbox /var/lib/eval-sandbox /etc/eval-sandbox /run/systemd/journal
      -p PrivateTmp=yes -p PrivateDevices=yes -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes
-     -p KillMode=control-group -p KillSignal=SIGKILL -p RuntimeMaxSec=3300 -p UMask=0022 -p LimitCORE=0
+     -p PrivateIPC=yes -p RemoveIPC=yes -p KillMode=control-group -p KillSignal=SIGKILL -p RuntimeMaxSec=3300 -p UMask=0022 -p LimitCORE=0
      --setenv=HOME=/opt/harness/<name> --setenv=XDG_CACHE_HOME=/tmp/cache --setenv=npm_config_cache=/tmp/npm --setenv=LANG=C.UTF-8
-     -- /usr/bin/env /opt/harness/<name>/<setup>
+     -- /bin/sh -c 'trap "exit 143" HUP INT PIPE TERM; "$0"; exit $?' /opt/harness/<name>/<setup>
    ```
-   `/usr/bin/env` is needed: `systemd-run` looks for the program on the host first [doc: `run.c` v255], and the script exists at that path only inside
-   the unit.
+   - The shell is needed for two reasons: `systemd-run` looks for the program on the host first [doc: `run.c` v255], and the script exists at that path
+     only inside the unit; and systemd counts a script ended by SIGTERM as a success.
+   - `InaccessiblePaths=`: the homes of earlier runs are kept below `/var/lib/eval-sandbox/agent`. An agent owns its home and can open it to every user,
+     and this script has internet. As a second barrier, only root can enter that directory. The journal is hidden because journald writes
+     messages of the priority `emerg` to every terminal, control characters included, and because a script could claim the SSH login for which the trial (4.4)
+     waits. So `logger` fails in a setup script.
+   - Before the script starts, the kernel's cache of files is emptied (`system.forget_files`), and so it is before each run. An agent can leave a note by
+     choosing which pages of a large file under `/usr` are in memory. On the VM the next user read it, and after emptying the cache nothing was left; it took 0.4 s.
+   - `PrivateIPC=`: `RemoveIPC=` looks only for objects that belong to the user, and the user can give shared memory, semaphores and message queues to
+     another one. The kernel deletes those of a namespace with its last process. `RemoveIPC=` is there for `/dev/shm`, which stays the host's.
 4. Failure: `setup of harness "<n>" failed (exit N), see <log>`. The old tree stays, without a stamp, so `run` refuses. Success: `system.kill_uid(6105)`, then
-   `copy_tree(STATE/build/<name>, /opt/harness/.<name>.new)`; print what was skipped; delete the build directory.
+   `copy_tree(STATE/build/<name>, /opt/harness/.<name>.new)`; print what was skipped, with everything in the names that could control a terminal
+   escaped; delete the build directory.
 5. If `command[0]` is inside the harness directory, it must be an executable file in the new tree. Otherwise fail as in step 4:
    `harness "<n>": <path> does not exist or is not executable`. Then hash the new tree: sorted relative paths, types, execute bits, contents and link
    targets. Equal hashes mean equal files. The same version can have another hash each time: two virtual environments made in the same way differ in every

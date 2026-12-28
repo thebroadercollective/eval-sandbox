@@ -103,7 +103,7 @@ The full ruleset of `1-installer.md` section 1.2, with the VM's real addresses, 
 
 Run with the exact audit rules, agent unit and recorder program of `4-telemetry-runs.md`, with the agent's directories on a loop-mounted volume:
 
-- `auditctl -l` prints the nine rules exactly as written, so they can be compared as text.
+- `auditctl -l` prints the rules exactly as written, so they can be compared as text.
 - Renames log the **new** parent first, then the old one, in all three forms tried. Overwriting a file of the same name merges the two `DELETE`
   records as predicted: old name, overwritten file's inode.
 - All 18 syscall events ended with `PROCTITLE`; no serial was missing.
