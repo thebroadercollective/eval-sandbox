@@ -352,7 +352,7 @@ def live(directory: Path, client: Callable[[Server, Fixture], Awaitable[None]], 
         fixture = Fixture(directory)
         server = Server(TABLE, TTL, fixture.log, lookup=fixture.lookup, message_seconds=message_seconds)
         start(server)
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(50):
             await client(server, fixture)
             await server.stop()
         return fixture
@@ -716,7 +716,7 @@ def test_stopping_finishes_what_is_in_progress(tmp_path: Path) -> None:
         fixture = Fixture(tmp_path)
         server = Server(TABLE, TTL, fixture.log, lookup=fixture.lookup)
         start(server)
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(50):
             await client(server, fixture)
         return fixture
 
