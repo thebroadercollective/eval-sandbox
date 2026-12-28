@@ -305,6 +305,13 @@ def test_a_line_names_the_program_that_read_it(machine, monkeypatch, waiting, cl
     machine.program(7, "python3", exe="python3")
     machine.time += 0.002
     reads(7, "print()")
+    machine.syscall(56, pid=7, exit=70, a0="3d0f00", exe="python3")  # a thread
+    machine.program(7, "sh", exe="sh")
+    machine.time += 1
+    reads(7, "perhaps python3, whose threads go on until the arguments of sh are copied")
+    machine.syscall(56, pid=7, exit=71, a0=0, exe="sh")
+    machine.time += 0.002
+    reads(7, "exit")
     machine.exit(7)
     machine.time += 20
     machine.marker("heartbeat", 1)
@@ -320,11 +327,25 @@ def test_a_line_names_the_program_that_read_it(machine, monkeypatch, waiting, cl
         "nobody knows this one": None,
         "exec python3": "/usr/bin/bash",
         "print()": "/usr/bin/python3",
+        "perhaps python3, whose threads go on until the arguments of sh are copied": None,
+        "exit": "/usr/bin/sh",
     }
     assert {e["data"]["text"]: e["data"]["exe"] for e in of(directory, "shell.input")} == expected
     live = content(directory)
     rebuild(directory, machine.audit_dir)
     assert content(directory) == live
+
+
+def test_a_clock_that_was_set_is_no_damage(machine):
+    machine.marker("start")
+    machine.time += 60
+    machine.marker("end")
+    directory = machine.run_dir()
+    clocks = [(0, T0 * 1e9), (30 * 10**9, (T0 + 10) * 1e9)]
+    (directory / "shellinput.log").write_bytes(b"clock|%d|%d\nready\nclock|%d|%d\n" % (*clocks[0], *clocks[1]))
+    stats = machine.service(directory).run()
+    assert (stats.clock_set, stats.convert_errors, stats.input_lost) == (1, 0, 0)
+    assert ["-20.0 s" in event["data"]["error"] for event in of(directory, "log.error")] == [True]
 
 
 def test_lines_that_wait_for_the_audit_log_do_not_fill_the_memory(machine, monkeypatch, close_files):
@@ -839,6 +860,26 @@ def test_captured_audit_logs(machine, monkeypatch, kill, close_files, name):
         rebuild(directory, machine.audit_dir)
         assert content(directory) == expected
         close_files()
+
+
+def test_two_threads_that_mislead_the_log(tmp_path):
+    """Recorded on the VM: one thread waits for the disk inside of a system call, and the other goes on meanwhile.
+
+    The log says that both renames happened in /tmp/f1/docs, and that the process was bash when the line was read.
+    """
+    truth = json.loads((FIXTURES / "piece-threads.json").read_text())
+    directory = tmp_path / truth["run"]
+    directory.mkdir()
+    (tmp_path / "audit").mkdir()
+    (directory / "audit.log").write_bytes((FIXTURES / "piece-threads.log").read_bytes())
+    (directory / "shellinput.log").write_bytes((FIXTURES / "piece-threads-input.log").read_bytes())
+    (directory / "dirs.json").write_text(json.dumps(truth["directories"]))
+    rebuild(directory, tmp_path / "audit")
+    moves = [{key: e["data"][key] for key in ("serial", "from", "to")} for e in of(directory, "file.rename")]
+    assert moves == truth["renames"]
+    [line] = of(directory, "shell.input")
+    assert (line["pid"], line["data"]["text"]) == (truth["input"]["pid"], truth["input"]["text"])
+    assert line["data"]["exe"] is None  # it was /tmp/p5, but the log cannot tell
 
 
 def as_bytes(value: str | dict) -> bytes:

@@ -19,7 +19,7 @@ the logging side and one complete pass of all tests with the final code.
 | Implementation | done |
 | Three adversarial code reviews, review for unnecessary complexity (`research/code-review.md`) | done, findings fixed or decided |
 | Last adversarial review, network side | done: no way out of the sandbox, findings fixed or described |
-| Last adversarial review, logging side | done: the core holds, nine findings are being fixed |
+| Last adversarial review, logging side | done: the core holds, nine findings fixed |
 
 Results on the VM, all from 2026-12-27 (`plan/spike-results.md` has the details). They come from different commits of that day, so everything is repeated once with the final code:
 
@@ -35,16 +35,13 @@ Results on the VM, all from 2026-12-27 (`plan/spike-results.md` has the details)
 
 ### Open faults
 
-- **A false path in a `complete` run (R9).** Found by the last review and shown on the VM (200 of 200 attempts): an agent that changes its working directory at the right moment, while a `rename` waits for the disk, can make the log name a directory of its
-  choice. Being fixed, with eight smaller findings (`research/code-review.md`, "Last review of the logging side"). (`hostlog/converter.py`)
-
-To be shown on the VM:
+No serious one is known. To be shown on the VM:
 
 - the fixes of the last review of the logging side.
 
 ### Still to do
 
-1. **Findings of the last review of the logging side** (in progress): fix them, repeat the reviewer's proofs, and run its `*_vm` scripts on the VM, because it could not try the kernel's part.
+1. **Repeat the reviewer's proofs on the VM** with the fixes: `f1`, `f2`, `f5`, empty lines, and `churn`.
 2. **Review these fixes** by somebody who did not write them, for correctness and for unnecessary complexity: fixes of 2026-12-27 brought new faults twice.
 3. **One complete pass on the VM with the final commit:** `tests/vm/installer.py --fresh --downloads`, `tests/e2e/run.py --fresh --tools --internet --real-llm URL`, and the site tests with real containers. In addition:
    an agent that ends with status 7 and `harness_sha256` are right in `summary.json`.

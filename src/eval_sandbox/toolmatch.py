@@ -96,6 +96,7 @@ class Line:
     text: str
     whole: bool  # False: a part is missing, or a terminal application may have edited the line
     at_exit: bool = False  # ended by the end of the process: `ts` can be that time, long after the line was read
+    reader_known: bool = True  # False: the log does not say which program of the process read it
 
 
 @dataclass(eq=False, slots=True)
@@ -226,7 +227,7 @@ class _Builder:
         whole = not (data["truncated"] or data.get("unresolved") or isinstance(data["text"], dict))
         end = data.get("end")
         pieces = self.pieces.setdefault(proc, [])
-        pieces.append(Line(ts, _text(data["text"]), whole, end == "exit"))
+        pieces.append(Line(ts, _text(data["text"]), whole, end == "exit", data.get("exe", "") is not None))
         if end != "cut":
             self.line(proc, keep_empty=end == "limit")
 
@@ -235,7 +236,8 @@ class _Builder:
         text = "".join(p.text for p in pieces)
         # After "limit" nothing more is known. The empty line keeps later programs from being assigned to one before it.
         if text.strip() or keep_empty:
-            proc.lines.append(Line(pieces[-1].ts, text, all(p.whole for p in pieces), pieces[-1].at_exit))
+            whole, known = all(p.whole for p in pieces), all(p.reader_known for p in pieces)
+            proc.lines.append(Line(pieces[-1].ts, text, whole, pieces[-1].at_exit, known))
 
     def exit(self, ts: float, pid: int, data: dict) -> None:
         if (proc := self.alive(pid, ts)) is not None:
@@ -660,7 +662,11 @@ class _Log:
                     by_length[len(leaf.lines)][leaf.text] = rank
             for count, found in by_length.items():
                 if _enough(found):
-                    doubtful = bool(suspects) or not programs
+                    # The log never names a reader in the first milliseconds of a program. Later, a thread may have read
+                    # for the program that was there before.
+                    just_begun = programs and programs[-1].ts > ts - AUDIT_LAG
+                    known = just_begun or all(line.reader_known for line in proc.lines[i : i + count])
+                    doubtful = bool(suspects) or not programs or not known
                     hit = _Hit(proc, ts, *_best(found), exe, doubtful, range(i, i + count))
                     if proc not in self.readers:
                         self.readers[proc] = _Reader(proc)

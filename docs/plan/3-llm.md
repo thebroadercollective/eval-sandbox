@@ -953,7 +953,8 @@ be about 5 ms older than those of the other sources.
 
 - Containment needs a letter in the leaf, and no `[A-Za-z0-9_./-]` directly before or after it. It covers the usual wrappers:
   `cd … &&`, redirections, `; echo MARKER $?`.
-- Known shells are `sh bash dash zsh ksh ash`, by the file name in the latest exec.
+- Known shells are `sh bash dash zsh ksh ash`, by the file name in the latest exec. If `exe` of the `shell.input` event is null, the match is `ambiguous`: a thread may have read the line for the
+  program that was there before. Not within `AUDIT_LAG` of an exec, where `exe` is always null; there a hostile agent with threads can still get a false `single`.
 - `shell_c(argv) -> (command, arg0) | None` skips options before the command string. A cluster containing `o` or `O`, and
   `--rcfile` and `--init-file`, also skip one value, so that `bash -eo pipefail -c X` works.
 

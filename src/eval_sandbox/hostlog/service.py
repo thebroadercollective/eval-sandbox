@@ -77,6 +77,7 @@ class Stats:
     input_lines: int = 0
     input_truncated: int = 0
     input_lost: int = 0  # with the unreadable records
+    clock_set: int = 0  # so often did somebody change the clock by more than a second
     kmsg_lost: int | None = 0
     lookups: int | None = 0  # of the process that sent a refused packet
     lookups_failed: int | None = 0
@@ -333,6 +334,9 @@ class Pipeline:
         self._give_input()
 
     def _read_line(self, event: str, ts_ms: int, pid: int | None, data: dict) -> None:
+        if event != "shell.input":
+            self._out(Out(event, ts_ms, pid, data))
+            return
         self._typed.append(Out(event, ts_ms, pid, data))
         self._typed_bytes += len(data["text"])
 
@@ -364,6 +368,7 @@ class Pipeline:
         stats.unresolved_paths, stats.index_conflicts = self._index.unresolved, self._index.conflicts
         stats.input_lines, stats.input_truncated = self._input.lines, self._input.truncated
         stats.input_lost = self._input.lost + self._input.bad_lines
+        stats.clock_set = self._input.clock_set
         return stats
 
 

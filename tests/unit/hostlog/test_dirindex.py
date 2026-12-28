@@ -8,6 +8,7 @@ from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import accumulate, count
 
 import pytest
@@ -58,6 +59,7 @@ class Call:
     numbered: float = 0  # when it gets its serial, if not when it is logged
     early: bool = False
     ends: list | None = None
+    passed: Callable[[Node], bytes] | None = None  # the path by which the program reaches a directory
 
     def log(self, node: Node, old: tuple | None, new: tuple | None, bare_old=False, bare_new=False) -> None:
         """`old` and `new`: (directory, name). `bare`: the log has no name."""
@@ -65,7 +67,7 @@ class Call:
         before, after = ((end[0].key, None if bare else end[1]) if end else None for end, bare in ends)
         self.changes.append(Change(node.key, before, after, node.is_dir, self.can_exchange))
         self.truth.append(tuple(end and end[0].path() + b"/" + end[1] for end in (old, new)))
-        self.named |= {end[0].key: Named(end[0].path()) for end in (old, new) if end and self.says}
+        self.named |= {end[0].key: Named(self.passed(end[0])) for end in (old, new) if end and self.says}
 
 
 class Model:
@@ -75,6 +77,7 @@ class Model:
 
     def __init__(self, rng: random.Random, workers: int, private: bool, swaps: bool, slashes: bool):
         self.rng, self.private, self.swaps, self.slashes = rng, private, swaps, slashes
+        self.walks = random.Random(1)  # so that the rest does not depend on it
         self.time = 0.0
         self.history: dict = {}  # key -> [(time, parent's key or None, name, is_dir)]
         self.roots = [Node(HOME, True, name=b"/home/agent"), Node(TMP, True, name=b"/tmp"), Node(SHM, True)]
@@ -107,6 +110,23 @@ class Model:
         past = self.history.get(key, [])
         n = bisect_right(past, when, key=lambda h: h[0])
         return past[n - 1][1:] if n else (None, b"", False)
+
+    def passed(self, call: Call, folder: Node) -> bytes:
+        """The path by which the kernel found this directory during the call.
+
+        It looks up one name after the other, and only then the call takes effect. Meanwhile others go on.
+        """
+        names, when, key, roots = [], call.op, folder.key, {r.key: r.name for r in self.roots}
+        while key not in roots:
+            earlier = self.walks.choice((when, self.walks.uniform(call.entry, when)))
+            if any(parent is None for t, parent, _, _ in self.history[key] if earlier < t <= when):
+                return folder.path()  # the number belonged to another directory then
+            when = earlier
+            key, name, _ = self.at(key, when)
+            if key is None:
+                return folder.path()  # there was none
+            names.append(name)
+        return b"/".join([roots[key], *reversed(names)])
 
     def find_name(self, path: bytes, parent, key, when: float) -> bytes | None:
         """What a listing of `path` shows at a time in the past of the simulation."""
@@ -306,6 +326,7 @@ def simulate(
         op, worker, entry = heapq.heappop(waiting)
         done = op + delay(sleepy, worker)
         call = Call(100 + worker, entry, op, done, says > 0 and rng.random() < says, swaps)
+        call.passed = partial(model.passed, call)
         if rng.random() > 0.1:  # the rest are calls that the index only sees the time of
             model.act(worker, call)
             if loaded and any(c.is_dir and c.after is None for c in call.changes):
@@ -406,9 +427,9 @@ VARIANTS = [  # how many paths of 1,000 may be null: what is told by nobody, and
     ("racing", {"threads": True}, 500),
     ("racing", {"early": True}, 150),
     ("racing", {"slashes": True}, 200),
-    ("racing", {"swaps": True, "slashes": True, "threads": True, "says": 0.5}, 450),
+    ("racing", {"swaps": True, "slashes": True, "threads": True, "says": 0.5}, 620),
     ("starved", {}, 100),
-    ("starved", {"slashes": True, "threads": True, "says": 0.5}, 300),
+    ("starved", {"slashes": True, "threads": True, "says": 0.5}, 380),
     ("loaded", {}, 5),
     ("trees", {}, 5),
     ("trees", {"slashes": True}, 20),
@@ -720,15 +741,11 @@ def test_a_thread_can_be_logged_before_the_call_that_started_it():
     assert log.after(serial) is None
 
 
-def test_a_process_begins_after_the_calls_that_its_parent_made_before():
+def test_a_process_begins_after_the_calls_that_its_creator_made_before():
     def fork(log):
         log.index.observe(100, pid=1, child=2)
 
-    def child_is_logged_first(log):
-        log.index.observe(100, pid=2, parent=1)
-        log.index.observe(100, pid=1, child=2)
-
-    assert renamed_and_then_used(fork) == renamed_and_then_used(child_is_logged_first) == b"/tmp/new/f"
+    assert renamed_and_then_used(fork) == b"/tmp/new/f"
     assert renamed_and_then_used(lambda log: log.index.observe(100, pid=1, child=3)) is None
 
 
@@ -765,19 +782,21 @@ def test_time_that_has_passed_proves_nothing():
     assert (log.after(unproven), log.after(proven)) == (None, b"/tmp/new/f")
 
 
-def test_the_parent_says_nothing_about_a_process_that_was_forgotten(monkeypatch):
+@pytest.mark.parametrize("late_fork", [False, True])
+@pytest.mark.parametrize("threads", [True, False])
+def test_a_process_with_threads_that_was_forgotten_still_proves_nothing(monkeypatch, threads, late_fork):
     monkeypatch.setattr(dirindex, "_MAX_PROCESSES", 2)
     log = Log(rows=[[*D, 3, "old"]])
-    log.index.observe(10, pid=1, child=5)
-    for pid in (2, 3):
-        log.by(pid).call(11)
-    log.by(4).move(100, D, (TMP, b"old"), (TMP, b"new"))
-    log.by(1).call(100)
-    given = []
-    made = Change(F, None, (D, b"f"), False)
-    log.index.event(9, 100, [made], ready=lambda ends, _: given.append(ends[0][1]), pid=5, parent=1)
+    log.index.observe(10, pid=2, threads=threads)
+    log.index.observe(10, pid=11)
+    log.index.observe(10, pid=12)
+    if late_fork:  # of a `vfork`, which lasts until the child starts another program
+        log.index.observe(9, pid=12, child=2)
+    log.by(1).move(100, D, (TMP, b"old"), (TMP, b"new"))
+    log.by(2).call(100)  # in the other thread the next call can have begun long before
+    serial = log.file(100, D)
     log.index.close()
-    assert given == [None]
+    assert log.after(serial) == (None if threads else b"/tmp/new/f")
 
 
 # --- what the program said
@@ -820,6 +839,68 @@ def test_a_path_that_the_program_passed_wins_over_the_index():
     assert (same[E].used, named[E].used) == (False, True)
     assert [log.after(n) for n in after] == [None, None]  # the index was wrong about D, not about E in D
     assert log.index.conflicts == 1
+
+
+LOST = dirindex.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    ("key", "old", "new", "is_dir"),
+    [
+        (D, (TMP, b"a"), (TMP, b"b"), True),  # the log shows the lower directory at its new place already
+        (E, (HOME, b"up"), (HOME, b"b"), True),
+        (E, (HOME, None), (HOME, b"b"), True),  # `rename("up/", ...)` leaves no name
+        (E, LOST, (HOME, b"b"), True),
+        (F, (TMP, b"up"), (HOME, b"up"), False),  # perhaps an exchange with a directory, which the log leaves out
+        (E, (HOME, b"other"), (HOME, b"b"), True),
+        (E, (HOME, b"up"), None, True),  # only an empty directory can be removed
+    ],
+)
+@pytest.mark.parametrize("overlaps", [True, False])
+def test_a_directory_on_the_way_can_be_renamed_before_the_call_takes_effect(key, old, new, is_dir, overlaps):
+    """The kernel looks up `/tmp/up/a`, then another process renames one of the two, and then the file is made."""
+    log = Log()
+    named = {D: Named(b"/tmp/up/a")}
+    if overlaps:
+        log.by(1).call(100, Change(key, old, new, is_dir))
+    serial = log.by(2).call(100, Change((7, 3, 99), None, (D, b"f"), False), named=named)
+    if not overlaps:
+        log.call(101)  # the first process begins the rename after this call, so after the file was made
+        log.call(102)
+        log.by(1).call(103, Change(key, old, new, is_dir))
+    log.index.close()
+    harmless = not overlaps or old[1] == b"other" or new is None
+    assert log.after(serial) == (b"/tmp/up/a/f" if harmless else None)
+    assert named[D].used == harmless
+
+
+def test_a_passed_path_proves_nothing_about_a_time_that_is_not_remembered():
+    log = Log(hold_ms=1_000)
+    log.by(1).move(100, E, (TMP, b"up"), (TMP, b"b"))
+    log.index.observe(10_000, pid=1)
+    log.index.observe(20_000, pid=1)
+    assert not log.index._moved
+    late, now = {D: Named(b"/tmp/up/a")}, {D: Named(b"/tmp/up/a")}
+    calls = [
+        log.by(pid).call(ts, Change(F, None, (D, b"f"), False), named=n)
+        for pid, ts, n in ((2, 50, late), (3, 20_001, now))
+    ]
+    log.index.close()
+    assert [log.after(n) for n in calls] == [None, b"/tmp/up/a/f"]
+
+
+def test_many_renames_do_not_fill_the_memory_or_cost_time(monkeypatch):
+    monkeypatch.setattr(dirindex, "_MAX_LOOKED", 50)
+    for renames, found in ((49, b"/tmp/up/a/f"), (51, None)):
+        log = Log(hold_ms=1_000_000, max_held=40)
+        for n in range(renames):
+            log.by(1).move(100 + n, (7, 3, 1_000 + n), (HOME, b"up"), (HOME, b"%d" % n))
+        serial = log.call(1_000, Change(F, None, (D, b"f"), False), named={D: Named(b"/tmp/up/a")})
+        log.index.close()
+        assert log.after(serial) == found
+        for n in range(100):
+            log.move(2_000, (7, 3, 2_000 + n), (HOME, b"up"), (HOME, b"%d" % n))
+        assert len(log.index._old_moves) <= 80 >= len(log.index._moved[b"up"])
 
 
 @pytest.mark.parametrize("link", [b"alias", b"f", b"other", None])
@@ -1095,6 +1176,45 @@ def test_a_directory_that_is_too_deep_costs_little(overlaps, monkeypatch):
     log.index.close()
     assert {log.after(serial) for serial in serials} == {None}
     assert len(looked_at) < 11 * 2 * 300  # and not 4,000 for each file
+
+
+@pytest.mark.parametrize(("renames", "found"), [(5, True), (60, False)])
+def test_directories_that_are_renamed_all_the_time_cost_little(renames, found, monkeypatch):
+    """A file 100 levels deep, and each level is renamed afterwards, again and again, by calls that take some time."""
+    log, looked_at, over = Log(rows=chain(100, "a"), hold_ms=100_000), [], dirindex._over
+    log.by(2).call(1)
+    file = log.by(1).file(10, (7, 3, 199))
+    log.by(2).call(11)
+    names = [b"a", b"b"]
+    for n in range(renames):
+        for level in range(100):
+            log.index.observe(22 + 10 * n, pid=3)
+            above = (7, 3, 99 + level) if level else TMP
+            log.by(2).move(20 + 10 * n, (7, 3, 100 + level), (above, names[n % 2]), (above, names[n % 2 - 1]))
+    monkeypatch.setattr(dirindex, "_over", lambda *args: looked_at.append(1) or over(*args))
+    while file not in log.given:
+        log.index._give()
+    assert log.after(file) == (b"/tmp" + b"/a" * 100 + b"/f" if found else None)
+    assert len(looked_at) < 2_500  # and not 60 for each level
+
+
+@pytest.mark.parametrize(("levels", "found"), [(10, True), (100, False)])
+def test_directories_that_are_made_again_all_the_time_cost_little(levels, found, monkeypatch):
+    """`mkdir -p a/a/a/...`, `rm -r a` and so on, by threads, so that nothing is proven and all orders must be tried."""
+    log, tried, ends = Log(rows=chain(levels, "a"), hold_ms=100_000), [], dirindex._ends
+    log.index.observe(1, pid=1, threads=True)
+    for level in range(levels):
+        above = (7, 3, 99 + level) if level else TMP
+        for _ in range(4):
+            log.remove(10, (7, 3, 100 + level), above, b"a")
+            log.make(10, (7, 3, 100 + level), above, b"a")
+    file = log.by(2).file(10, (7, 3, 99 + levels))
+    while log.index._held[0].serial != file:
+        log.index._give()
+    monkeypatch.setattr(dirindex, "_ends", lambda *args, **more: tried.append(1) or ends(*args, **more))
+    log.index._give()
+    assert log.after(file) == (b"/tmp" + b"/a" * levels + b"/f" if found else None)
+    assert (levels if found else 1) <= len(tried) < 50
 
 
 # --- names that are not in the log

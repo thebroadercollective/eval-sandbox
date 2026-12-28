@@ -16,27 +16,30 @@ Three things make this harder than it sounds:
 1. *What is known about the order.* An event gets its serial when its call ends. A process without threads begins a call
    after the end of its previous one. So everything with a serial up to that of the previous one, by whatever process,
    was over before this call began, and before every call with a later time (`_Past`). Otherwise two calls may have
-   overlapped, however far apart they are. A process with threads proves nothing, but others prove its order too. For
-   the rare calls that get their serial earlier, `over` is the one that counts.
+   overlapped, however far apart they are. A process with threads proves nothing, nor does the first call of one whose
+   creation is not logged yet, but others prove their order too. For the rare calls that get their serial earlier,
+   `over` is the one that counts.
 2. *A path is given only if all possible orders lead to it.* The changes of one directory form a walk: each begins at
    the place where the one before it ended. Those that are over when an operation begins come before it, in the order
    of the log, and those that may overlap it are tried before and after it.
 3. *A late record is put where it belongs.* If a change is proven to come after all that are known, and does not join
    them, but would after another change that is logged later, that one is taken first (`missing`).
-4. *What the program said wins.* A path that it passed proves where a directory is, unless a symbolic link was on the
-   way. Links are made by calls that are in the log. So if no part of the path is a name that a link ever had in this
-   run (`link`), it is taken, also against the index, and `Named.used` tells the caller.
+4. *What the program said wins.* The kernel copies an absolute path once and finds the directory by it. So that is
+   where the directory was, unless a symbolic link was on the way, or a directory on the way was renamed before the call
+   took effect. Both are made by calls that are in the log. So if no part of the path is a name that a link ever had in
+   this run (`link`), or that a rename took away during the call (`_moved`), the path is taken, also against the index,
+   and `Named.used` tells the caller.
 5. *A contradiction makes a place unknown*, until a change that is proven to be later tells it again.
 
 **Interface**
 
-    index.event(serial, ts_ms, changes, places, ready, size, over=, pid=, parent=, named=)
+    index.event(serial, ts_ms, changes, places, ready, size, over=, pid=, named=)
 
 - Call it for each audit event with file output, in serial order. For every other delivered audit event call
-  `observe(ts_ms, serial=, pid=, parent=, child=, threads=)`, which rule 1 needs. `over`: see `AuditEvent`. `pid` and
-  `parent` are the process and its parent; None if it is not a system call. `child` is a process that it started.
-  `threads` says that it has started a thread, or, if False, another program, which ends all other threads. The markers
-  that the supervisor sends one after the other count as calls of a process of their own.
+  `observe(ts_ms, serial=, pid=, child=, threads=)`, which rule 1 needs. `over`: see `AuditEvent`. `pid` is the process,
+  None if it is not a system call, and `child` a process that it started. `threads` says that it has started a thread,
+  or, if False, another program, which ends all other threads. The markers that the supervisor sends one after the other
+  count as calls of a process of their own.
 - `changes`: one `Change` for each object that was made, removed or moved, files included. An overwritten target is a
   change to `after=None` from the place it was in, which is the new place of the rename, whatever name its DELETE
   record shows. An exchange is two changes: if there are two CREATE records, or if there are two DELETE records and
@@ -53,7 +56,7 @@ Three things make this harder than it sounds:
 - `path(place)` answers at once from what is known so far. It is for finding a file to read, not for the log.
 
 A path longer than 4 KiB or below more than 256 directories is None as well: an agent could make every event as long as
-that, and fill the disk with them.
+that, and fill the disk with them. So is one for which too much has to be looked at (`_MAX_LOOKED`).
 
 **Holding.** An output is held for `hold_ms`, or until `max_held` events wait, or 64 MiB in what the caller says that it
 keeps for them (`size`). What comes later than that cannot be used any more, but it is noticed: a change that began
@@ -83,7 +86,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import chain, islice
 
 from eval_sandbox.constants import AGENT_DATA
 
@@ -97,8 +100,8 @@ UNKNOWN: Place = ((-1, -1, -1), b"")
 _MAX_OPEN = 16  # changes of one directory whose order is tried out; with more the place is unknown
 _MAX_WALKS = 256  # that are begun for it
 _MAX_SCAN = 256  # changes of one directory that are looked at for one path
+_MAX_LOOKED = 2_000  # directories and changes that are looked at for one event
 _MAX_BRANCHES = 8
-_MAX_STEPS = 1024  # directories looked at for one path
 _MAX_LEVELS = 256  # directories above each other
 _MAX_PATH = 4096  # bytes, as long as a program can pass in one call
 _MAX_LINKS = 100_000  # names that are remembered
@@ -181,6 +184,7 @@ class _Begin:
     ts: int
     after: int  # all events up to this serial were over by then
     past: _Past
+    looked: int = 0  # how much was looked at so far to find the paths of the call
 
     def was_after(self, serial: int) -> bool:
         if serial > self.after:
@@ -270,7 +274,8 @@ class _Dir:
             if step.begin is not first.begin and not _over(first, step):
                 yield step
         end = first.begin.past.time(first.over)
-        for step in islice(self.coming, _MAX_SCAN):
+        for step in islice(self.coming, _MAX_SCAN):  # those of `late` are here as well
+            first.begin.looked += 1
             if step.ts == step.seen and step.begin is not first.begin:
                 if end is not None and step.ts > end:
                     return  # it began when `first` was over, and so did all that follow, apart from the late ones
@@ -330,13 +335,17 @@ class DirIndex:
         self._held: deque[_Call] = deque()
         self._held_bytes = 0
         self._old: deque[_Step] = deque()  # settled steps, for pruning
-        self._old_hiding: deque[_Step] = deque()
+        self._moved: dict[
+            bytes | None, list[_Step]
+        ] = {}  # recent renames of directories, by the old name if it is known
+        self._old_moves: deque[_Step] = deque()  # those of both, for pruning
+        self._moves_over = -1  # the latest `over` of those that are gone
         self._seen = self._clock = self._given = self._serial = -1
         self._closing = False
         self._past = _Past()
         # For each process, up to which serial all are over before its next call begins, and if it has threads.
         self._calls: dict[int, tuple[int, bool]] = {}
-        self._all_known = True  # none of them was forgotten
+        self._forgot_threads = False  # a process with threads was forgotten
         self._forgotten = -1  # the latest `base_over` of a directory that is gone
         self._links: set[bytes] | None = set()  # all names that symbolic links had; None: not all are known
 
@@ -415,7 +424,6 @@ class DirIndex:
         *,
         over: int | None = None,
         pid: int = 0,
-        parent: int = 0,
         named: Mapping[Key, Named] | None = None,
     ) -> None:
         self._time(ts_ms)
@@ -423,7 +431,7 @@ class DirIndex:
         over = serial if over is None else over
         call = _Call(serial, ts_ms, self._seen, over, self._clock, self._clock + self._hold)
         call.places, call.ready, call.size = places, ready, size
-        call.begin, call.named = self._begin(ts_ms, pid, parent), named or {}
+        call.begin, call.named = self._begin(ts_ms, pid), named or {}
         changes = list(changes)
         moves = {(c.before, c.after) for c in changes if c.before and c.after}
         overwrites = any(c.after is None for c in changes)
@@ -444,7 +452,9 @@ class DirIndex:
             if hides:
                 for place in (c.before, c.after):
                     self._hiding.setdefault(place, []).append(step)
-                self._old_hiding.append(step)
+            if moves and c.before:
+                self._moved.setdefault(c.before[1] or None, []).append(step)
+                self._old_moves.append(step)
             if c.is_dir:
                 d = self._dirs.setdefault(c.key, _Dir(base_over=self._forgotten))
                 d.coming.append(step)
@@ -467,32 +477,29 @@ class DirIndex:
         *,
         serial: int | None = None,
         pid: int | None = None,
-        parent: int = 0,
         child: int = 0,
         threads: bool | None = None,
     ) -> None:
         self._time(ts_ms)
         self._serial = self._serial + 1 if serial is None else max(serial, self._serial)
         if pid is not None:
-            begin = self._begin(ts_ms, pid, parent, threads)
+            begin = self._begin(ts_ms, pid, threads)
             if child and child not in self._calls:
-                self._calls[child] = begin.after, False
+                self._calls[child] = begin.after, self._forgot_threads  # it may be one that was forgotten
         self._advance()
 
-    def _begin(self, ts_ms: int, pid: int, parent: int, threads: bool | None = None) -> _Begin:
-        after, had_threads = self._calls.pop(pid, (None, False))
-        if after is None:
-            # The call that started it is not over yet, or it would be in the log. So the latest one of the parent that
-            # is there came before that.
-            after = self._calls.get(parent, (-1, False))[0] if self._all_known else -1
+    def _begin(self, ts_ms: int, pid: int, threads: bool | None = None) -> _Begin:
+        # A process that is not known has just begun, and the call that started it is not over yet. That proves nothing:
+        # `ppid` may name another process than the one that made this call. Or it is one that was forgotten.
+        after, had_threads = self._calls.pop(pid, (-1, self._forgot_threads))
         if threads is None:
             threads = had_threads
         if not threads:  # nor the call that starts the first thread: that one can be in the log before it
             self._past.add(ts_ms, after)
         self._calls[pid] = after if threads else self._serial, threads
         if len(self._calls) > _MAX_PROCESSES:
-            del self._calls[next(iter(self._calls))]  # the one that has been quiet for longest
-            self._all_known = False
+            _, forgot_threads = self._calls.pop(next(iter(self._calls)))  # the one that has been quiet for longest
+            self._forgot_threads |= forgot_threads
         return _Begin(ts_ms, after, self._past)
 
     def link(self, name: bytes | None, ts_ms: int) -> None:
@@ -502,6 +509,10 @@ class DirIndex:
             self._links.add(name)
             if name is None or len(self._links) > _MAX_LINKS:
                 self._links = None
+
+    def may_be_link(self, name: bytes) -> bool:
+        """A symbolic link had this name at some time, as far as the log is read."""
+        return self._links is None or name in self._links
 
     def tick(self, now_ms: int) -> None:
         self._clock = max(self._clock, now_ms)  # not `_seen`: only times from the log prove an overlap
@@ -595,13 +606,15 @@ class DirIndex:
 
     def _path(self, key: Key, call: _Call) -> bytes | None:
         """The path of a directory at the moment of the call."""
+        if not call.begin.was_after(self._moves_over):
+            return None  # what happened then is not remembered
         path = self._walk(key, call)
         named = call.named.get(key)
-        if named is None or named.path == path or not self._is_below_a_root(named.path):
+        if named is None or named.path == path or not self.is_inside(named.path):
             return path
         if self._links is None:
             return None  # each of the two can be the wrong one
-        if self._may_have_links(named):
+        if self._may_have_links(named) or self._may_have_moved(named, call):
             return path
         if path is not None:
             self._disprove(key, named.path, call)
@@ -610,10 +623,16 @@ class DirIndex:
 
     def _may_have_links(self, named: Named) -> bool:
         """A symbolic link can have been on the way."""
-        links = self._links
-        return links is None or named.followed in links or not links.isdisjoint(named.path.split(b"/"))
+        return any(self.may_be_link(name) for name in (named.followed, *named.path.split(b"/")))
 
-    def _is_below_a_root(self, path: bytes) -> bool:
+    def _may_have_moved(self, named: Named, call: _Call) -> bool:
+        """A directory on the way can have been renamed after the kernel had passed it, but still during the call."""
+        renames = chain.from_iterable(self._moved.get(name, ()) for name in {None, *named.path.split(b"/")})
+        steps = list(islice(renames, _MAX_LOOKED + 1))
+        return len(steps) > _MAX_LOOKED or any(not _over(s, call) and not _over(call, s) for s in steps)
+
+    def is_inside(self, path: bytes) -> bool:
+        """This absolute path begins in a directory that the agent can write to. Other places can have unknown links."""
         return any(path == root or path.startswith(root + b"/") for root in self._roots.values())
 
     def _disprove(self, key: Key, path: bytes, call: _Call) -> None:
@@ -640,10 +659,11 @@ class DirIndex:
 
         found: set[bytes] = set()
         todo = [(key, None, 0, 0)]  # the names below it, how many they are, and how long together
-        for _ in range(_MAX_STEPS):
-            if not todo:
-                break
+        while todo:
             key, names, levels, size = todo.pop()
+            call.begin.looked += 1
+            if call.begin.looked > _MAX_LOOKED:
+                return None
             if key in self._roots:
                 found.add(_join(self._roots[key], names))
                 continue
@@ -655,7 +675,7 @@ class DirIndex:
                 if name is None or self._exchanged_later(place, key, call):
                     return None
                 todo.append((place[0], (name, names), levels + 1, size + 1 + len(name)))
-        return found.pop() if len(found) == 1 and not todo else None
+        return found.pop() if len(found) == 1 else None
 
     def _place_before(self, step: _Step, call: _Call) -> Place | None:
         places = self._places(step.key, call)
@@ -680,6 +700,7 @@ class DirIndex:
             n -= 1
         state = d.place_after(n)
         may = [s for s in d.steps[n:] if s.begin is not call.begin] + list(d.unordered(call))
+        call.begin.looked += len(may) ** 2  # about what it takes to try their orders
         if len(may) > _MAX_OPEN or len(d.late) > _MAX_SCAN:
             return {UNKNOWN}
         if any(s.forced for s in may):
@@ -810,12 +831,12 @@ class DirIndex:
                     if not self._found[step.key]:
                         del self._found[step.key]
         self._past.forget(limit)
-        while self._old_hiding and self._old_hiding[0].seen < limit:
-            step = self._old_hiding.popleft()
+        while self._old_moves and (self._old_moves[0].seen < limit or len(self._old_moves) > 2 * self._max_held):
+            step = self._old_moves.popleft()
+            self._moves_over = max(self._moves_over, step.over)
+            _remove(self._moved, step.before[1] or None, step)
             for place in (step.before, step.after):
-                self._hiding[place].remove(step)
-                if not self._hiding[place]:
-                    del self._hiding[place]
+                _remove(self._hiding, place, step)
 
     # --- names that are not in the log
 
@@ -854,7 +875,7 @@ class DirIndex:
         if step.after[1].said:
             said, call = step.after[1].said
             unmoved = all(_over(call, s) for s in rest)
-            if unmoved and self._is_below_a_root(said.path) and not self._may_have_links(said):
+            if unmoved and self.is_inside(said.path) and not self._may_have_links(said):
                 return said.path.rpartition(b"/")[2]
         found = step.after[1].found
         if found is None or (rest and rest[0].serial <= found.serial):
@@ -880,6 +901,13 @@ def _over(first: "_Step | _Call", second: "_Step | _Call") -> bool:
 
 def _key(info: os.stat_result) -> Key:
     return os.major(info.st_dev), os.minor(info.st_dev), info.st_ino
+
+
+def _remove(index: dict, key: object, step: _Step) -> None:
+    if step in (steps := index.get(key, ())):
+        steps.remove(step)
+        if not steps:
+            del index[key]
 
 
 def _child(parent: bytes | None, name: bytes | None) -> bytes | None:

@@ -52,6 +52,18 @@ only `serial` was looked up, by process and order of calls (for `rm`: by inode).
 up to 0.3 s later. Because it is a piece, some of these records are missing. `first_serial` is that of the first call, `directories` is the tree
 at that moment, and `steps` has only paths, all as the programs wrote them down.
 
+### Two threads that mislead the log: `piece-threads.log`, `piece-threads-input.log` and `.json`
+
+Cut out of a run on the same VM on 2026-12-27, with two programs of a reviewer. In both, one thread waits for the disk inside of a system call, because a name
+or an argument lies in a file page that is not in memory, and another thread goes on.
+
+- `rename("a1", "notes1")` with the working directory `/tmp/f1/docs`, while the other thread calls `chdir("/tmp/f1/evil")`. The files moved in `evil`. The records have
+  the inode of `evil` and the text `/tmp/f1/docs`, also as the name of the two PARENT records.
+- `execve("/usr/bin/bash")` with 1.9 MB of arguments, while the other thread reads a line from descriptor 0. The time of the record is that of the beginning, so the line seems to
+  have been read by bash. All but the first of 525 EXECVE records are left out here.
+
+`renames` and `input` say what the programs themselves saw.
+
 ## Shell input: `input-<name>.log` and `.json`
 
 The file as `eval-shellinput` writes it: a clock line, then the output of `shellinput.bt`. The driver ran in the agent unit.

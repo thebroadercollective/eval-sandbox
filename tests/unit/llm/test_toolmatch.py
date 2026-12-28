@@ -41,9 +41,11 @@ class Host:
         self.fork(ts, by, pid)
         self.exec(ts + 0.001, pid, *argv, ppid=by, exe=exe)
 
-    def read(self, ts: float, pid: int, *lines: str | bytes, end: str = "newline", truncated: bool = False) -> None:
+    def read(
+        self, ts: float, pid: int, *lines: str | bytes, end: str = "newline", truncated: bool = False, **more: object
+    ) -> None:
         for text in lines:
-            data = {"text": text, "truncated": truncated, "end": end}
+            data = {"text": text, "truncated": truncated, "end": end, **more}
             raw = text.encode() if isinstance(text, str) else text
             if any((byte < 32 and byte != 9) or byte == 127 for byte in raw):
                 data["unresolved"] = True
@@ -205,6 +207,15 @@ def test_reader_that_was_never_seen_starting(host, match):
     (result,) = match(host, call("npm test", pid=None))
     assert brief(result) == ("ambiguous", (500, "input", "equal"))
     assert result["hits"][0]["exe"] is None
+
+
+@pytest.mark.parametrize(("read", "status"), [(1.5, "ambiguous"), (0.202, "single")])
+def test_line_whose_reader_the_log_does_not_name(shell, match, read, status):
+    """A thread can read for the old program while another one starts bash. In the first milliseconds of a program the
+    log never names the reader, and an agent that types at once must not lose its match."""
+    shell.read(read, SHELL, "npm test", exe=None)
+    (result,) = match(shell, call("npm test", (0.1, 3)))
+    assert brief(result) == (status, (SHELL, "input", "equal"))
 
 
 def test_script_with_the_name_of_a_shell(host, match):

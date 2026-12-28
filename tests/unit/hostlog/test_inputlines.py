@@ -45,8 +45,10 @@ def convert(lines):
     for line in lines:
         reader.feed(line)
     reader.close()
+    assert sum(event == "log.error" for event, *_ in out) == reader.clock_set
+    out = [event for event in out if event[0] != "log.error"]
     assert {event for event, *_ in out} <= {"shell.input"}
-    assert reader.lines == len(out)
+    assert reader.lines == sum(data.get("lines", 1) for *_, data in out)
     assert reader.truncated == sum(data["truncated"] for *_, data in out)
     return out, reader
 
@@ -54,7 +56,8 @@ def convert(lines):
 def texts(recorder, pid=None):
     """(text, end) of the events, with "!" after the end if data is missing."""
     out, _ = convert(recorder.lines)
-    return [(d["text"], d["end"] + "!" * d["truncated"]) for _, _, p, d in out if pid in (None, p)]
+    found = [(d, (d["text"], d["end"] + "!" * d["truncated"])) for _, _, p, d in out if pid in (None, p)]
+    return [line for d, line in found for _ in range(d.get("lines", 1))]
 
 
 def newlines(*lines):
@@ -154,6 +157,35 @@ def test_line_ends(rec):
     ends = [(b"a", "return"), (b"b", "return"), (b"c", "newline"), (b"", "newline"), (b"d", "return")]
     ends += [(b"", "return"), (b"", "newline"), (b"e", "newline")]
     assert texts(rec, 1) == texts(rec, 2) == ends
+
+
+def test_any_line_ends_give_the_same_lines_in_reads_of_any_size():
+    random.seed(4)
+    for _ in range(300):
+        data = b"".join(random.choice([b"\r", b"\n", b"\r\n", b"a"]) for _ in range(random.randrange(1, 12)))
+        rec, cut = Recorder(), random.randrange(len(data) + 1)
+        rec.read(1, data)
+        rec.bytewise(2, data)
+        rec.read(3, data[:cut])
+        rec.read(3, data[cut:])
+        for pid in (1, 2, 3):
+            rec.lines.append(b"exit|%d|%d\n" % (rec.ns + 1, pid))
+        assert texts(rec, 1) == texts(rec, 2) == texts(rec, 3), data
+        assert len(texts(rec, 1)) == len(re.split(rb"\r\n|\r|\n", data)) - (data[-1:] != b"a"), data
+
+
+@pytest.mark.parametrize("end", [b"\n", b"\r", b"\r\n"])
+def test_empty_lines_of_one_read_are_one_event(rec, end):
+    rec.read(1, b"a" + end * 4 + b"b" + end)
+    rec.read(1, end * 4_000)
+    out, reader = convert(rec.lines)
+    assert [(data["text"], data.get("lines")) for *_, data in out] == [
+        (b"a", None),
+        (b"", 3),
+        (b"b", None),
+        (b"", 4_000),
+    ]
+    assert reader.lines == 4_005
 
 
 def test_a_return_ends_the_line_at_once():
@@ -344,6 +376,18 @@ def test_the_clock_line_before_a_read_counts():
     for lines in ([*clocks, *reads], [clocks[0], *reads[:2], clocks[1], reads[2]]):
         out, _ = convert(lines)
         assert [ts * 10**6 - EPOCH for _, ts, _, _ in out] == [20 * SECOND, 29 * SECOND, -3_569 * SECOND]
+
+
+@pytest.mark.parametrize(("change_ms", "noticed"), [(-20_000, 1), (1_500, 1), (900, 0), (-900, 0)])
+def test_a_clock_that_was_set_is_reported_once(change_ms, noticed):
+    out = []
+    reader = InputLines(lambda *event: out.append(event))
+    for n in range(4):
+        reader.feed(b"clock|%d|%d\n" % (n * 30 * SECOND, EPOCH + n * 30 * SECOND + (n > 1) * change_ms * 10**6))
+    reader.close()
+    assert reader.clock_set == noticed
+    assert [(event, ts) for event, ts, *_ in out] == [("log.error", EPOCH // 10**6 + 60_000 + change_ms)] * noticed
+    assert all(f"set by {change_ms / 1000:+.1f} s" in data["error"] for *_, data in out)
 
 
 def test_lost_and_unreadable_lines_are_counted():

@@ -69,17 +69,6 @@ _CREATING = {"mkdir", "mkdirat", "mknod", "mknodat", "symlink", "symlinkat", "li
 _DELETING = {"unlink", "unlinkat", "rmdir"}
 _OPENING = {"open", "openat", "openat2", "creat"}
 _RENAMING = {"rename", "renameat", "renameat2"}
-# The arguments with the directories that relative names belong to. All other calls take the working directory.
-_DIRECTORIES = {
-    "openat": (0,),
-    "mkdirat": (0,),
-    "mknodat": (0,),
-    "unlinkat": (0,),
-    "symlinkat": (1,),
-    "linkat": (2,),
-    "renameat": (0, 2),
-    "renameat2": (0, 2),
-}
 
 _READ_AFTER_MS = 30_000
 _MAX_FAILURES = 1_000  # of the index while it is closed
@@ -276,7 +265,7 @@ class Converter:
         pid, ppid = int(values["pid"]), int(values["ppid"])
         arch, number = int(values["arch"], 16), int(values["syscall"])
         self._procs.touch(pid, ppid, ev.ts_ms)
-        self._caller = {"pid": pid, "parent": ppid}
+        self._caller = {"pid": pid}
         if arch == ARCH_I386:
             self._blocked(ev, pid, values, "32bit", number)
             return None
@@ -331,6 +320,7 @@ class Converter:
         flags = call.values["a0"] if call.name == "clone" else None
         if flags and int(flags, 16) & CLONE_THREAD:
             self._caller["threads"] = True
+            self._procs.thread(call.pid)
             return
         child = call.exit()
         if child is None:
@@ -339,6 +329,7 @@ class Converter:
         if call.name == "clone3":
             data["thread"] = None  # its flags are in memory, so nobody knows
             self._caller["threads"] = True
+            self._procs.thread(call.pid)
         self._out("proc.fork", call.ts_ms, call.pid, data)
         self._procs.fork(call.pid, child, call.ts_ms, decode(call.values.get("exe")))
         self._caller["child"] = child
@@ -439,7 +430,7 @@ class Converter:
             named = address.get("path", b"")[:1] not in (b"", b"\0")
             return self._create(call, items, _some(created, "CREATE")) if named else None
         if name == "truncate":
-            return self._truncate(call, _some(items, "PATH"), at_cwd=True)
+            return self._truncate(call, _some(items, "PATH"))
         if name not in _OPENING:
             raise Damaged(f"{name} is in the audit rules, but is not converted")
 
@@ -453,26 +444,28 @@ class Converter:
         if created:
             return self._create(call, items, created)
         if flags & O_TRUNC and not flags & (O_PATH | O_TMPFILE):  # with these it means nothing, or an unnamed file
-            at_cwd = name in ("open", "creat") or call.argument(0) & 0xFFFFFFFF == AT_FDCWD
-            return self._truncate(call, items, at_cwd)
+            return self._truncate(call, items)
         return None
 
     def _create(self, call: _Call, items: list[PathItem], created: list[PathItem]) -> _Question:
         target = None
-        names = [_last(item.name) for item in created]
+        names = links = [_last(item.name) for item in created]
         if call.name in ("symlink", "symlinkat"):
             unknown = [item for item in items if item.nametype == "UNKNOWN"]
             if unknown:
                 target = unknown[0].name
             else:
                 target = created[0].name
-                names = [_name_of_merged_link(call, items, target)]
+                links = _names_of_merged_link(call, items, target) or {None}
+                names = [min(links) if len(links) == 1 else None]
         parents = [_bare(_parent_of(item, items)) for item in created]
         created = [_bare(item) for item in created]
         command = self._procs.manager_of(call.pid)
         for item, parent, name in zip(created, parents, names, strict=True):
             self._note_new_file(call, item, _place(parent, name), command)
-            self._note_link(call, item, name)
+            if stat.S_ISLNK(item.mode):
+                for link in links:
+                    self._index.link(link, call.ts_ms)
         named = _named(call, items)
 
         def answer(ends: list[Ends], _paths: list[bytes | None]) -> None:
@@ -572,7 +565,8 @@ class Converter:
         if other is None:  # two package.json would need two versions; nobody exchanges them
             self._note_new_file(call, moved, _place(*new), command)
         for item, _, (_, name) in moves:
-            self._note_link(call, item, name)
+            if stat.S_ISLNK(item.mode):  # one of the names is missing only if both are the same, at one address
+                self._index.link(name or old_name or new_name, call.ts_ms)
         named = _named(call, items)
 
         def answer(ends: list[Ends], _paths: list[bytes | None]) -> None:
@@ -607,12 +601,12 @@ class Converter:
 
         return _Question(changes, [], answer, named=named)
 
-    def _truncate(self, call: _Call, items: list[PathItem], at_cwd: bool) -> _Question | None:
+    def _truncate(self, call: _Call, items: list[PathItem]) -> _Question | None:
         found = [i for i in items if i.nametype == "NORMAL" and stat.S_ISREG(i.mode) and i.key]
         if not found:
             return None  # for example /dev/null
         item, name = _bare(found[0]), _last(found[0].name)
-        text = _as_passed(found[0].name, call.cwd() if at_cwd else None)
+        passed = found[0].name if (found[0].name or b"").startswith(b"/") else None
         parent = next((i for i in items if i.nametype == "PARENT"), None)
         named = _named(call, items)
 
@@ -620,8 +614,8 @@ class Converter:
             path, basis = paths[0], _basis(named).get("path_basis", "index")
             # The directory is the one of the file itself, and the name is as passed. If that was a symlink to another
             # directory, the two do not belong together, and only what the program passed is certain.
-            if text is not None and path != posixpath.normpath(text):
-                path, basis = text, "text"
+            if self._index.may_be_link(name) and (passed is None or path != posixpath.normpath(passed)):
+                path, basis = passed, "text"
             write(path, basis)
 
         def write(path: bytes | None, basis: str) -> None:
@@ -636,10 +630,11 @@ class Converter:
             }
             self._out("file.truncate", call.ts_ms, call.pid, data)
 
-        if parent is None or parent.key is None or name is None:
-            write(text, "text")
+        elsewhere = passed is not None and not self._index.is_inside(passed)  # for example /dev/stdout
+        if elsewhere or parent is None or parent.key is None or name is None:
+            write(passed, "text")
             return None
-        return _Question([], [(parent.key, name)], answer, len(text or b""), named)
+        return _Question([], [(parent.key, name)], answer, len(passed or b""), named)
 
     # --- waiting for paths
 
@@ -693,10 +688,6 @@ class Converter:
     def _note_new_file(self, call: _Call, item: PathItem, place: Place, command: Command | None) -> None:
         if place[1] == b"package.json" and place != UNKNOWN and stat.S_ISREG(item.mode):
             self._new_files[call.serial] = _NewFile(place, item.key, call.ts_ms, command)
-
-    def _note_link(self, call: _Call, item: PathItem, name: bytes | None) -> None:
-        if stat.S_ISLNK(item.mode):
-            self._index.link(name, call.ts_ms)
 
     def _read_new_files(self, closing: bool = False) -> None:
         """What a package manager has written is complete when it ends, or 30 s later."""
@@ -773,29 +764,27 @@ def _rename_parents(
     return (second, first) if texts == [second.name, first.name] else (None, None)
 
 
-def _name_of_merged_link(call: _Call, items: list[PathItem], record: bytes | None) -> bytes | None:
-    """The name of a symlink for which the kernel used the record of its target; `record` is the target.
+def _names_of_merged_link(call: _Call, items: list[PathItem], record: bytes | None) -> set[bytes]:
+    """The possible names of a symlink for which the kernel used the record of its target; `record` is the target.
 
-    It does so if the target is the link's name, or has it at the position where the name begins in the link's path. If
-    both are possible, the log does not tell the name.
+    It does so if the target is the link's name, or has it at the position where the name begins in the link's path.
     """
     parent = next((i.name for i in items if i.nametype == "PARENT"), None)
     if record is None or parent is None:
-        return None
+        return set()
     lengths = {len(parent) if parent.endswith(b"/") else 0}
     if call.cwd() == b"/":  # then the directory part can also be empty
         lengths.add(0)
     names = {record, *(record[length:] for length in lengths)}
-    names = {name for name in names if name and b"/" not in name and len(name) <= NAME_MAX}
-    return names.pop() if len(names) == 1 else None
+    return {name for name in names if name and b"/" not in name and len(name) <= NAME_MAX}
 
 
 def _named(call: _Call, items: list[PathItem]) -> dict[Key, Named]:
     """The directories of the call, with the absolute paths by which the program reached them.
 
     A PARENT record has the directory part of the name that was passed, with its slash, or, if there is none, the
-    working directory, although the name may belong to another one. The kernel knows the working directory by its real
-    path, not by the one that the program used.
+    working directory. That one proves nothing. The name may belong to another directory, and another thread can have
+    changed the working directory after the kernel had noted it, and before it looked the name up.
     """
     if call.name == "openat2":
         return {}  # its flags can give an absolute path another meaning
@@ -804,19 +793,11 @@ def _named(call: _Call, items: list[PathItem]) -> dict[Key, Named]:
         followed = next((_last(i.name) for i in items if i.nametype in ("CREATE", "NORMAL")), None)
         if followed is None:
             return {}
-    cwd = call.cwd()
-    here = all(call.argument(n) & 0xFFFFFFFF == AT_FDCWD for n in _DIRECTORIES.get(call.name, ()))
-    if cwd is None or cwd.endswith(b" (deleted)"):
-        here = False
     found = {}
     for item in items:
-        if item.nametype != "PARENT" or item.key is None or item.name is None:
+        path = item.name or b""
+        if item.nametype != "PARENT" or item.key is None or not (path.startswith(b"/") and path.endswith(b"/")):
             continue
-        path = item.name
-        if not path.endswith(b"/") or not path.startswith(b"/"):
-            if not here:
-                continue
-            path = cwd + b"/" + path if path.endswith(b"/") else cwd
         names = [name for name in path.split(b"/") if name not in (b"", b".")]
         if b".." not in names:
             found[item.key] = Named(b"/" + b"/".join(names), followed)
@@ -826,13 +807,6 @@ def _named(call: _Call, items: list[PathItem]) -> dict[Key, Named]:
 def _basis(named: dict[Key, Named]) -> dict[str, str]:
     """Says that a path of the event comes from what the program passed, and not from the index."""
     return {"path_basis": "text"} if any(directory.used for directory in named.values()) else {}
-
-
-def _as_passed(name: bytes | None, cwd: bytes | None) -> bytes | None:
-    """The absolute path that the program meant, with whatever links are in it."""
-    if name is None or name.startswith(b"/"):
-        return name
-    return None if cwd is None else posixpath.join(cwd, name)
 
 
 def _result(code: int) -> str | int:

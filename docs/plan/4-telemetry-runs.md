@@ -260,13 +260,23 @@ The docstring of `dirindex.py` explains them and is the reference for the interf
 
 1. An event gets its serial when its call ends. A process without threads begins a call after the end of its previous one. So everything with a serial up
    to that of the previous one, by whatever process, was over before this call began, and before every call with a later time. Without such a proof two
-   calls may have overlapped, however far apart they are. A process that has started a thread proves nothing with its own calls. A call that a seccomp
+   calls may have overlapped, however far apart they are. A process that has started a thread proves nothing with its own calls. Nor does the first call of a
+   process whose creation is not in the log yet: `ppid` may name another process than its creator (`CLONE_PARENT`). A call that a seccomp
    filter of the agent logs gets its serial at the beginning; it counts as over after the highest serial that was in the log when it ended.
-2. All orders that are possible are tried. If they do not all lead to the same path, it is `null`.
+2. All orders that are possible are tried. If they do not all lead to the same path, it is `null`. It is also `null` if more than 2,000 directories and
+   changes have to be looked at for one event, so that an agent cannot make this expensive.
 3. A change that is proven to come after all that are known, but only fits after one that is logged later, is settled after that one.
-4. An absolute path that the program passed, or its working directory with a relative name, proves where the directory was, unless a part of it is a name
-   that a symbolic link had at any time in this run. It wins against the index, and the event has `"path_basis":"text"`. This is safe because the agent
-   can neither make namespaces nor use `chroot` or `io_uring`.
+4. An absolute path that the program passed proves where the directory was. It wins against the index, and the event has `"path_basis":"text"`. It does not
+   count if one of its names is one that a symbolic link had at any time in this run, or if a directory of such a name may have been renamed during the
+   call. That covers every way in which it could be wrong: the kernel copies the text once, finds the directory by it, and logs the inode of what it
+   found. Each name then belonged to a directory (or a link), and that one can only have left its place by a rename, because it is not empty. The agent can
+   neither make namespaces nor use `chroot` or `io_uring`.
+
+   **The working directory proves nothing.** The kernel notes it when it copies the first name of a call, but looks up only after it has copied all
+   names, which can wait for the disk. Another thread can call `chdir` meanwhile, and that is not logged. The text of the record is made at the end of the
+   call, when the directory may have been renamed. Without this evidence, 32 instead of 10 of 3.2 million paths in six recordings of `churn` are `null`,
+   and none more in the recordings of ordinary agents. For the same reason `truncate(2)`, and `open` with `O_TRUNC` but without `O_CREAT`, give `path: null` if
+   the name is relative, because the kernel does not log a directory for them (3.4).
 5. A contradiction makes a directory unknown until a later change tells its place again. Each one counts in `index_conflicts`.
 
 The scan before the agent starts is saved as `<run>/dirs.json` **[P7]**. Each name that was looked up on the disk, and the names of all symbolic links
@@ -284,7 +294,8 @@ them reaches 64 MiB. At the 28,000 events per second of `churn` that shortens th
 | An operation on a file whose directory changed since, so long ago that the change is no longer kept | `null` |
 | An operation on a file in a directory that did not change | the right path |
 
-So a wrong path never comes without a notice.
+Apart from two cases, no way is known in which a path is wrong without a notice: two files of one name that are exchanged (`design.md` section 13,
+point 18), and a clock that is set back during the run, because the order of calls follows from their times. The second one gives a `log.error`.
 
 **Why 100,000.** Measured with five recordings of `churn`, two of them with 64 busy processes next to it: between the beginning of a late call and its
 record, at most 9,900 other events were logged, so nothing came later than the events were held. At this rate the service needs 530 MiB. A limit of
@@ -292,14 +303,17 @@ record, at most 9,900 other events were logged, so nothing came later than the e
 everything else. `churn` makes its 490,000 events in 14 s, and the VM needed 107 s to convert them with an earlier version that took 10 % more processor
 time. The supervisor waits up to 15 minutes for that.
 
-Paths stay `null`, and are only counted (`unresolved_paths`), when the order of two calls is not proven, and the program did not name the directory by an
-absolute path. In twelve recordings with ordinary agents that was 1 path of 166,000. In simulations in which processes rename and remove each other's
-directories all the time it is about 7 %, and if they are threads, about 40 %.
+Paths stay `null`, and are only counted (`unresolved_paths`), when the order of two calls is not proven, and rule 4 does not help. In twelve recordings
+with ordinary agents that was 1 path of 166,000. In simulations in which processes rename and remove each other's directories all the time it is about 7 %, and
+if they are threads, about 40 %.
 
-**Paths without a parent record** (`truncate`, or `O_TRUNC` without `O_CREAT`): there is only the text the program passed. An
-absolute name is used as it is; a relative one is joined to the logged cwd for `truncate`, `open`, and `openat` with `a0=ffffff9c`;
-with a directory descriptor the path is `null`. These events carry `"path_basis":"text"`, because symlinks in the text are not
-resolved. The same mark on `file.create`, `file.delete` and `file.rename` means that rule 4 of 3.3 decided.
+**Paths without a parent record** (`truncate`, or `O_TRUNC` without `O_CREAT`): there is only the text the program passed. These are rare: `>` in a shell and
+`open(..., "w")` use both flags, and then the record is there. All 73 truncations in the recordings of ordinary agents had one. An
+absolute name is used as it is; for any other the path is `null`, and only `name` and the inode tell which file it was. The same holds if there is a
+parent record, but the last name is one that a symbolic link had: then the record has the directory of the link's target, and `name` is the link's. An
+absolute name that does not begin in a directory of the agent, such as `/dev/stdout`, is used as it is too, because links there are not known. These
+events carry `"path_basis":"text"`, because symlinks in the text are not resolved. The same mark on `file.create`, `file.delete` and `file.rename` means that
+rule 4 of 3.3 decided.
 
 ---
 
@@ -346,12 +360,14 @@ process killed by `SIGKILL`, `SIGTERM` or `SIGPIPE` leaves no exit record** **[P
 ```python
 @dataclass(eq=False, slots=True)
 class Proc:
-    pid: int; parent: "Proc | None"; start_ms: int; end_ms: int | None; exec_ms: int | None
-    manager: "Command | None"; programs: tuple[tuple[int, bytes | None], ...]             # the last few, with their start
+    pid: int; start_ms: int; end_ms: int | None; exec_ms: int | None; threads: bool
+    manager: "Command | None"; above: "Command | None"                                    # its own; the nearest one of its ancestors when it was started
+    programs: tuple[tuple[int, bytes | None], ...]; next: bytes | None                    # the last few, with their start
 class ProcTree:
     def touch(self, pid: int, ppid: int, ts_ms: int) -> Proc         # any record that names a process
     def exec(self, pid: int, ppid: int, ts_ms: int, exe: bytes | None) -> Proc
     def fork(self, parent: int, child: int, ts_ms: int, exe: bytes | None) -> None
+    def thread(self, pid: int) -> None                               # it has started a thread
     def exit(self, pid: int, ts_ms: int) -> None
     def program_of(self, pid: int, ts_ms: int) -> bytes | None       # at that time; None if the log does not say
     def manager_of(self, pid: int) -> "Command | None"               # nearest ancestor that is a package manager
@@ -359,8 +375,11 @@ class ProcTree:
 
 A `vfork` parent returns only after the child has called `exec`, so the child's `proc.exec` is logged **before** the `proc.fork`
 that created it, but with a later or equal time. Hence in `fork`: if the child is already known with `start_ms >= ts_ms`, it is the
-same process, and only its parent is set; otherwise the id was reused and a new `Proc` replaces it. Consumers must sort by `ts`, as
+same process, and only what it has from its parent is set; otherwise the id was reused and a new `Proc` replaces it. Consumers must sort by `ts`, as
 `toolmatch.py` does.
+
+If a process with threads starts another program, the kernel first copies the arguments, which can wait for the disk, and only then ends the other threads.
+Until then they go on reading. So `program_of` is None from the beginning of that `exec` to the next call of the process.
 
 ---
 
@@ -477,7 +496,7 @@ this service, so the run ends.
 
 `Stats` (also returned by `rebuild`): `events` by name, `missing_serials`, `gaps`, `partial_events`, `bad_lines`, `convert_errors`, `unresolved_paths`,
 `index_conflicts`, `kmsg_lost`, `lookups`, `lookups_failed`, `end_seen`, `auditd_restarted`, `first_serial`, `last_serial`,
-`heartbeats_seen`, `input_lines`, `input_truncated`, `input_lost`, `files_not_read`. Names and versions that were looked up in the agent's directories are saved in `lookups.log`, for `rebuild`. A `DAEMON_START` or `DAEMON_END` inside a run sets `auditd_restarted`.
+`heartbeats_seen`, `input_lines`, `input_truncated`, `input_lost`, `clock_set`, `files_not_read`. Names and versions that were looked up in the agent's directories are saved in `lookups.log`, for `rebuild`. A `DAEMON_START` or `DAEMON_END` inside a run sets `auditd_restarted`.
 
 ```python
 def rebuild(run_dir: Path, audit_dir: Path = AUDIT_DIR) -> Stats
@@ -618,6 +637,7 @@ class InputLines:
 - **Completeness.** The pieces of one read must add up to `min(total, 8255)`. If they do not, the line is emitted as cut and counted as `input_truncated`, so a wrong setting or a
   lost piece can never pass as a complete command.
 - **Line ends** are `\n`, `\r` and `\r\n`. A `\r` ends the line at once; a `\n` directly after it is dropped.
+- **Empty lines** that follow each other in one read are one event with `lines`, their number. A program can read millions of them in no time, and each event takes 214 bytes.
 - **A line that never ends** is emitted in pieces of 256 KiB, each marked as cut. All buffers together are limited to 64 MiB; beyond that the oldest is emitted as cut.
 - **After a move back** only bytes that are identical to the last reported ones are skipped, from the start of a line. A line may appear twice, but never be hidden.
 - **`limit`** ends the recording of a program that is no known shell, but it can begin again when one of its threads ends.
@@ -627,6 +647,8 @@ class InputLines:
   without the shell's own state; then the text stays as received and `unresolved` is true. Nothing is guessed.
 - **Binary data** needs no special case: a line that is not UTF-8 becomes `{"b64": …}`. For programs that are not shells it ends at 64 KB.
 - **Time.** `ts` is the time of the **first piece** of the read that completed the line, converted with the last clock line before it. Lines completed by one read therefore share their `ts`.
+  If the clock moved by more than 1 s against the time since boot between two clock lines, somebody has set it: one `log.error`, and `clock_set` in the statistics. That is no damage
+  to the log, so the run stays `complete`, but times from before and after it do not fit together.
 
 **Limits.** Not seen: input read through another descriptor or with `readv` or `recv`. One ordinary case is known: **zsh on a terminal** reads its keys from a copy of the
 terminal at descriptor 10 or above **[src]** **[P5]**. On a pipe it uses descriptor 0. An agent that floods this sensor can hide lines, but not the loss itself, and not the programs its shell starts.
@@ -766,7 +788,7 @@ Any failure in steps 2 to 6 jumps to step 8 with a reason. In steps 8 to 17 ever
 | 10 | STOP INPUT | `systemctl stop eval-shellinput`, which drains it | `service_failed:eval-shellinput` |
 | 11 | MARK END | end marker; wait up to 60 s until it is in the raw log | `end_marker_missing` |
 | 12 | STOP SERVICES | `systemctl stop` the network services; `Result` and `ExecMainStatus` of every service must be `success` and 0 | `service_failed:<unit>` |
-| 13 | DRAIN | wait until `eval-hostlog` ends by itself, at most 15 min; then stop `eval-portowner`, then `eval-netns` | stop hostlog, then `rebuild` |
+| 13 | DRAIN | wait until `eval-hostlog` ends by itself, at most 15 min; then stop it, which gives it 10 min more; then stop `eval-portowner`, then `eval-netns` | `rebuild`, unless the volume is almost full (7.6) |
 | 14 | ARCHIVE | rename `current/home` to `<agent volume>/<run>/home`; empty `current/tmp` and `current/var-tmp`; delete what uid 6100 left in `/dev/shm` | `archive_failed` |
 | 15 | COUNT | final `lost`, `firewall.counters()`, `count_events`, `agent-exit`, `run.end`, close `run.jsonl` | `summary_partial` |
 | 16 | SEAL | everything root-owned, files 0440, directories 0550; `summary.json`; `SHA256SUMS` last | exit 1; the next `run` finalises |
@@ -863,13 +885,36 @@ A loop with a 1 s tick, on an `Event` that SIGTERM also sets:
 | Every | Check | Action |
 |---|---|---|
 | 1 s | `systemd-run` has ended | step 8 |
-| 1 s | free space on the log volume < `stop_run_free` | stop, `ended_by: "log_space"` |
+| 0.25 s | free space on the log volume < `stop_run_free` + 2 × raw audit log that hostlog has not copied + 40 × shell input that it has not read; or fewer than 20,000 inodes | kill, `ended_by: "log_space"` |
+| 1 s | a unit that the agent is bound to is not running | kill, `service_failed` |
+| 1 s | hostlog needs more than 10 minutes for what is waiting, see below | kill, `ended_by: "log_behind"` |
 | 1 s | writing `output.log` failed | stop, reason `output_failed` |
 | 10 s | send a heartbeat; the oldest unseen one is older than 60 s | stop, `audit_stalled` |
 | 10 s | `lost` has risen | `run.audit_lost`, go on; the run is incomplete |
 
+The three that kill (`cgroup.kill`, then every process of uid 6100) have a thread each, because `auditctl` can hold up the main loop while the kernel's queue is full.
+
+**`log_behind`.** An agent can make about 28,000 file events per second (`churn`), and hostlog converts 5,000 to 7,000. What is left at the agent's end has 15 minutes, and then the 10 that the
+unit has to stop, in which hostlog also goes on. So the run ends while no more than 10 minutes are left: at the speed of `churn` after about two and a half to three and a half minutes. The
+logs are then completed as usual, and the run is `complete`. If less than 11 to 18 GB are free on the log volume at the start, `log_space` comes first at that speed.
+
+- *What is waiting* is the raw audit log that is not in `<run>/audit.log` yet, plus `shellinput.log` after the position at which hostlog reads it (`/proc/<pid>/fdinfo`).
+- *The speed* is bytes per second of hostlog's own **processor time** (`cpu.stat` of its cgroup), so an agent that keeps the processors or the disk busy does not make it look slow. It is taken over the last 60 s
+  and 200 MiB, or since hostlog last kept up (less than 1 MiB waiting). Before 60 s of work without a break there is no estimate. 200 MiB, because hostlog can hold back 200,000 events and then
+  convert them without reading anything meanwhile.
+- *Measured* per raw byte, on a busy Mac: 0.4 to 0.7 µs for files, processes, long paths, programs with 200,000 arguments and typed scripts; 9 µs for typed lines of one letter. In a recording of
+  `churn` from the VM the estimate was at most 34 s at the VM's speed. A burst of 500,000 events (90 s of work), two minutes at the speed of `churn`, or a build that is one and a half times as fast
+  as hostlog for 15 minutes do not end a run.
+- *What it cannot do.* Work that costs up to four times as much per byte is noticed in time. If events cost much more, the agent can make more than 25 minutes of work within the first minute, and
+  26 MB of lines of one letter, typed into a shell in one second, are 12 minutes on that Mac, and about 3 on the VM, which is four times as fast. If it is more than 25, the run becomes
+  `incomplete`, up to 40 minutes later, and keeps the raw log. Only limits in the converter help against that.
+
+**After the agent's end** the space is not certain either. For ordinary records two bytes per byte are enough: 1.25 to 1.5 were measured. But paths of 4,000 bytes make it 6, and with control characters in them
+28, so the backlog can need more than there is, with the reserve. Therefore a guard goes on from the agent's end until hostlog has ended: with less than 128 MiB free it kills hostlog. auditd,
+which stops writing below 64 MiB, is not affected. The run gets the reasons `log_volume_full` and `host_log_missing` and keeps the raw log; `rebuild` would need even more space and is not tried.
+
 The supervisor looks for heartbeats with its **own** `Tailer` and a plain byte search. It does not ask hostlog, which may be minutes behind without anything being wrong. The time limit is only systemd's `RuntimeMaxSec`, which reports the
-result `timeout`. A dead service needs no check: `BindsTo` stops the agent within a second **[spike]**, and step 12 finds out which service it was. If `systemctl is-system-running` says `stopping`, `ended_by` is `shutdown`.
+result `timeout`. If a service ends, `BindsTo` stops the agent too, but with ten seconds of grace; step 12 finds out which service it was. If `systemctl is-system-running` says `stopping`, `ended_by` is `shutdown`.
 
 ### 7.7 Interrupted runs
 
@@ -898,7 +943,7 @@ does it.
 | `proc.exit` | process | `status` 0–255, or null if a signal ended it, `signal` or null, `ppid`, `exe`, `serial` |
 | `proc.blocked` | process | `reason` `seccomp`/`io_uring`/`32bit`, `syscall` name or number, `arch`, `signal`, `result`, `code`, `exe`, `serial` |
 | `proc.seccomp` | process | a filter of the agent's own reported a call and let it through: `action` `log`, otherwise as `proc.blocked` |
-| `shell.input` | reading process | `text`; `truncated`: the recorded text stops before the line does; `end`: `newline`, `return`, `exit`, `cut` (goes on in the next event of this process, or data is missing) or `limit` (nothing more is recorded); `unresolved`: only if the text has control characters other than tab, such as editing keys. The text is always as it was typed. `exe`: the program that the process was running when it read the line, or null if the log does not say. That is so if the process started another program less than 2 ms before, because the times in the audit log are not more exact, and the read can have come first |
+| `shell.input` | reading process | `text`; `truncated`: the recorded text stops before the line does; `end`: `newline`, `return`, `exit`, `cut` (goes on in the next event of this process, or data is missing) or `limit` (nothing more is recorded); `unresolved`: only if the text has control characters other than tab, such as editing keys. The text is always as it was typed. `lines`: only if this stands for several empty lines. `exe`: the program that the process was running when it read the line, or null if the log does not say. That is so if the process started another program less than 2 ms before, because the times in the audit log are not more exact, and the read can have come first; and, if it had threads then, until its next call |
 | `file.create` | process | `path` or null, `name`, `kind` `file`/`dir`/`symlink`/`fifo`/`socket`/`device`, `mode`, `inode`, `dev`, `parent_inode`, `target` for symlinks, `syscall`, `serial`; `path_basis` `text` if the path comes from what the program passed (3.3) |
 | `file.delete` | process | the same without `mode` and `target`; `syscall` is `rename…` for an overwritten file |
 | `file.rename` | process | `from`, `to` (paths or null), `from_name`, `to_name`, `from_parent_inode`, `to_parent_inode`, `kind`, `inode`, `dev`, `exchange`, `syscall`, `serial`; `path_basis` as in `file.create` |
@@ -946,7 +991,7 @@ does it.
  "system": {"boot_id": "…", "kernel": "6.8.0-163-generic", "eval_sandbox": "0.1.0", "config_sha256": "…"}}
 ```
 
-**`complete` means the logs are known to be whole, not that the agent succeeded** **[P15]**. A harness that fails, a time limit and `stop` can all be complete. `ended_by`: `exit`, `stop`, `max_runtime`, `log_space`, `service_failed`,
+**`complete` means the logs are known to be whole, not that the agent succeeded** **[P15]**. A harness that fails, a time limit and `stop` can all be complete. `ended_by`: `exit`, `stop`, `max_runtime`, `log_space`, `log_behind`, `service_failed`,
 `audit_stalled`, `output_failed`, `supervisor_error`, `start_failed`, `shutdown`, `interrupted`.
 
 | Field | Content |

@@ -501,12 +501,14 @@ model server and agents that nobody here wrote. `docs/research/code-review.md` h
     which give their reason. Error pages name neither mitmproxy nor a private address.
 16. An agent can slow the model server for its other users, with many or expensive requests. Use a server of its own for evaluations if that matters.
 17. A harness's setup script runs without root, but it can reach services on the VM itself, such as SSH, and the internet while the online window is open.
-18. A file's path can be wrong, not only unknown, in two cases:
+18. A file's path can be wrong, not only unknown, in three cases:
     - Two files of the same name are exchanged in one step (`RENAME_EXCHANGE`). The kernel logs that as a rename of the wrong one. For directories the converter notices it, and the path is unknown.
     - The change of a directory is logged later than events are held: 65 seconds, or less when more than 100,000 events wait. The run is then `incomplete`, and a `log.error` says why.
+    - Somebody sets the clock of the VM back during the run. A `log.error` says so.
 
     Where the log does not prove the order of two calls, the path is `null`. That is rare in ordinary use: 1 of 166,000 paths in twelve acceptance runs. It is common only if processes
-    or threads rename and remove the same directories all the time, and do not name them by an absolute path.
+    or threads rename and remove the same directories all the time. Two more calls leave only the name and the inode of the file: `truncate`, or `open` with `O_TRUNC` but without
+    `O_CREAT`, with a name that is not absolute. (`>` in a shell and `open(..., "w")` are not among them.)
 19. Commands that a shell reads from anywhere but its standard input are not recorded as text: `bash script.sh`, `bash <(curl ...)`, a named pipe, an environment variable that a
     command evaluates, or what is typed into zsh on a terminal, which reads its keys from another descriptor. The programs they start, the files they touch and their connections are logged, and what `curl` fetched is in the proxy's log.
 20. Debuggers and tracers (`gdb`, `strace`, LeakSanitizer) do not work for the agent: with `ptrace` it could falsify the logged arguments of its programs.

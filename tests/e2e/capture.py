@@ -229,15 +229,15 @@ def files():
     truncate("creat of a file that exists", "creat", b"made", b"made", 0o640)
     create("a name with ..", "open", b"other/dots", b"old/../other/dots", new, 0o644)
     truncate("truncate, absolute", "truncate", b"other/dots", w + b"other/dots", 0, path_basis="text")
-    truncate("truncate, relative", "truncate", b"other/dots", b"other/dots", 0, path_basis="text")
+    truncate("truncate, relative", "truncate", b"other/dots", b"other/dots", 0, may_be_null=True)
     fails("the file does not exist", "unlink", b"missing")
     fails("O_EXCL and the file exists", "open", b"plain", new | os.O_EXCL, 0o644)
 
     old = os.open("old", os.O_RDONLY | os.O_DIRECTORY)
     create("by directory descriptor", "openat", b"old/fd", old, b"fd", new, 0o644)
     create("by directory descriptor, with a slash", "openat", b"old/sub/fd", old, b"sub/fd", new, 0o644)
-    truncate("O_TRUNC, relative", "openat", b"made", AT_FDCWD, b"made", cut, 0, path_basis="text")
-    truncate("AT_FDCWD as 64 bits", "openat", b"made", -100, b"made", cut, 0, path_basis="text")
+    truncate("O_TRUNC, relative", "openat", b"made", AT_FDCWD, b"made", cut, 0, may_be_null=True)
+    truncate("AT_FDCWD as 64 bits", "openat", b"made", -100, b"made", cut, 0, may_be_null=True)
     truncate("O_TRUNC by directory descriptor", "openat", b"old/fd", old, b"fd", cut, 0, may_be_null=True)
     fails("openat2 is refused by the unit's filter", "openat2", old, b"two", how(new, 0o644), 24)
 

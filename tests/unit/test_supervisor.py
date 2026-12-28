@@ -1342,6 +1342,7 @@ def test_a_loss_right_at_the_end_counts_too(machine: Machine, lost: int) -> None
         ({"convert_errors": 1}, ["audit_damaged"], []),
         ({"auditd_restarted": True}, ["auditd_restarted"], []),
         ({"input_lost": 3}, ["shell_input_lost"], []),
+        ({"clock_set": 1}, [], ["clock_set"]),
         ({"unresolved_paths": 9, "index_conflicts": 9, "input_truncated": 9}, [], []),
     ],
 )

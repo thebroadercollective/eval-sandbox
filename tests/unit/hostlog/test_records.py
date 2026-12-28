@@ -1,6 +1,7 @@
 import base64
 import json
 import random
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -433,6 +434,23 @@ def test_too_many_events_behind_an_unfinished_one_end_the_wait(monkeypatch):
     assert summary(feed(assembler, [rec("PATH", serial=1), rec("PROCTITLE", serial=1)])) == (
         [(1, ["PATH", "PROCTITLE"], True)]
     )
+
+
+def test_a_program_with_2_mb_of_arguments_costs_little():
+    """Its EXECVE records come one by one, and each has 7,500 bytes."""
+    searched = []
+
+    class Body(bytes):
+        def __contains__(self, part):
+            searched.append(part)
+            return super().__contains__(part)
+
+    assembler = Assembler(1)
+    assert assembler.feed(rec("SYSCALL", SYSCALL)) == []
+    for n in range(600):
+        assert assembler.feed(replace(rec("EXECVE"), body=Body(b"a1[%d]=78" % n))) == []
+    assert [len(event.records) for event in assembler.feed(rec("PROCTITLE", b"proctitle=78"))] == [602]
+    assert len(searched) == 600
 
 
 def test_only_a_hundred_gaps_are_kept():

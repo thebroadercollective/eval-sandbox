@@ -104,12 +104,12 @@ convert to `complete`; 4,240 damaged logs and 300 cut ones without a silent loss
 
 | # | Severity | Finding | Decision |
 |---|---|---|---|
-| 1 | high, shown on the VM (200 of 200 attempts) | A path built from the logged working directory can be wrong in a `complete` run: a thread calls `chdir` while a `rename` waits for the disk. An agent can choose the false directory | fix: the working directory proves nothing where another thread or process can change it; not used at all if that costs few paths |
-| 2 | medium | Two false proofs of order: a quiet process with threads is forgotten after 100,000 others and comes back as one without threads; with `clone(CLONE_PARENT)`, `ppid` is not the creator | fix |
-| 3 | medium | hostlog can be made slow cheaply (millions of blank lines, directories renamed hundreds of times, 28,000 file events per second for minutes); the run then ends `incomplete`, up to 40 minutes later. The space guard does not count `shellinput.log` | fix: blank lines of one read are one event, a limit of steps for one path; the run ends while everything can still be converted in time; the guard counts the file |
-| 4 | medium | One long line typed into a shell keeps `eval-sandbox sessions` busy for hours: a quadratic regular expression | fix |
-| 5 | medium, shown on the VM (49 of 50) | `shell.input` can name the program that a process is about to become instead of the one that read the line, if one thread reads while another starts it | fix: `null` there |
-| 6 | low | Two lists in hostlog grow without a limit, 1.8 GB for 600,000 processes that each start the next one | fix |
-| 7 | low | One odd symbolic link makes every later path through any link `null` | fix |
-| 8 | low, suspected | A TCP connection opened by `sendto(MSG_FASTOPEN)` has no `net.connect` | fix: fast open is off in the agent's namespace |
-| 9 | low | If the clock is set during a run, shell input has wrong times for up to 30 s, without a notice | fix: a warning |
+| 1 | high, shown on the VM (200 of 200 attempts) | A path built from the logged working directory can be wrong in a `complete` run: a thread calls `chdir` while a `rename` waits for the disk. An agent can choose the false directory | fixed: the working directory is not used any more, which costs 20 of 3.2 million paths. An absolute name had a similar gap and now counts only if no directory on the way can have been renamed meanwhile |
+| 2 | medium | Two false proofs of order: a quiet process with threads is forgotten after 100,000 others and comes back as one without threads; with `clone(CLONE_PARENT)`, `ppid` is not the creator | fixed, with a third case that the same simulator showed |
+| 3 | medium | hostlog can be made slow cheaply (millions of blank lines, directories renamed hundreds of times, 28,000 file events per second for minutes); the run then ends `incomplete`, up to 40 minutes later. The space guard does not count `shellinput.log` | fixed: blank lines of one read are one event, a limit of steps for one path; the run ends while everything can still be converted in time (`log_behind`); the guard counts the file. Events that are expensive but few bytes can still make a run `incomplete` |
+| 4 | medium | One long line typed into a shell keeps `eval-sandbox sessions` busy for hours: a quadratic regular expression | fixed, with a limit for all work of that command |
+| 5 | medium, shown on the VM (49 of 50) | `shell.input` can name the program that a process is about to become instead of the one that read the line, if one thread reads while another starts it | fixed: `null` there, and such a line gives no certain match |
+| 6 | low | Two lists in hostlog grow without a limit, 1.8 GB for 600,000 processes that each start the next one | fixed: 90 MB |
+| 7 | low | One odd symbolic link makes every later path through any link `null` | fixed |
+| 8 | low, suspected | A TCP connection opened by `sendto(MSG_FASTOPEN)` has no `net.connect` | fixed: fast open is off in the agent's namespace, shown on the VM |
+| 9 | low | If the clock is set during a run, shell input has wrong times for up to 30 s, without a notice | fixed: the warning `clock_set` |

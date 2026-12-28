@@ -739,6 +739,8 @@ class _Run:
             self.because("end_marker_missing")
         if stats["input_lost"]:  # no ordinary program causes it, and an agent could hide typed lines that way
             self.because("shell_input_lost")
+        if stats.get("clock_set"):
+            self.warn("clock_set", "the clock was set during the run: see `log.error` in host.jsonl")
 
     def _judge_events(self) -> None:
         self.counted = rundir.count_events(self.directory)

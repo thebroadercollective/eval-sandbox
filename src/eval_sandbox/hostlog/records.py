@@ -165,6 +165,13 @@ class AuditEvent:
 class _Waiting:
     event: AuditEvent
     since: int  # the clock at its first record
+    # Noted with each record. An event can have 800 of 7,500 bytes each: they must not be searched again and again.
+    is_call: bool = False
+    has_last: bool = False
+
+    def ended(self) -> bool:
+        records = self.event.records  # these two are events of their own when they come alone
+        return self.has_last or len(records) == 1 and records[0].type in ("SECCOMP", "ANOM_ABEND")
 
 
 class Assembler:
@@ -210,6 +217,9 @@ class Assembler:
                 heapq.heappush(self._order, rec.serial)
         if rec.type == "SYSCALL":
             waiting.event.over = self._newest + 1 if late or waiting.event.records else rec.serial
+            waiting.is_call = True
+        # Each message from user space is an event of its own.
+        waiting.has_last |= rec.type == "PROCTITLE" or b" msg='" in rec.body
         waiting.event.records.append(rec)
         return self._deliver()
 
@@ -247,13 +257,13 @@ class Assembler:
         return out
 
     def _due(self, waiting: _Waiting) -> bool:
-        records = waiting.event.records
-        limit = LOST_MS if _has(records, "SYSCALL") else NO_SYSCALL_MS
-        return _ended(records) or self._clock - waiting.since >= limit
+        limit = LOST_MS if waiting.is_call else NO_SYSCALL_MS
+        return waiting.ended() or self._clock - waiting.since >= limit
 
     def _take(self, group: dict[int, _Waiting], serial: int) -> AuditEvent:
-        event = group.pop(serial).event
-        event.complete = _ended(event.records) or not _has(event.records, "SYSCALL")
+        waiting = group.pop(serial)
+        event = waiting.event
+        event.complete = waiting.ended() or not waiting.is_call
         if not event.complete:
             self.partial += 1
         return event
@@ -267,16 +277,3 @@ class Assembler:
                 self.gaps[i : i + 1] = [part for part in parts if part[0] <= part[1]]
                 del self.gaps[MAX_GAPS:]
                 return
-
-
-def _has(records: list[Record], kind: str) -> bool:
-    return any(rec.type == kind for rec in records)
-
-
-def _ended(records: list[Record]) -> bool:
-    if _has(records, "PROCTITLE"):
-        return True
-    # Each message from user space is an event of its own, and so are these two when they come alone.
-    if len(records) == 1 and records[0].type in ("SECCOMP", "ANOM_ABEND"):
-        return True
-    return any(b" msg='" in rec.body for rec in records)

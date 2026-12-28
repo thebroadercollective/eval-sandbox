@@ -122,7 +122,7 @@ class _Dir:
     """A directory above a reported package, or the package's own."""
 
     below: dict[str, "_Dir"] = field(default_factory=dict)
-    package: str | None = None  # its path, if it was reported
+    reported: bool = False
 
 
 class PackageDetector:
@@ -258,10 +258,8 @@ class PackageDetector:
             if part not in node.below:
                 node.below[part] = _Dir()
             node = node.below[part]
-        if node.package is not None:
-            return False
-        node.package = directory
-        return True
+        first, node.reported = not node.reported, True
+        return first
 
 
 def package_version(content: bytes | None) -> str | None:

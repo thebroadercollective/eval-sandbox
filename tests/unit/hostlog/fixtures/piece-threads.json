@@ -1,0 +1,16 @@
+{
+ "run": "20261227t231130z-9e40",
+ "first_serial": 287827,
+ "directories": [
+  [7, 1, 393369, null, "/home/agent"],
+  [7, 1, 393253, null, "/tmp"],
+  [7, 1, 393261, null, "/var/tmp"],
+  [0, 27, 1, null, "/dev/shm"],
+  [7, 1, 393371, 393369, "work"]
+ ],
+ "renames": [
+  {"serial": 287922, "from": "/tmp/f1/evil/a1", "to": "/tmp/f1/evil/notes1"},
+  {"serial": 287926, "from": "/tmp/f1/evil/a2", "to": "/tmp/f1/evil/notes2"}
+ ],
+ "input": {"pid": 97240, "text": "echo NEVER-SEEN-BY-BASH 0", "read_by": "/tmp/p5"}
+}

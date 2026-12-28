@@ -1,4 +1,8 @@
-"""Recorded reads of standard input (`shellinput.log`) to `shell.input` events, one per line that a process read."""
+"""Recorded reads of standard input (`shellinput.log`) to `shell.input` events, one per line that a process read.
+
+Empty lines that follow each other in one read are one event, with their number in `lines`. A program can read millions
+of them in no time.
+"""
 
 import re
 from collections import OrderedDict
@@ -10,12 +14,13 @@ type Emit = Callable[[str, int, int | None, dict], None]  # event, ts_ms, pid, d
 
 RECORDED = 65 * 127  # the recorder's limit for one read
 _SETTLE_NS = 5_000_000_000
+_CLOCK_SET_NS = 1_000_000_000  # the clock is compared every 30 s, and drifts by less than 0.1 s in that time
 _MAX_WAITING = 500_000
 _MAX_LINE = 256 * 1024
 _MAX_TEXT = 64 * 1024 * 1024
 _MAX_READERS = 16_384  # four times as many as processes can live at the same time
 
-_LINE_END = re.compile(rb"\r\n|\r|\n")
+_LINE_ENDS = re.compile(rb"(?:\r\n)+|(?:\r(?!\n))+|\n+")
 _CONTROL = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
 _LOST = re.compile(rb"Lost (\d+) events")
 # With -k, bpftrace reports a failed helper in four lines: these two, a line of the program, and a marker below it.
@@ -130,10 +135,11 @@ class InputLines:
         self._excerpt = 0  # so many lines of a report by bpftrace are still to come
         self._readers: OrderedDict[int, _Reader] = OrderedDict()  # the one that read last is at the end
         self._size = 0  # of all texts together
-        self.lines = 0  # events
-        self.truncated = 0  # events from which data is missing
+        self.lines = 0
+        self.truncated = 0  # those from which data is missing
         self.lost = 0  # records that the recorder reported as lost
         self.bad_lines = 0
+        self.clock_set = 0  # how often
 
     def feed(self, line: bytes) -> None:
         try:
@@ -187,12 +193,23 @@ class InputLines:
             case Read():
                 self._read(entry)
             case Clock():
-                self._clock = entry
+                self._set_clock(entry)
             case Mark():
                 self._mark(entry)
             case Seek():
                 if (reader := self._readers.get(entry.pid)) is not None:
                     reader.moved_back -= entry.offset
+
+    def _set_clock(self, clock: Clock) -> None:
+        change = clock.epoch_ns - clock.ns - (self._clock.epoch_ns - self._clock.ns)
+        self._clock = clock
+        if abs(change) > _CLOCK_SET_NS:
+            self.clock_set += 1
+            text = (
+                f"the clock was set by {change / 1e9:+.1f} s, some time since the previous comparison. Around that "
+                "time the order of events, `ts` and `exe` of shell input, and paths of files may be wrong"
+            )
+            self._emit("log.error", self._ts_ms(clock.ns), None, {"serial": None, "error": text})
 
     def _read(self, piece: Read) -> None:
         pid = piece.pid
@@ -243,10 +260,16 @@ class InputLines:
             return
         start = 1 if reader.after_return and data.startswith(b"\n") else 0
         reader.after_return = data.endswith(b"\r")
-        for end in _LINE_END.finditer(data, start):
-            self._extend(reader, data[start : end.start()])
-            self._line(pid, reader, "newline" if end[0] == b"\n" else "return", reader.ns)
-            start = end.end()
+        for ends in _LINE_ENDS.finditer(data, start):
+            self._extend(reader, data[start : ends.start()])
+            kind = "newline" if ends[0].startswith(b"\n") else "return"
+            count = len(ends[0]) // (2 if ends[0].startswith(b"\r\n") else 1)
+            if reader.text:
+                self._line(pid, reader, kind, reader.ns)
+                count -= 1
+            if count:
+                self._line(pid, reader, kind, reader.ns, lines=count)
+            start = ends.end()
         self._extend(reader, data[start:])
         if len(reader.text) > _MAX_LINE:
             length = _MAX_LINE
@@ -276,7 +299,15 @@ class InputLines:
         self._readers.pop(mark.pid, None)
 
     def _line(
-        self, pid: int, reader: _Reader, end: str, ns: int, *, truncated: bool = False, length: int | None = None
+        self,
+        pid: int,
+        reader: _Reader,
+        end: str,
+        ns: int,
+        *,
+        truncated: bool = False,
+        length: int | None = None,
+        lines: int = 1,
     ) -> None:
         text = bytes(reader.text[:length])
         del reader.text[:length]
@@ -287,7 +318,9 @@ class InputLines:
         # A terminal application may have edited the line with these. Its result is not known.
         if _CONTROL.search(text):
             data["unresolved"] = True
-        self.lines += 1
+        if lines > 1:
+            data["lines"] = lines
+        self.lines += lines
         self.truncated += truncated
         self._emit("shell.input", self._ts_ms(ns), pid, data)
 

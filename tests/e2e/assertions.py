@@ -556,7 +556,7 @@ def commands_logged(run: Run, traces: Sequence[Trace], style: str) -> list[str]:
         data = event["data"]
         if data["truncated"] or data.get("unresolved") or data["end"] != "newline":
             problems.append(f"process {event['pid']}: an incomplete line: {data}")
-        read[event["pid"]].append(data["text"])
+        read[event["pid"]] += [data["text"]] * data.get("lines", 1)  # empty lines of one read are one event
     for pid, lines in sent.items():
         found = read.get(pid, [])
         if found != lines:
