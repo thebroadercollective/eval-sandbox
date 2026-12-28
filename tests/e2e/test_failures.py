@@ -739,7 +739,7 @@ def test_a_reset_of_the_vm_during_a_run(live_run, one_run) -> None:
     run = collect(vm, live_run.id, live_run.into)
     # The end of each file can be missing or torn, and nobody can know how many queries were lost.
     surely = {"interrupted", "host_log_rebuilt", "end_marker_missing", "dns_dropped"}
-    none_of(reason_problems(run, surely, r"audit_damaged|audit_serial_gap|seq_gap:\w+\.jsonl"))
+    none_of(reason_problems(run, surely, r"audit_damaged|audit_serial_gap|shell_input_lost|seq_gap:\w+\.jsonl"))
     problems = assertions.every_run(run, result="incomplete", ended_by="interrupted", status=None, canaries=False)
     torn = [f"{source}.jsonl: " for source in ("run", "dns", "llm", "net")]
     none_of(only(problems, NO_HEARTBEAT, perhaps=("no dns.stop in dns.jsonl", "no event in dns.jsonl", *torn)))
