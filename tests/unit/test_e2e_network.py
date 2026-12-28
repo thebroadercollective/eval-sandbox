@@ -929,6 +929,15 @@ def test_a_site_that_resets_must_be_in_the_log(box: network.Sandbox, tmp_path: P
         assert "has the events" in judge(events[:n] + events[n + 1 :])
     assert "nothing says" in judge([events[0], events[1], events[3], *events[4:]])
     assert "29 of 30 connections" in judge(events[4:])
+    # The kernel gave the last one another port, because another program had just used this one for another site.
+    moved = [(event, data, {"pid": None, "conn": conn(48_533, number=29)}) for event, data, _ in events[-4:]]
+    earlier = ("conn.close", {}, {"pid": 8, "conn": conn(40_029, "203.0.113.80:443", number=99)})
+    assert judge([earlier, *events[:-4], *moved]) == ""
+    assert "29 of 30 connections" in judge([*events[:-4], *moved])
+    assert "29 of 30 connections" in judge([*events[:-4], *moved, earlier])
+    assert "29 of 30 connections" in judge([earlier, *events[:-4]])
+    stranger = [(event, data, envelope | {"pid": 8}) for event, data, envelope in moved]
+    assert "29 of 30 connections" in judge([earlier, *events[:-4], *stranger])
     assert "no reset came before" in judge(
         [(e, d | {"error": "later"} if e == "http.end" else d | {"error": None}, m) for e, d, m in events]
     )

@@ -1385,15 +1385,24 @@ class Sandbox:
 
 
 def connections(run: Run, pid: int, ports: Sequence[int], to: str) -> list[list[Mapping]]:
-    """The events of each connection to `to` that this process has opened from one of `ports`."""
+    """The events of each connection to `to` that this process has opened from one of `ports`. The log has another port
+    if the kernel had to replace it, which counts only if another connection had the program's port shortly before."""
     events: dict[str, list] = {}
     for event in run.events("net"):
         events.setdefault(event["conn"], []).append(event)
-    found = []
+    found, others, missing = [], [], Counter(ports)
     for opened in run.events("net", "conn.open", empty=True):
         source, _, destination = opened["conn"].removeprefix(f"tcp:{AGENT_IP}:").partition(">")
-        if named(opened) in ([], [pid]) and destination.startswith(f"{to}#") and int(source) in ports:
-            found.append(events[opened["conn"]])
+        if named(opened) in ([], [pid]) and destination.startswith(f"{to}#"):
+            if int(source) in ports:
+                found.append(events[opened["conn"]])
+                missing[int(source)] -= 1
+            else:
+                others.append(opened)
+    for port in (+missing).elements():
+        if replaced := next((opened for opened in others if port_was_taken(run, port, opened)), None):
+            others.remove(replaced)
+            found.append(events[replaced["conn"]])
     if len(found) != len(ports):
         raise Missing(f"the log has {len(found)} of {len(ports)} connections to {to}")
     return found
