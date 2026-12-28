@@ -988,6 +988,7 @@ if call.pid or call.pids is known: hits on processes that are not strict descend
 drop a hit whose process descends from another hit's process; for a line hit, from one of its programs
 keep the hits with the highest rank
 status = "none" if there are none; "single" if one is left and no other call holds the same one; else "ambiguous"
+         "none" also if the agent ran another text than the model asked for: Claude Code 2.1 leaves out `cd DIR && ` if it is in DIR
 
 arg0 = processes in the window, related if checkable, that are a shell -c with $0 == call.id           # a hint, applied last
 if status is ambiguous and exactly one hit is in arg0:  keep it: "single", decided_by "arg0"

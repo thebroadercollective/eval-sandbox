@@ -506,9 +506,10 @@ model server and agents that nobody here wrote. `docs/research/code-review.md` h
     - The change of a directory is logged later than events are held: 65 seconds, or less when more than 100,000 events wait. The run is then `incomplete`, and a `log.error` says why.
     - Somebody sets the clock of the VM back during the run. A `log.error` says so.
 
-    Where the log does not prove the order of two calls, the path is `null`. That is rare in ordinary use: 1 of 166,000 paths in twelve acceptance runs, and 8 of 2,091 in a run in which
-    `uv`, which has threads, removed a directory and the file system gave its number to a new one within a millisecond. It is common only if processes or threads rename and remove the
-    same directories all the time. Two more calls leave only the name and the inode of the file: `truncate`, or `open` with `O_TRUNC` but without
+    Where the log does not prove the order of two calls, the path is `null`. That is rare in ordinary use: 1 of 166,000 paths in twelve acceptance runs. The usual case
+    is a program with threads that removes a directory with its files: the file system gives the number of the directory to the next new one, and nothing proves that the calls did not
+    overlap, even if seconds lie between them. Claude Code does that once in most runs, and in one run with `uv` it was 8 of 2,091 paths. It is common only if processes or threads rename
+    and remove the same directories all the time. Two more calls leave only the name and the inode of the file: `truncate`, or `open` with `O_TRUNC` but without
     `O_CREAT`, with a name that is not absolute. (`>` in a shell and `open(..., "w")` are not among them.)
 19. Commands that a shell reads from anywhere but its standard input are not recorded as text: `bash script.sh`, `bash <(curl ...)`, a named pipe, an environment variable that a
     command evaluates, or what is typed into zsh on a terminal, which reads its keys from another descriptor. The programs they start, the files they touch and their connections are logged, and what `curl` fetched is in the proxy's log.

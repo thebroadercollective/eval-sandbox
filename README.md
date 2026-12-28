@@ -117,6 +117,7 @@ sudo tail -f /var/log/eval-sandbox/RUN/output.log  # watch a run that goes on wi
 ```
 
 Of the files in `DIR`, `tool_calls.jsonl` says which process ran each tool call: `single`, `ambiguous` with all candidates, or `none`, for example when the agent wrote a file itself.
+`none` can also mean that the agent changed a command before it ran it: Claude Code leaves out a `cd` to the directory that it is already in. The program is in `host.jsonl` all the same.
 If an agent has made more than can be compared in a few minutes, the summary says so, and the tool calls that were left out are marked `incomplete`.
 Each transcript begins with the system prompt and the tools that the agent sent, and says at which requests they changed. Only very long input schemas are left out, with their size and
 the file in `llm-bodies/` that has them. `body` in `edges.jsonl` names that file for every request.
@@ -140,7 +141,8 @@ Each run has a directory in `/var/log/eval-sandbox/`:
 
 `dirs.json`, `lookups.log`, `hostlog-stats.json` and `agent-exit` are for the sandbox itself.
 
-- Where the logs cannot settle something, they say so: `null`, `ambiguous` or `unsure`. A `pid` belongs to a process only between its start and its end.
+- Where the logs cannot settle something, they say so: `null`, `ambiguous` or `unsure`. A few files without a path are normal, above all with programs that delete directories from
+  several threads, such as Claude Code or `uv`; their name and inode are there. A `pid` belongs to a process only between its start and its end.
 - File events appear about a minute after they happen, and `shell.input` up to 20 seconds. `log` sorts them correctly.
 - `shell.input` is what a program read from its standard input, and `exe` names that program, or is `null` where the log does not say. For shells these are commands. For other
   programs in a pipe, such as `wc`, it can be plain data, and only the first 64 KB are kept.
