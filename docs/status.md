@@ -9,8 +9,8 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 
 ## Where we are
 
-All 38 implementation tasks are done and the product works from installation to rebuilt conversations. The faults that tests and the network review found are fixed. What is left are the findings of the last review of
-the logging side and one complete pass of all tests with the final code.
+All 38 implementation tasks are done and the product works from installation to rebuilt conversations. The faults that tests and reviews found are fixed. What is left are an independent look at these fixes and one
+complete pass of all tests with the final code.
 
 | Stage | State |
 |---|---|
@@ -35,18 +35,15 @@ Results on the VM, all from 2026-12-27 (`plan/spike-results.md` has the details)
 
 ### Open faults
 
-No serious one is known. To be shown on the VM:
-
-- the fixes of the last review of the logging side.
+None is known. The fixes of the two last reviews have been shown on the VM, each with the attack that it is for.
 
 ### Still to do
 
-1. **Repeat the reviewer's proofs on the VM** with the fixes: `f1`, `f2`, `f5`, empty lines, and `churn`.
-2. **Review these fixes** by somebody who did not write them, for correctness and for unnecessary complexity: fixes of 2026-12-27 brought new faults twice.
-3. **One complete pass on the VM with the final commit:** `tests/vm/installer.py --fresh --downloads`, `tests/e2e/run.py --fresh --tools --internet --real-llm URL`, and the site tests with real containers. In addition:
+1. **Review these fixes** (in progress) by somebody who did not write them, for correctness and for unnecessary complexity: fixes of 2026-12-27 brought new faults twice.
+2. **One complete pass on the VM with the final commit:** `tests/vm/installer.py --fresh --downloads`, `tests/e2e/run.py --fresh --tools --internet --real-llm URL`, and the site tests with real containers. In addition:
    an agent that ends with status 7 and `harness_sha256` are right in `summary.json`.
-4. **Repeat the acceptance briefly** with Claude Code and the final code.
-5. **Close the documentation:** this page, `plan/spike-results.md`, a last search for private details, also in the history. Then merge into `main` and push again, and report to the owner.
+3. **Repeat the acceptance briefly** with Claude Code and the final code.
+4. **Close the documentation:** this page, `plan/spike-results.md`, a last search for private details, also in the history. Then merge into `main` and push again, and report to the owner.
 
 After delivery: findings 7 to 10 of the complexity review (about 1,000 lines of tests of the test drivers, 110 lines of double validation, and two smaller ones). They change nothing for the owner.
 

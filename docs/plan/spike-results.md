@@ -138,7 +138,8 @@ recording with 26 wrong paths and about 8 % unknown ones is lost.
 - A record can come late by any amount. The longest seen was 11.5 s, under load.
 - In simulations with 34 million paths, also with threads and starved processes, none was wrong. Unknown were 7 % if processes rename and remove each other's directories all the time, 40 % if threads do.
 - The last review then found that the logged working directory can mislead, and 200 of 200 attempts on the VM gave a false path in a `complete` run. The index no longer uses it. All six recordings again: 0 wrong and at most 16
-  unknown among 500,000 paths each. In a recording of the 200 attempts, all paths are right now.
+  unknown among 500,000 paths each. The same attack repeated on
+  the VM with the new code: 200 of 200 paths right. 50 lines that a thread read for the program before `bash` are logged without a program instead of with `bash`. 27 MB of empty lines take seconds instead of 25 minutes.
 - In twelve recordings of ordinary agents 1 of 166,000 paths is unknown.
 - On the VM itself, with the new index, four runs of 535,136 events each had 0 wrong paths. Three of them, one next to 64 busy programs, had no unknown path either; records came up to 1.0 s late, and the run ended 52 to
   64 s after the agent did. In the fourth the 64 programs had 100 times the agent's weight, so that `churn` took 15 minutes: records came up to 4.9 s late, and 5 paths are unknown. All runs are `complete`, and hostlog
