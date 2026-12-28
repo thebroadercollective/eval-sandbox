@@ -141,8 +141,8 @@ def trace_problems(run: Run) -> list[str]:
     return [*few(wrong), *missing, *few(blank), *order]
 
 
-def rare(unknown: int, events: int) -> bool:
-    return unknown * ONE_UNKNOWN_IN <= events
+def rare(unknown: int, events: int, one_in: int | None = None) -> bool:
+    return unknown * (one_in or ONE_UNKNOWN_IN) <= events
 
 
 def fits(logged: Operation, done: Operation) -> bool:
@@ -223,14 +223,14 @@ def at_the_start(run: Run) -> list[str]:
     return sorted(paths)
 
 
-def left_problems(run: Run) -> list[str]:
+def left_problems(run: Run, one_unknown_in: int | None = None) -> list[str]:
     """Do all that the log says, from the first event to the last. What is left must be what the agent found left.
 
     If a few events have no path, nothing is said about the files with a name from these events, or below one.
     """
     events = file_events(run)
     unknown = [event for event in events if has_no_path(as_operation(event))]
-    if not rare(len(unknown), len(events)):
+    if not rare(len(unknown), len(events), one_unknown_in):
         return [f"{len(unknown)} events have no path, so nobody can say what is left. The first: {unknown[0]}"]
     names = {text(event["data"].get(field)) for event in unknown for field in ("name", "from_name", "to_name")}
 

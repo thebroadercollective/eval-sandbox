@@ -190,7 +190,8 @@ def test_commands_really_ran_at_the_same_time(run: Run, record_property) -> None
 
 @pytest.mark.run(*SCENARIOS)
 def test_the_log_adds_up_to_the_files_that_are_left(run: Run) -> None:
-    none_of(left_problems(run))
+    # uv has threads. It removes a directory, and the file system can give its number to a new one within a millisecond.
+    none_of(left_problems(run, 100 if run.name == "packages" else None))
 
 
 @pytest.mark.run("host")
