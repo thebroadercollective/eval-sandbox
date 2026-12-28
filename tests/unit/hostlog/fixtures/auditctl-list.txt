@@ -1,9 +1,10 @@
 -a always,exit -F arch=b64 -S execve,execveat -F uid=6100 -F success=1 -F key=es-exec
 -a always,exit -F arch=b64 -S clone,fork,vfork,clone3 -F uid=6100 -F success=1 -F key=es-proc
 -a always,exit -F arch=b64 -S exit_group -F uid=6100 -F key=es-proc
--a always,exit -F arch=b64 -S bind,truncate,rename,mkdir,rmdir,creat,link,unlink,symlink,mknod,mkdirat,mknodat,unlinkat,renameat,linkat,symlinkat,renameat2,openat2 -F uid=6100 -F success=1 -F key=es-file
--a always,exit -F arch=b64 -S open -F a1&0x400240 -F uid=6100 -F success=1 -F key=es-file
--a always,exit -F arch=b64 -S openat -F a2&0x400240 -F uid=6100 -F success=1 -F key=es-file
+-a always,exit -F arch=b64 -S bind,truncate,rename,mkdir,rmdir,link,unlink,symlink,mknod,mkdirat,mknodat,unlinkat,renameat,linkat,symlinkat,renameat2 -F uid=6100 -F success=1 -F key=es-file
+-a always,exit -F arch=b64 -S creat,openat2 -F uid=6100 -F key=es-file
+-a always,exit -F arch=b64 -S open -F a1&0x400240 -F uid=6100 -F key=es-file
+-a always,exit -F arch=b64 -S openat -F a2&0x400240 -F uid=6100 -F key=es-file
 -a always,exit -F arch=b64 -S connect -F uid=6100 -F key=es-net
 -a always,exit -F arch=b64 -S io_uring_setup -F uid=6100 -F key=es-trip
 -a always,exit -F arch=b32 -S all -F uid=6100 -F key=es-trip

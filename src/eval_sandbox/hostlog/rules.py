@@ -43,15 +43,19 @@ _NAMES = {number: name for name, number in SYSCALLS.items()}
 # - exit_group never returns, so its record has no `success` field and a filter on it would never match.
 # - A connect that does not block fails with EINPROGRESS, so failures are recorded too.
 # - bind is a file rule because binding a unix socket creates a file.
+# - The four calls that open a file are recorded also when they fail. The kernel first creates the file and then opens
+#   it, and an agent can have the second step refused, for example by a Landlock ruleset of its own. No errno is left
+#   out: which ones can come after the creation depends on the file system and the kernel.
 # - PROCTITLE records must not be excluded: nothing else marks the end of an event (see records.py).
 _RULES = """\
 -a always,exit -F arch=b64 -S execve,execveat -F uid={uid} -F success=1 -F key=es-exec
 -a always,exit -F arch=b64 -S clone,fork,vfork,clone3 -F uid={uid} -F success=1 -F key=es-proc
 -a always,exit -F arch=b64 -S exit_group -F uid={uid} -F key=es-proc
--a always,exit -F arch=b64 -S bind,truncate,rename,mkdir,rmdir,creat,link,unlink,symlink,mknod,mkdirat,mknodat,\
-unlinkat,renameat,linkat,symlinkat,renameat2,openat2 -F uid={uid} -F success=1 -F key=es-file
--a always,exit -F arch=b64 -S open -F a1&0x400240 -F uid={uid} -F success=1 -F key=es-file
--a always,exit -F arch=b64 -S openat -F a2&0x400240 -F uid={uid} -F success=1 -F key=es-file
+-a always,exit -F arch=b64 -S bind,truncate,rename,mkdir,rmdir,link,unlink,symlink,mknod,mkdirat,mknodat,unlinkat,\
+renameat,linkat,symlinkat,renameat2 -F uid={uid} -F success=1 -F key=es-file
+-a always,exit -F arch=b64 -S creat,openat2 -F uid={uid} -F key=es-file
+-a always,exit -F arch=b64 -S open -F a1&0x400240 -F uid={uid} -F key=es-file
+-a always,exit -F arch=b64 -S openat -F a2&0x400240 -F uid={uid} -F key=es-file
 -a always,exit -F arch=b64 -S connect -F uid={uid} -F key=es-net
 -a always,exit -F arch=b64 -S io_uring_setup -F uid={uid} -F key=es-trip
 -a always,exit -F arch=b32 -S all -F uid={uid} -F key=es-trip

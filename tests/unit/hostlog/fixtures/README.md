@@ -13,8 +13,9 @@ address, host name or login of the VM. Process ids, inodes, serials and times ch
 
 ## Audit: `audit-<name>.log` and `.json`
 
-Recorded with the rules in `audit.rules`. Each log holds all lines from the start marker to the end marker, whatever user they concern.
-`auditctl-list.txt` is what `auditctl -l` printed.
+Each log holds all lines from the start marker to the end marker, whatever user they concern. `capture.py` loads the rules in `audit.rules`, which are the present ones, and
+`auditctl-list.txt` is what `auditctl -l` prints then. The logs here were recorded with rules that asked for `open`, `openat`, `openat2` and `creat` only if the call
+succeeded, so the failed ones are not in them.
 
 | Name | Content |
 |---|---|
@@ -84,7 +85,7 @@ time of day around the case. **Other pids may appear in a log:** in `file`, `hea
 
 | # | Answer |
 |---|---|
-| A1 | Holds. `auditctl -l` prints the nine rules character by character |
+| A1 | Holds. `auditctl -l` prints the rules character by character |
 | A2 | `RENAME_PARENTS = ("new", "old")`. All 10 renames between two directories, with all three calls, by path and by descriptor |
 | A3 | Holds for the loop-mounted volume, its bind mounts and `/dev/shm`. `dev=` is hexadecimal: `/dev/shm` is `00:1b`, `lstat` says 0, 27 |
 | A5 | Holds. The complete unit starts; the exit file says `exit-code exited 5`, and `systemd-run` returns 5. `/usr`, `/etc`, `/opt`, `/var/crash` are read-only; the hidden directories give `EACCES`. `/usr/bin/env NAME=VALUE` as the command works, and `${HOME}` in an argument stays as it is |

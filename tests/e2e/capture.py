@@ -135,11 +135,12 @@ def nothing(note, name, *args):
     step(note, name)
 
 
-def fails(note, name, *args):
+def fails(note, name, *args, recorded=False):
+    """A call that changes nothing. Of the file calls, the rules ask for the failures only of those that open a file."""
     with contextlib.suppress(OSError):
         do(name, *args)
         raise RuntimeError(f"{note}: did not fail")
-    step(note, name, recorded=False)
+    step(note, name, recorded=recorded)
 
 
 def rename(note, name, source, target, *args, exchange=False, **more):
@@ -231,7 +232,7 @@ def files():
     truncate("truncate, absolute", "truncate", b"other/dots", w + b"other/dots", 0, path_basis="text")
     truncate("truncate, relative", "truncate", b"other/dots", b"other/dots", 0, may_be_null=True)
     fails("the file does not exist", "unlink", b"missing")
-    fails("O_EXCL and the file exists", "open", b"plain", new | os.O_EXCL, 0o644)
+    fails("O_EXCL and the file exists", "open", b"plain", new | os.O_EXCL, 0o644, recorded=True)
 
     old = os.open("old", os.O_RDONLY | os.O_DIRECTORY)
     create("by directory descriptor", "openat", b"old/fd", old, b"fd", new, 0o644)
@@ -1100,6 +1101,7 @@ BindPaths={DATA}/current/home:/home/agent {DATA}/current/tmp:/tmp {DATA}/current
 ProtectSystem=strict
 InaccessiblePaths=/var/log/eval-sandbox /var/lib/eval-sandbox /etc/eval-sandbox /dev/mqueue
 ProtectProc=invisible
+PrivateIPC=yes
 RemoveIPC=yes
 UMask=0022
 NoNewPrivileges=yes

@@ -176,6 +176,7 @@ def folder(item: int, kind: str, name: str | None, inode: int) -> str:
 
 CWD = 'CWD cwd="/home/agent/work"'
 IN_WORK = folder(0, "PARENT", "/home/agent/work", 16)
+AT_CWD, OTHER = "ffffff9c", "5"  # as `dirfd`
 
 
 def run(*events: list[bytes], tree: list = TREE, **options) -> list[dict]:
@@ -202,6 +203,103 @@ def test_a_failed_call_that_apparmor_brought_along(name, records):
     assert run(syscall(1, name, denied, *records, success="no", exit=-13, a2=241, key="(null)")) == []
 
 
+# Failed calls in the form in which the test VM logged them (kernel 6.8). The kernel creates a file first and opens it
+# second, so a Landlock ruleset that lets a program make files, but not write to them, gives EACCES and a new file.
+CREATED = [CWD, IN_WORK, path(1, "CREATE", "x", 40, stat.S_IFREG | 0o755)]
+OPENING = [
+    ("open", {"a1": 241}, []),
+    ("openat", {"a0": AT_CWD, "a2": "c1"}, []),
+    ("creat", {}, []),
+    ("openat2", {"a0": AT_CWD}, ["OPENAT2 oflag=0101 mode=0755 resolve=0x0"]),
+]
+
+
+@pytest.mark.parametrize(("name", "values", "how"), OPENING, ids=[name for name, *_ in OPENING])
+@pytest.mark.parametrize("key", ["es-file", "(null)"], ids=["by our rule", "by a message of AppArmor"])
+def test_a_file_that_was_created_although_the_call_failed(name, values, how, key):
+    denied = ['AVC apparmor="DENIED" operation="open" class="file" name="/x"'] if key == "(null)" else []
+    [event] = run(syscall(1, name, *denied, *how, *CREATED, success="no", exit=-13, key=key, **values))
+    assert pick(event, "event", "path", "kind", "inode") == ["file.create", "/home/agent/work/x", "file", 40]
+    assert pick(event, "mode", "syscall", "serial", "pid") == [stat.S_IFREG | 0o755, name, 1, 500]
+
+
+def test_a_file_that_was_created_through_a_dangling_link_although_the_call_failed():
+    """The first CREATE is from before the file existed. As after a success, the log does not have the name."""
+    parents = [folder(n, "PARENT", None, 16) for n in (1, 3)]
+    made = [CWD, IN_WORK, parents[0], path(2, "CREATE", None, None), parents[1], path(4, "CREATE", None, 40)]
+    failed, succeeded = (
+        run(syscall(1, "openat", *made, a0=AT_CWD, a2=41, success=success, exit=code))
+        for success, code in (("no", -13), ("yes", 3))
+    )
+    assert failed == succeeded
+    [event] = failed
+    assert pick(event, "event", "path", "inode", "parent_inode") == ["file.create", None, 40, 16]
+
+
+EXISTS = path(1, "NORMAL", "x", 40)
+
+
+@pytest.mark.parametrize(
+    ("name", "code", "flags", "records", "more"),
+    [
+        ("openat", -17, "c1", [CWD, IN_WORK, EXISTS], {}),
+        ("openat", -13, "241", [CWD, IN_WORK, EXISTS], {}),
+        ("openat", -13, "201", [CWD, path(0, "NORMAL", "/home/agent/work/x", 40)], {}),
+        ("creat", -13, "0", [CWD, IN_WORK, EXISTS], {}),
+        ("openat2", -13, "0", ["OPENAT2 oflag=01001 mode=00 resolve=0x0", CWD, IN_WORK, EXISTS], {}),
+        ("openat", -21, "41", [CWD, IN_WORK, folder(1, "NORMAL", "dir", 41)], {}),
+        ("openat", -2, "41", [CWD, path(0, "UNKNOWN", "nodir/x", None)], {}),
+        ("openat", -30, "41", [CWD, IN_WORK], {}),
+        ("openat", -14, "41", [], {}),
+        ("openat2", -14, "0", [], {}),
+        ("openat", -13, "410001", [CWD, path(0, "UNKNOWN", ".", None)], {}),
+        ("openat", -28, "41", [CWD, IN_WORK, path(1, "CREATE", "x", None)], {}),
+        ("openat", None, "41", [CWD, IN_WORK, path(1, "CREATE", "x", None)], {"success": None}),
+    ],
+    ids=[
+        "O_EXCL and the file exists",
+        "O_CREAT and O_TRUNC for a file that may not be written",
+        "O_TRUNC for a file that may not be written",
+        "creat for a file that may not be written",
+        "openat2 with O_TRUNC for a file that may not be written",
+        "a directory",
+        "no such directory",
+        "only the directory was looked up",
+        "the name cannot be read",
+        "the flags cannot be read",
+        "O_TMPFILE",
+        "the creation itself failed",
+        "without a result",
+    ],
+)
+def test_a_failed_call_that_created_nothing(name, code, flags, records, more):
+    """Neither an event nor an error: ordinary programs make such calls all the time."""
+    values = {"success": "no", "exit": code, "a0": AT_CWD, "a2": flags} | more
+    later = syscall(2, "unlink", CWD, IN_WORK, path(1, "DELETE", "y", 41))
+    [event] = run(syscall(1, name, *records, **values), later)
+    assert pick(event, "event", "path") == ["file.delete", "/home/agent/work/y"]
+
+
+def test_a_lost_record_of_a_failed_call_is_an_error():
+    """It may have been the one that shows that a file was created."""
+    [event] = run(syscall(1, "openat", CWD, IN_WORK, success="no", exit=-13, a0=AT_CWD, a2="c1", items=2))
+    assert event["event"] == "log.error" and "1 PATH records instead of 2" in event["error"]
+
+
+def test_a_failed_call_proves_the_order_like_any_other():
+    """That the same process began its second one shows that the rename, which is logged before the first, was over."""
+    renamed = [CWD, IN_WORK, folder(1, "PARENT", "/home/agent/work", 16)]
+    renamed += [folder(2, "DELETE", "d", 40), folder(3, "CREATE", "e", 40)]
+    made = [CWD, folder(0, "PARENT", "/home/agent/work", 40), path(1, "CREATE", "f", 41)]
+    refused = {"success": "no", "exit": -17, "a0": AT_CWD, "a2": "c1", "pid": 500}
+    for calls, inside in ((2, "/home/agent/work/e/f"), (1, None)):
+        locks = [syscall(2 + n, "openat", CWD, IN_WORK, EXISTS, ms=20 + 10 * n, **refused) for n in range(calls)]
+        first = syscall(1, "renameat", *renamed, a0="5", a2="5", pid=501, ms=10)
+        last = syscall(2 + calls, "openat", *made, a0="6", a2=241, pid=502, ms=100)
+        *_, file = run(first, *locks, last, tree=[*TREE, [7, 0, 40, 16, "d"]])
+        assert file["path"] == inside
+
+
 def test_a_call_that_is_not_in_the_rules():
     assert run(syscall(1, "unshare", "AVC x=1", key="(null)")) == []
     [event] = run(syscall(1, "accept"))
@@ -214,9 +312,6 @@ def test_what_is_not_a_regular_file_is_not_truncated():
     unnamed = syscall(2, "openat", CWD, path(0, "NORMAL", "/tmp", 40), a0="ffffff9c", a2=410201)
     only_the_path = syscall(3, "openat", CWD, path(0, "NORMAL", "/tmp/f", 41), a0="ffffff9c", a2=200200)
     assert run(shell, unnamed, only_the_path) == []
-
-
-AT_CWD, OTHER = "ffffff9c", "5"  # as `dirfd`
 
 
 @pytest.mark.parametrize(
@@ -460,6 +555,9 @@ def test_damaged_events_are_reported():
     error, created, _ = run(without_parent, later)
     assert pick(error, "event", "serial", "error") == ["log.error", 1, "1 PATH records instead of 2"]
     assert pick(created, "event", "path", "name", "inode") == ["file.create", None, "x", 40]
+    # The same if the call failed, but created the file.
+    without_parent[0] = without_parent[0].replace(b"success=yes exit=0", b"success=no exit=-13")
+    assert run(without_parent, later)[:2] == [error, created]
 
 
 def feed(converter: Converter, *events: list[bytes]) -> None:
@@ -593,6 +691,19 @@ def package_json(serial: int, inode: int, ms: int, pid: int = 500) -> list[bytes
     parent = folder(0, "PARENT", "node_modules/left-pad/", 31)
     created = path(1, "CREATE", "node_modules/left-pad/package.json", inode)
     return syscall(serial, "openat", CWD, parent, created, ms=ms, pid=pid, a0="ffffff9c", a2=241)
+
+
+def test_packages_whose_files_could_be_created_but_not_opened():
+    """Another thread, or another process, can write to the file all the same, and no rule asks for that."""
+    tree = [*MODULES, [7, 0, 32, 16, "site-packages"], [7, 0, 33, 32, "six-1.17.0.dist-info"]]
+    parent = folder(0, "PARENT", "site-packages/six-1.17.0.dist-info/", 33)
+    metadata = path(1, "CREATE", "site-packages/six-1.17.0.dist-info/METADATA", 41)
+    python = syscall(2, "openat", CWD, parent, metadata, a0=AT_CWD, a2="c1", success="no", exit=-13)
+    npm = [line.replace(b"success=yes exit=0", b"success=no exit=-13") for line in package_json(1, 40, ms=0)]
+    events = run(npm, python, tree=tree, find_version=lambda *_: "1.3.0")
+    installed = [pick(e, "ecosystem", "name", "version") for e in events if e["event"] == "package.installed"]
+    assert installed == [["npm", "left-pad", "1.3.0"], ["python", "six", "1.17.0"]]
+    assert [e["event"] for e in events if e["event"] != "package.installed"] == ["file.create"] * 2
 
 
 def test_npm_versions_are_read_when_the_manager_ends():

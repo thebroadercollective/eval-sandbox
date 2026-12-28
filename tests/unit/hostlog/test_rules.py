@@ -15,8 +15,15 @@ def test_the_loaded_rules_can_be_compared_as_text():
 def test_rules_file():
     control = ["-D", "-b 16384", "-f 1", "--backlog_wait_time 60000"]
     assert render_rules(6100) == "\n".join(control + rule_lines(6100)) + "\n"
-    # The captured logs were made with this file.
+    # The next logs that `capture.py` makes are recorded with this file.
     assert render_rules(6100) == (FIXTURES / "audit.rules").read_text()
+
+
+def test_every_call_that_opens_a_file_is_recorded_also_when_it_fails():
+    """It may have created the file all the same. The others are the calls whose failures say something themselves."""
+    asks = [line for line in rule_lines(6100) if "arch=b64" in line and "success" not in line]
+    calls = {name for line in asks for name in re.search(r"-S (\S+)", line)[1].split(",")}
+    assert calls == {"open", "openat", "openat2", "creat"} | {"exit_group", "connect", "io_uring_setup"}
 
 
 def test_uid_is_used_in_every_rule():

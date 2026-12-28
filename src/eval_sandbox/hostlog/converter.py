@@ -110,6 +110,9 @@ class _Call:
     def exit(self) -> int | None:
         return int(self.values["exit"]) if "exit" in self.values else None
 
+    def failed(self) -> bool:
+        return self.values.get("success") != b"yes"
+
     def value(self, kind: str, name: str) -> bytes | None:
         """A field of the first record of this type."""
         return fields(self.records[kind][0].body).get(name) if kind in self.records else None
@@ -285,8 +288,8 @@ class Converter:
             self._connect(call)
         elif name == "io_uring_setup":
             self._blocked(call, call.pid, call.values, "io_uring", name)
-        elif call.values.get("success") != b"yes":
-            pass  # the rules do not ask for failed calls, but AppArmor's messages bring them along
+        elif call.failed() and name not in _OPENING:
+            pass  # the rules do not ask for these, but AppArmor's messages bring them along
         elif name in ("execve", "execveat"):
             self._exec(call)
         elif name in ("clone", "fork", "vfork", "clone3"):
@@ -420,6 +423,10 @@ class Converter:
         # A name that ends in a slash also leaves a CREATE from before the object existed.
         created = [i for i in items if i.nametype == "CREATE" and i.key]
         deleted = [i for i in items if i.nametype == "DELETE" and i.key]
+        # The kernel creates a file before it opens it, and the inode shows that it got that far. If it did, the file is
+        # there like any other. If not, nothing has changed, not even with O_TRUNC, which comes last.
+        if call.failed() and not created:
+            return None
         if len(created) + len(deleted) == 0 and any(i.nametype in ("CREATE", "DELETE") for i in items):
             raise Damaged("no inode in the CREATE or DELETE record")
         name = call.name
