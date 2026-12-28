@@ -792,7 +792,12 @@ def test_a_load_for_the_proxy_is_held(
     assert "1 of 7 connections are not in the log" in judge(events[:-1])
     assert "1 connections have no end" in judge([*events[:2], *events[3:]])
     assert "not every connection was made" in judge(lines=lines[1:])
-    assert "not every connection was made" in judge(lines=[lines[0] | {"port": None}, *lines[1:]])
+    unmade = [line | {"port": None} for line in lines]
+    assert "not every connection was made" in judge(lines=[unmade[0], *lines[1:]])
+    late = [*events, ("proxy.log", {"message": "no TLS session with the backend after 20 s"}, {})]
+    assert judge(late) == judge(late, [unmade[0], *lines[1:]]) == ""
+    assert "and 1 were too late" in judge(late, [*unmade[:2], *lines[2:]])
+    assert "7 connections were tried, and 6 are in the log" in judge([*events[:-1], late[-1]], [unmade[0], *lines[1:]])
 
 
 def test_every_https_request_is_counted(

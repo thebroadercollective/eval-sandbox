@@ -1731,19 +1731,26 @@ COMMON_LIMIT = "are unfinished or wait for a slow receiver"
 
 
 def held_problems(run: Run, lines: Sequence[Mapping]) -> list[str]:
-    """Every connection of HOLD is in the log, from its beginning to its end, and together they were too much."""
+    """Every connection of HOLD is in the log, from its beginning to its end, and together they were too much. The
+    proxy is so busy that a TLS handshake can reach its time limit, about once in 10,000. Such a connection was not
+    made, but the log must say why."""
     made = Counter(line["kind"] for line in lines if line["port"])
-    if made != sum((Counter(kinds) for _, kinds in HELD["steps"]), Counter()):
-        raise Missing(f"not every connection was made: {dict(made)}")
-    if not any(COMMON_LIMIT in event["data"]["message"] for event in run.events("net", "proxy.log")):
+    wanted = sum((Counter(kinds) for _, kinds in HELD["steps"]), Counter())
+    messages = [event["data"]["message"] for event in run.events("net", "proxy.log")]
+    late = sum("no TLS session" in message for message in messages)
+    if (wanted - made).total() > min(late, 1 + wanted.total() // 100) or made - wanted:
+        raise Missing(f"not every connection was made: {dict(made)}, and {late} were too late with TLS")
+    if not any(COMMON_LIMIT in message for message in messages):
         raise Missing("the connections did not reach their common limit")
     begun = Counter()
     for event in run.events("net"):
         if event["event"] in ("conn.open", "conn.refused") and f">{DOCS}:22#" in event["conn"]:
             begun[int(event["conn"].partition(">")[0].rpartition(":")[2])] += 1
     problems = []
-    if lost := (Counter(line["port"] for line in lines) - begun).total():
+    if lost := (Counter(line["port"] for line in lines if line["port"]) - begun).total():
         problems.append(f"{lost} of {len(lines)} connections are not in the log")
+    if begun.total() < len(lines):
+        problems.append(f"{len(lines)} connections were tried, and {begun.total()} are in the log")
     opened, closed = ({event["conn"] for event in run.events("net", name)} for name in ("conn.open", "conn.close"))
     if opened != closed:
         problems.append(f"{len(opened - closed)} connections have no end in the log")

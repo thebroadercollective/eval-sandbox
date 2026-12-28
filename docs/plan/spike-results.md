@@ -327,3 +327,28 @@ Three tests failed at random, none of them because of the fixes:
 
 With the corrected tests, commit `d6319be`, on the same VM after a new installation of the same code: the full volume passes three times of three, and 36 of 36 live network tests
 pass. The five long ones about load were left out; they had passed in the complete pass.
+
+## Fixes of the security review (2026-12-28)
+
+The security review of `main` had five findings (`research/code-review.md`, last section). Each was shown on the VM or with the real proxy before it was fixed, and the same test was run again with the fix.
+
+| What | Before | With the fix |
+|---|---|---|
+| A setup script looks for the kept homes, the logs, the state and the configuration | sees all four | is refused at all four. A virtual environment and Python's `multiprocessing` still work in it |
+| A setup script sends text with a terminal sequence to the journal as an emergency | the sequence reaches the owner's terminal | refused. `logger` ends with status 1 |
+| The agent gives System V shared memory to another user, and the next run looks for it | reads "note for the next run" | nothing there: each run has an IPC namespace of its own |
+| The agent leaves a note in the choice of pages that the kernel keeps in its cache | 79 pages can be told apart in the next run | 0. Emptying the cache takes 0.4 s |
+| `open` with `O_CREAT` creates a file and then fails | the file is not in the log | `file.create`, with the inode. `auditctl -l` prints the ten rules exactly as we write them |
+| No inodes left | not tried | the kernel reports a file to be created, but without an inode, so there is no event |
+| A lone CR hides a request or a host from the log, with `siteserver.py` | the site answers a request that the log does not show | refused with `ambiguous_head` |
+
+What remains, seen on the VM: the times of 8 device nodes in `/dev` still show that an earlier run used them (`design.md`, section 13, item 31).
+
+**The price of a new connection to a site after each request with a body.** One client connection, requests of 20 bytes, on the development machine:
+
+| | Memory of the proxy | Requests per second |
+|---|---|---|
+| TLS, one connection to the site for everything, as before | 82 MB | 930 |
+| TLS, new connections, the ended ones kept as mitmproxy does | 2.2 GB after 26,000 | 350, falling to 123 |
+| TLS, new connections, the ended ones forgotten | 84 to 87 MB over 16,000 | about 500 |
+| HTTP, new connections, the ended ones forgotten | 80 MB over 15,000 | 1,000 |
