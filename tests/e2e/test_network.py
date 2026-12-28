@@ -1258,6 +1258,37 @@ print(json.dumps({"packages": packages, "requests": requests}))
 """
 
 
+# ADDRESS IDLE SECONDS: packets that are refused, more than the firewall logs, next to so many idle processes. They have
+# 50 descriptors each, which makes the search for the owner of a packet take long.
+REFUSED = (
+    TALK
+    + r"""
+address, idle, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+others = []
+for _ in range(idle):
+    others.append(os.fork())
+    if not others[-1]:
+        for _ in range(50):
+            os.dup(0)
+        signal.pause()
+end, sent = time.monotonic() + seconds, 0
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    while time.monotonic() < end:
+        try:
+            s.sendto(b"x", (address, 9))
+        except OSError:
+            pass  # the refusal of an earlier one
+        sent += 1
+        if sent == 500:
+            say("refused", sent)
+        time.sleep(0.005)
+for pid in others:
+    os.kill(pid, signal.SIGKILL)
+print(json.dumps({"sent": sent}))
+"""
+)
+
+
 # --- a live run from all sides ----------------------------------------------------------------------------------------
 
 
@@ -1776,6 +1807,40 @@ def test_tiny_chunks_do_not_stop_the_others(live_run, tmp_path: Path, record_pro
         record_property(f"{count}_other_requests", waits(lines))
         assert probe_problems(lines, 5) == []
         box.await_logs(lambda run, args=(count, seconds, busy): busy_problems(run, *args), "net")
+
+
+# --- the log while packets are refused --------------------------------------------------------------------------------
+
+
+def created_problems(run: Run, path: str, pid: int) -> list[str]:
+    found = run.one("host", "file.create", {"data.path": path})
+    return [] if found["pid"] == pid else [f"{path} was created by {found['pid']}, not by {pid}"]
+
+
+@pytest.mark.live
+def test_refused_packets_do_not_hold_up_the_rest_of_the_log(live_run, tmp_path: Path, record_property) -> None:
+    """R8 to R10. The firewall logs the next packet before the owner of the last one is found, for a minute. What the
+    agent does meanwhile must be in the log soon all the same."""
+    box = Sandbox(live_run, tmp_path)
+    flood = box.begin(box.agent_python, REFUSED, NOBODY, 400, 60, timeout=120)
+    box.hear("refused", flood)
+    took = []
+    for number in range(3):
+        pid, _ = box.agent("touch", f"meanwhile-{number}")
+        begin, path = time.monotonic(), f"{assertions.WORK}/meanwhile-{number}"
+        box.await_logs(lambda run, path=path, pid=pid: created_problems(run, path, pid), "host", seconds=15)
+        took.append(round(time.monotonic() - begin, 1))
+        time.sleep(3)
+    record_property("seconds_until_logged", json.dumps(took))
+    assert not flood.done(), "the packets ended too early, so this proves nothing"
+    _, [said] = flood.result()
+    run = live_run.finish()
+    denied = len(run.events("host", "net.denied", {"data.dst": NOBODY, "data.dport": 9}))
+    lookups = json.loads((run.logs / "hostlog-stats.json").read_bytes())["lookups"]
+    record_property("packets", json.dumps({**said, "logged": denied, "lookups": lookups}))
+    # Only packets that are too old are not looked up.
+    assert 100 < lookups < denied, "hostlog kept up with the packets, so this proves nothing"
+    assert assertions.every_run(run, ended_by="stop", status=None) == []
 
 
 # --- the namespace ----------------------------------------------------------------------------------------------------

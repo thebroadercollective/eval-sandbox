@@ -1219,6 +1219,9 @@ Driven from macOS over SSH, because 3 to 5 need a second connection. Starts from
 18. `passwd -S agent` shows it locked; SSH as `agent` is refused; `sshd -T` shows `passwordauthentication no`.
 19. All per-run units start by hand with a made-up run directory and report ready. The proxies see their two files in `$CREDENTIALS_DIRECTORY`.
     `eval-shellinput` attaches its program inside its unit and records one line read by a process of uid 6100.
+20. `admin.resolver` set to an address of documentation, then removed again, each with a login: at first only that address is in the firewall and in
+    systemd-resolved, afterwards the VM's own servers.
+21. A run on an agent volume of 2G, the smallest that the configuration allows.
 
 ---
 

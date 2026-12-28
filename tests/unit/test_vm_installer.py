@@ -212,6 +212,9 @@ def answers(downloads: bool) -> dict[str, dict]:
     printed = "".join(f"i9 {name} 0 {wanted} \n" for name, (_, wanted) in installer.PROGRAMS.items())
     go = f"i9 go 1 X [ERROR] listen tcp {installer.SITE[0]}:8000: bind: cannot assign requested address \n"
     updated = state(grown, at=9000.0)
+    named = state(cfg)
+    named["resolved"]["dns"] = f"Global: {installer.OTHER_DNS}\n"
+    named["firewall"]["resolvers"] = [installer.OTHER_DNS]
     updated["stamps"] |= {name: "2026-12-28T00:00:00Z" for name, each in grown.harness.items() if each.setup}
     return {
         "install": {
@@ -234,7 +237,9 @@ def answers(downloads: bool) -> dict[str, dict]:
             "install": result(out="Done\n0 upgraded, 0 newly installed, 0 to remove\nNext: eval-sandbox verify\n"),
             "after_install": snapshot(**applied, **{"/opt/eval-sandbox/venv/x": [1, 1, 1, 1]}),
         },
+        "resolver": {"named": named, "state": state(cfg)},
         "network": {
+            "probe": result(out="run x\n"),
             "open": reach(installer.ONLINE),
             "online": {"curl": result(), "apt-get update": result()},
             "cut_close": cut,
@@ -447,6 +452,12 @@ DAMAGE = [
     ("repeat", "after_install/applied", '{"time": 2, "config": "x"}', "second_install"),
     ("repeat", "after_apply/applied", '{"time": 2}', "second_apply"),
     ("repeat", "start/files", {}, "second_apply"),
+    ("resolver", "named/resolved/dns", f"Global: {SERVERS[0]}\n", "named_resolver"),
+    ("resolver", "named/firewall/resolvers", SERVERS, "named_resolver"),
+    ("resolver", "named/live_problems", ["config.toml has changed"], "named_resolver"),
+    ("resolver", "state/resolved/dns", f"Global: {installer.OTHER_DNS}\n", "settings"),
+    ("resolver", "state/firewall/resolvers", [installer.OTHER_DNS], "firewall"),
+    ("network", "probe/code", 1, "complete_run"),
     ("network", "open/login/public", CONNECTED, "window_open"),
     ("network", "open/eval-build/site", CONNECTED, "window_open"),  # a private address
     ("network", "open/_apt/public", ["No route to host", 0.0], "window_open"),
@@ -613,6 +624,15 @@ def test_harnesses_that_download_are_configured_only_on_demand(grown: bool) -> N
     assert {"hostile", "probe"} <= without
 
 
+def test_the_first_agent_volume_is_the_smallest_that_is_allowed() -> None:
+    """Otherwise the run in the stage `network` would not show that every volume that is accepted has room for one."""
+    text = installer.render_config(CLIENT)
+    smaller = text.replace('disk = "2G"', 'disk = "2047M"')
+    assert smaller != text
+    with pytest.raises(config.ConfigError, match=r"agent\.disk: must be at least"):
+        config.parse(smaller)
+
+
 def test_the_setup_scripts_that_download_are_known_and_use_only_what_the_owner_allows() -> None:
     texts = {path.parent.name.removeprefix("harness-"): path.read_text() for path in SETUP_SCRIPTS}
     downloads = {name for name, text in texts.items() if re.search(r"curl|wget|\bpip\b|npm install|https?:", text)}
@@ -678,6 +698,7 @@ class FakeVm:
     # What a stage asks for more than once, in this order.
     IN_ORDER = {
         ("repeat", "snapshot"): ("start", "after_apply", "after_install"),
+        ("resolver", "state"): ("named", "state"),
         ("repair", "snapshot"): ("check_before", "check_after"),
         ("network", "reach"): ("open", "closed"),
         ("network", "cut"): ("cut_close", "cut_timeout"),

@@ -296,6 +296,25 @@ def collect(vm: Vm, run: str, into: Path) -> Run:
     return Run(into)
 
 
+# --- the agent ends before its processes ------------------------------------------------------------------------------
+
+
+@pytest.mark.live
+def test_a_process_that_outlives_the_agent_is_no_time_limit(live_run, record_property) -> None:
+    """What the agent has left ignores SIGTERM until it is killed. systemd calls that a timeout too, as if the run had
+    been too long."""
+    vm: Vm = live_run.vm
+    begin_work(live_run, stubborn=True)
+    took, _ = watch_the_end(vm, "pkill -TERM -U 6100 -f execd.py")
+    record_property("agent_gone_after_ms", took)
+    assert 8_000 < took < 14_000, "nothing outlived the agent, so this proves nothing"
+    wait_inactive(vm)
+    run = live_run.finish()
+    assert run.summary["exit"] == {"result": "timeout", "code": "exited", "status": "0"}
+    none_of(assertions.every_run(run, ended_by="exit", status=None))
+    none_of(work_problems(vm, run))
+
+
 # --- the log volume ---------------------------------------------------------------------------------------------------
 
 

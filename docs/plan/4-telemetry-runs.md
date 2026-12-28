@@ -1238,6 +1238,7 @@ time per file operation with rules on and off (22 µs in the spike), and how far
 | `kill -STOP` auditd | `audit_stalled` after about 60 s |
 | fill the log volume to just below the limit | `log_space`, still `complete` |
 | `stop`; a 10 s time limit | `complete`, right `ended_by` |
+| the agent ends and leaves a process that ignores SIGTERM | gone after 10 s; `complete`, `ended_by` is `exit`, all that the process did is in the log |
 | drop SSH during a run | the run continues to the end |
 | delete an audit rule; flush nftables; set `ip_forward=1`; second `run`; low space | each refused with its own message, and no run directory is created |
 | fork bomb; memory hog; endless output | limits hold, SSH answers, the run ends normally |

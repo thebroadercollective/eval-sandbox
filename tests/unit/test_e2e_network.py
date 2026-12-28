@@ -53,7 +53,7 @@ SCRIPTS = {
 
 
 def test_the_programs_for_the_vm_can_be_read() -> None:
-    assert len(SCRIPTS) == 37
+    assert len(SCRIPTS) == 38
     for name, text in SCRIPTS.items():
         if "import " in text:
             compile(text, name, "exec")

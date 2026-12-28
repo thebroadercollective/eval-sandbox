@@ -64,6 +64,7 @@ from tests.vm.on_vm import (  # noqa: E402
 HERE = f"{WORK}/src/tests/vm"
 BEFORE = f"{WORK}/i9-before.json"
 APPLY_UNIT = "i9-apply"
+OTHER_DNS = "192.0.2.53"  # reserved for documentation: nobody answers there
 
 # What plan 1 demands, written down again on purpose: a mistake in the code must not be repeated here.
 REMOVED = {"snapd", "packagekit", "packagekit-tools", "lxd-installer"}
@@ -107,7 +108,7 @@ def probe_script() -> str:
     )
 
 
-def render_config(ssh_from: str, *, downloads: bool = False, grown: bool = False) -> str:
+def render_config(ssh_from: str, *, downloads: bool = False, grown: bool = False, resolver: str | None = None) -> str:
     """The test configuration. `grown`: larger volumes, one more harness with a setup script, one fewer without."""
 
     def harness(name: str, command: Sequence[str], *more: str) -> str:
@@ -125,7 +126,7 @@ def render_config(ssh_from: str, *, downloads: bool = False, grown: bool = False
     ]
     parts = [
         "version = 1\n",
-        f'[admin]\nssh_from = ["{ssh_from}"]\n',
+        f'[admin]\nssh_from = ["{ssh_from}"]\n' + (f'resolver = "{resolver}"\n' if resolver else ""),
         f'[agent]\nmax_runtime = "10m"\ndisk = "{"3G" if grown else "2G"}"\n'
         'packages = ["curl", "nodejs", "python3-venv"]\n',
         f'[[llm]]\nname = "stub-1"\nurl = "http://{MODEL[0]}:{MODEL[1]}"\nmodels = ["stub-a"]\n',
@@ -156,9 +157,9 @@ class Check:
         return f"{self.stage}/{self.look.__name__}"
 
 
-STAGES = ("install", "reboot", "repeat", "network", "repair", "update", "runs", "damage")  # in this order
+STAGES = ("install", "reboot", "repeat", "resolver", "network", "repair", "update", "runs", "damage")  # in this order
 CHECKS: list[Check] = []
-SETTLED = ("install", "reboot", "repair", "update")  # stages after which the VM must be in perfect order
+SETTLED = ("install", "reboot", "resolver", "repair", "update")  # stages after which the VM must be in perfect order
 
 
 def check(expects: str, *stages: str, downloads: bool = False):
@@ -689,6 +690,18 @@ def grown_in_place(data: Mapping) -> Iterator[str]:
     yield from differs("the ids of the mounts", data["witness"]["mounts"], data["damage"]["mounts"])
 
 
+# A DNS server that the owner names for a while. `SETTLED` looks at what is there when it is no longer named
+
+
+@check("a DNS server in the configuration takes the place of the VM's own", "resolver")
+def named_resolver(data: Mapping) -> Iterator[str]:
+    found = data["named"]
+    used = re.search(r"^Global:(.*)$", found["resolved"]["dns"], re.M)
+    yield from differs("resolvectl dns", used and used[1].strip(), OTHER_DNS)
+    yield from differs("the set of resolvers", found["firewall"]["resolvers"], [OTHER_DNS])
+    yield from found["live_problems"]
+
+
 # Runs
 
 
@@ -725,7 +738,7 @@ def programs_in_a_run(data: Mapping) -> Iterator[str]:
             yield f"{name} ended with {code} and said {text!r}"
 
 
-@check("a run ends as complete", "runs")
+@check("a run ends as complete, also on the smallest volume that `agent.disk` allows", "network", "runs")
 def complete_run(data: Mapping) -> Iterator[str]:
     yield from failed("the run of probe", data["probe"])
 
@@ -899,8 +912,17 @@ class Acceptance(Pass):
         self.collect(data, install=lambda: self.command(again, timeout=1200))
         self.collect(data, after_install=lambda: self.remote("snapshot"))
 
+    def stage_resolver(self, data: Data) -> None:
+        """Both changes put the firewall on trial, so both need a login."""
+        for key, resolver in (("named", OTHER_DNS), ("state", None)):
+            self.config = render_config(self.ssh_from, downloads=self.options.downloads, resolver=resolver)
+            self.vm.write(self.config.encode(), constants.CONFIG_PATH)
+            self.supervised(f"resolver-{key}", [SANDBOX, "apply"])
+            self.collect(data, **{key: self.state})
+
     def stage_network(self, data: Data) -> None:
         self.use_stubs()
+        self.collect(data, probe=lambda: self.command(f"{SANDBOX} run probe"))  # before the volumes grow
         dns = self.before["resolvers"][0]
         address = self.remote("window", "open")
         self.collect(
