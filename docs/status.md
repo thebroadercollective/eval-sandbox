@@ -35,7 +35,8 @@ Results on the VM, all from 2026-12-27 (`plan/spike-results.md` has the details)
 
 ### Open faults
 
-None is known. The fixes of the two last reviews have been shown on the VM, each with the attack that it is for.
+None is known. The fixes of all serious findings of the two last reviews have been shown on the VM with the attack itself, those of the smaller ones (memory of hostlog, symbolic links, the clock, long typed lines)
+only in unit tests.
 
 ### Still to do
 
