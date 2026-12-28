@@ -1784,7 +1784,7 @@ def test_the_service_does_not_wait_for_a_check(tmp_path, stub):
         harness.answer()
         whole = time.monotonic() - begin
         stored = len(list(service.bodies.glob("*.gz")))
-        harness.send(body.replace(b'"text"', b'"tex"', 1))
+        harness.send(body.replace(b'".0":0', b'".0":1', 1))  # another body that takes as long
         service.wait_for(lambda: len(list(service.bodies.glob("*.gz"))) > stored, 20)
         time.sleep(0.1)
         begin = time.monotonic()
