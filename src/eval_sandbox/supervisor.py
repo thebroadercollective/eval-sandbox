@@ -73,7 +73,6 @@ PACE_SECONDS = 60  # without a break, before its speed says anything
 # hostlog can hold back 200,000 events and then converts them without reading on, which takes half a minute or more.
 PACE_BYTES = 200 * 1024**2
 KEEPS_UP = 1024**2  # bytes; with less than this waiting it keeps up
-READ_BYTES = 256 * 1024  # what hostlog reads at once
 TICK = 1.0
 POLL = 0.2
 AUDIT_INTERVAL = 10  # seconds between heartbeats
@@ -925,7 +924,9 @@ class _Pace:
         began, done = self._seen[0]
         if used - began < PACE_SECONDS:
             return None
-        return waiting * (used - began) / max(backlog.done - done, READ_BYTES)
+        if backlog.done - done < KEEPS_UP:
+            return used - began  # busy with what it had read before, or stuck. That says nothing about its speed
+        return waiting * (used - began) / (backlog.done - done)
 
 
 class Supervisor(_Run):

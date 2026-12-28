@@ -68,16 +68,17 @@ class ProcTree:
         """This process has started a thread. Call `touch` first."""
         self._procs[pid].threads = True
 
-    def exec(self, pid: int, ppid: int, ts_ms: int, exe: bytes | None = None) -> Proc:
+    def exec(self, pid: int, ppid: int, ts_ms: int, exe: bytes | None = None, *, over: bool = True) -> Proc:
+        """`over`: all that is logged later came after it. If not, other threads of the process may still be there."""
         proc = self.touch(pid, ppid, ts_ms)
         proc.exec_ms = ts_ms
         exe = _short(exe)
         if exe is None or not proc.programs or proc.programs[-1][1] != exe:
             if proc.threads:
                 # The other threads go on reading until the arguments are copied, which can wait for the disk.
-                proc.next, exe = exe, None
+                proc.next, exe = exe if over else None, None
             proc.programs = _with(proc.programs, ts_ms, exe)
-        proc.threads = False  # they have ended
+        proc.threads &= not over  # they end with it
         return proc
 
     def fork(self, parent: int, child: int, ts_ms: int, exe: bytes | None = None) -> None:

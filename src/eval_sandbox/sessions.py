@@ -1021,7 +1021,7 @@ class _Attacher:
         if self.use_claims:
             confidence = _cap(confidence, "medium")  # it was open before the claims were used
         possible = self._possible(c) if confidence == "ambiguous" else self.pool[c.id] if decided_by else ()
-        work.spend(20 * len(possible))
+        work.spend(200 * len(possible))  # for the room in the result
         attachment = Attachment(
             "call",
             call.exchange.id,
@@ -1287,7 +1287,7 @@ def _read_exchange(root: Path, reader: Reader, request: dict, response: dict | N
         if ref is None:
             return None
         try:
-            work.spend(ref["bytes"] // 500)  # 10 GB for all, because 1 GB on the disk can be a thousand
+            work.spend(ref["bytes"] // 50)  # 10 GB for all, because 1 GB on the disk can be a thousand
             return read_body(root, ref["sha256"])
         except (OSError, EOFError, zlib.error, TooLarge) as e:
             damaged.append(f"exchange {name}: the {what} body cannot be read: {type(e).__name__}")

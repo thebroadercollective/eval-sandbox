@@ -159,6 +159,7 @@ class Converter:
         self._uid = uid
         self._ready: list[Out] = []
         self._caller: dict[str, int] = {}  # what the index is told about the process of the present event
+        self._over = 0  # of the present event, see `AuditEvent`
         self._clock = 0
         self._late = self._conflicts = 0  # of the index, as far as they are dealt with
         self._contradicted = False  # what the index knew about a directory does not fit the event being answered
@@ -170,7 +171,7 @@ class Converter:
 
     def feed(self, ev: AuditEvent) -> None:
         self._clock = max(self._clock, ev.ts_ms)
-        question, self._caller = None, {}
+        question, self._caller, self._over = None, {}, ev.over
         try:
             question = self._convert(ev)
         except Exception as e:  # one event must not hide the rest of the log
@@ -312,8 +313,11 @@ class Converter:
             "serial": call.serial,
         }
         self._out("proc.exec", call.ts_ms, call.pid, data)
-        self._caller["threads"] = False  # the others have ended
-        proc = self._procs.exec(call.pid, call.ppid, call.ts_ms, exe)
+        # With a seccomp filter of its own, an agent can have it logged when it begins, and the other threads go on.
+        over = self._over <= call.serial
+        if over:
+            self._caller["threads"] = False  # they have ended
+        proc = self._procs.exec(call.pid, call.ppid, call.ts_ms, exe, over=over)
         self._packages.on_exec(proc, argv, None if cwd is None else _text(cwd), call.serial)
 
     def _fork(self, call: _Call) -> None:

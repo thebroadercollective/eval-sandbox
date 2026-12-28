@@ -1739,6 +1739,17 @@ def test_a_burst_survives_when_hostlog_does_not_read_for_a_while(speed: float) -
         assert left < supervisor.BEHIND_LIMIT * 0.8, (used, reading, converted)
 
 
+@pytest.mark.parametrize("read", [0, 256 * 1024])
+def test_a_pause_in_reading_says_nothing_about_the_speed(read: int) -> None:
+    """It converts what it had to hold back. That took 36 s on the VM of the owner."""
+    pace = supervisor._Pace()
+    pace.seconds_left(0, supervisor._Backlog(2_700_000, 0, 10_000_000))
+    for used in range(1, 500):
+        backlog = supervisor._Backlog(2_700_000, 0, 10_000_000 + read)
+        assert (pace.seconds_left(used, backlog) or 0) < supervisor.BEHIND_LIMIT
+    assert pace.seconds_left(supervisor.BEHIND_LIMIT + 1, backlog) > supervisor.BEHIND_LIMIT  # it may be stuck
+
+
 def test_waiting_for_the_processor_or_the_disk_does_not_count() -> None:
     pace = supervisor._Pace()
     for second in range(3600):  # hostlog gets a hundredth of the processor, and 80 seconds of work are waiting

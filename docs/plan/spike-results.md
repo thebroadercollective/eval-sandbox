@@ -265,3 +265,10 @@ what they tested, and they found no way around the containment and no hole in th
 | 40 runs, also with endless output, exhausted memory, 6,000 processes and a full agent disk | all `complete` |
 
 Not tested there: a log volume that fills up during a run, recovery at the console, several model servers, yarn, pnpm and uv.
+
+## Small checks (2026-12-27)
+
+| What | Result |
+|---|---|
+| An agent that ends with status 7 | `exit` in `summary.json` has the status 7, the run is `complete`, and `eval-sandbox run` itself ends with 0; `harness_sha256` is there. An unknown agent: 2 |
+| An `exec` that the agent's own filter logs when it begins, while another thread reads (finding 3 of the review of the fixes), before the fix | 67 attempts, no wrong program in the log. Three programs with long arguments in the background, which make the fault more likely, fill the log volume within seconds, and `log_space` ends the run |

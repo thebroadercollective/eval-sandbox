@@ -239,6 +239,20 @@ def test_the_program_is_unknown_while_other_threads_may_still_read(tree):
     assert [tree.program_of(10, ms) for ms in (399, 402)] == [b"/bin/bash", b"/bin/wc"]
 
 
+def test_an_exec_that_is_logged_when_it_begins_does_not_end_the_threads(tree):
+    """A filter of the agent can cause that. What is logged after it can have been read by the old program."""
+    tree.exec(10, 1, 100, b"/bin/player")
+    tree.thread(10)
+    tree.exec(10, 1, 200, b"/bin/bash", over=False)
+    tree.touch(10, 1, 300)
+    assert [tree.program_of(10, ms) for ms in (199, 200, 5_000)] == [b"/bin/player", None, None]
+    tree.exec(10, 1, 400, b"/bin/wc")
+    tree.touch(10, 1, 500)
+    assert [tree.program_of(10, ms) for ms in (450, 502)] == [None, b"/bin/wc"]
+    tree.exec(10, 1, 600, b"/bin/sh", over=False)  # by now it has no others
+    assert tree.program_of(10, 602) == b"/bin/sh"
+
+
 def test_a_process_that_was_forgotten_may_have_threads(tree, monkeypatch):
     monkeypatch.setattr("eval_sandbox.hostlog.proctree._MAX_PROCS", 2)
     tree.exec(10, 1, 100, b"/bin/player")

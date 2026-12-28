@@ -236,6 +236,8 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
             # The original forgets a connection whose task is cancelled while it waits for its turn.
             if io := self.transports.pop(connection, None):
                 io.writer.close()
+                connection.state = ConnectionState.CLOSED
+                await self._handle(events.ConnectionClosed(connection))  # or the other side would wait for ever
 
     async def server_event(self, event: events.Event) -> None:
         if isinstance(event, events.DataReceived):
@@ -262,7 +264,12 @@ class ConnectionHandler(mode_servers.ProxyConnectionHandler):
             self._used = self._used * 0.5 ** (now - self._used_at) + lock.spent
             self._used_at, lock.spent = now, 0
             size = min(len(rest), max(1000, int(SLICE / self._per_byte)))
-            await _turns.take(self._used + size * self._per_byte)
+            try:
+                await _turns.take(self._used + size * self._per_byte)
+            except asyncio.CancelledError as e:
+                # A side that closes ends its task like this, and what it sent before still counts. mitmproxy expects
+                # it only while it reads or drains, so it gets it there, after what has arrived.
+                asyncio.current_task().cancel(*e.args)
             await self._handle(events.DataReceived(connection, bytes(rest[:size])))
             self._per_byte = max(lock.spent, 1e-6) / max(size, 1000)
             rest = rest[size:]

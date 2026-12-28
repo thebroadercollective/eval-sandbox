@@ -1215,6 +1215,63 @@ def test_answer_that_mitmproxy_cannot_handle_ends_the_connection(sites):
     assert end["response_body"] == stored(sites, b"hello world", complete=False)  # the end came with the error
 
 
+def serve_refusal(peer: Peer) -> None:
+    """Answers in the middle of an upload and closes. The kernel resets the connection, because data is left unread."""
+    while b"\r\n\r\n" not in peer.received:
+        peer.recv()
+    peer.sock.sendall(b"HTTP/1.1 413 Too Large\r\nContent-Length: 9\r\nConnection: close\r\n\r\ntoo large")
+    time.sleep(0.2)  # or the answer may be lost before the proxy has read it
+
+
+# A busy proxy lets what a site has sent wait: for a turn, or for the lock with which mitmproxy handles one event after
+# the other.
+WAITS = """
+import asyncio
+from eval_sandbox.proxy import engine
+original = engine.{0}
+async def slow(self, *args):
+    if asyncio.current_task().get_name().startswith("server connection handler"):
+        await asyncio.sleep(0.6)
+    return await original(self, *args)
+engine.{0} = slow
+"""
+
+
+@pytest.mark.parametrize("waits_for", ["_Turns.take", "_TimedLock.__aenter__"])
+def test_site_that_closes_while_its_answer_waits(tmp_path, ca, waits_for):
+    """The upload finds the connection closed, and mitmproxy ends the task that has the answer."""
+    backend = Backend(serve_refusal)
+    targets = {WEB: ("127.0.0.1", backend.port, None)}
+    proxy = Proxy(tmp_path, ca, "sites", targets, sabotage=WAITS.format(waits_for))
+    try:
+        with proxy.connect(WEB) as sock:
+            sock.sendall(b"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 50000000\r\n\r\n")
+            received, closed, until_then = b"", False, time.monotonic() + SECONDS
+            sock.settimeout(0.01)
+            while not closed and time.monotonic() < until_then:
+                with contextlib.suppress(TimeoutError, ConnectionError):
+                    sock.send(b"u" * 10_000)
+                try:
+                    piece = sock.recv(65536)
+                    received, closed = received + piece, not piece
+                except TimeoutError:
+                    pass
+                except ConnectionError:
+                    closed = True
+            assert closed, "the client was left waiting"
+            port = port_of(sock)
+        end = data(proxy.events(port), "http.end")
+        assert proxy.stop() == 0
+        proxy.check_log()
+    finally:
+        proxy.process.kill()
+    if waits_for == "_Turns.take":
+        assert received.startswith(b"HTTP/1.1 413 ") and received.endswith(b"too large")
+        assert end["status"] == 413
+    else:  # mitmproxy itself drops it, but the client is told
+        assert end["error"]
+
+
 def begin_message(sock: socket.socket, size: int) -> None:
     open_websocket(sock)
     sock.sendall(b"\x82\xff" + (size + 1).to_bytes(8, "big") + b"\0\0\0\0" + b"m" * size)
@@ -1231,8 +1288,14 @@ def test_all_connections_together_have_one_limit(failing):
         messages = [e["data"]["message"] for e in events if e["event"] == "proxy.log"]
         assert len(messages) == 1 and "are unfinished or wait for a slow receiver" in messages[0]
         first.sendall(b"m")  # the end of the first message, which was not touched
-        proxy.events(port_of(first), "ws.message")
-        assert data(proxy.events(port_of(first), "ws.message"), "ws.message")["body"]["bytes"] == 2_000_001
+        [message] = until(
+            lambda: [
+                e["data"]
+                for e in proxy.events(port_of(first), "ws.message")
+                if e["event"] == "ws.message" and e["data"]["from"] == "client"  # the site sends it back
+            ]
+        )
+        assert message["body"]["bytes"] == 2_000_001
     until(lambda: names(proxy.records()).count("conn.close") == names(proxy.records()).count("conn.open"))
     with proxy.connect(WEB) as third:  # there is room again
         begin_message(third, 2_000_000)

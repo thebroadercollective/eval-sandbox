@@ -54,8 +54,9 @@ _BEFORE_COMMAND = re.compile(_LEAD + r"""["'\\]?\Z""")
 _COMMAND_NAME = re.compile(_LEAD + r"""(?=["'\\]?([^\s"'\\;&|()<>{}!`]+))""")
 
 
-# About as many microseconds. A run with 5,000 tool calls and 57,000 processes needs two million at most in one phase.
-MAX_STEPS = 20_000_000
+# About as many microseconds, except for costs that stand for memory. A large honest run needs up to a fifth: 16,000
+# requests of 400 subagents, or 8,000 commands that were typed into a few shells.
+MAX_STEPS = 200_000_000
 
 
 class TooLarge(Exception):
@@ -164,7 +165,7 @@ def load_processes(path: Path) -> Processes:
         for raw in f:
             if b"proc." not in raw and b"shell.input" not in raw:
                 continue
-            work.spend(10)
+            work.spend(100)  # for its memory
             try:
                 record = json.loads(raw)
                 if record["event"] in _ORDER:
@@ -533,7 +534,7 @@ class _Reader:
         # The shell may have read on while a line still ran: the rest of a loop that came slowly, or data for `read`.
         for line in range(first, last + 1):
             unsure += [s.proc for s in self.later.get(line, ()) if s.first > last and s.proc.start <= until]
-        work.spend(20 * (len(sure) + len(unsure)))
+        work.spend(200 * (len(sure) + len(unsure)))  # for the room in the result
         return sure, sorted(unsure, key=lambda p: p.start)
 
 
@@ -562,7 +563,7 @@ class _Hit:
     unsure: list[Proc] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        work.spend(100)  # also for the room that it takes in the result
+        work.spend(1000)  # for the room that it takes in the result
 
     def worth(self) -> tuple[bool, int]:
         """A shell can replace itself with its command, and a process that is not known to be a shell can start one."""

@@ -365,7 +365,7 @@ class Proc:
     programs: tuple[tuple[int, bytes | None], ...]; next: bytes | None                    # the last few, with their start
 class ProcTree:
     def touch(self, pid: int, ppid: int, ts_ms: int) -> Proc         # any record that names a process
-    def exec(self, pid: int, ppid: int, ts_ms: int, exe: bytes | None) -> Proc
+    def exec(self, pid: int, ppid: int, ts_ms: int, exe: bytes | None, *, over: bool) -> Proc
     def fork(self, parent: int, child: int, ts_ms: int, exe: bytes | None) -> None
     def thread(self, pid: int) -> None                               # it has started a thread
     def exit(self, pid: int, ts_ms: int) -> None
@@ -380,6 +380,8 @@ same process, and only what it has from its parent is set; otherwise the id was 
 
 If a process with threads starts another program, the kernel first copies the arguments, which can wait for the disk, and only then ends the other threads.
 Until then they go on reading. So `program_of` is None from the beginning of that `exec` to the next call of the process.
+If a seccomp filter of the agent had the `exec` logged when it began, calls of the other threads can come after it in the log. Then (`over=False`) it ends no
+threads, here and in the directory index, and `program_of` is None until the next `exec`.
 
 ---
 
@@ -901,7 +903,8 @@ logs are then completed as usual, and the run is `complete`. If less than 11 to 
 - *What is waiting* is the raw audit log that is not in `<run>/audit.log` yet, plus `shellinput.log` after the position at which hostlog reads it (`/proc/<pid>/fdinfo`).
 - *The speed* is bytes per second of hostlog's own **processor time** (`cpu.stat` of its cgroup), so an agent that keeps the processors or the disk busy does not make it look slow. It is taken over the last 60 s
   and 200 MiB, or since hostlog last kept up (less than 1 MiB waiting). Before 60 s of work without a break there is no estimate. 200 MiB, because hostlog can hold back 200,000 events and then
-  convert them without reading anything meanwhile.
+  convert them without reading anything meanwhile. For the same reason, bytes say nothing before 1 MiB has been read in this time: until then the run ends only if hostlog has worked for
+  more than 10 minutes.
 - *Measured* per raw byte, on a busy Mac: 0.4 to 0.7 µs for files, processes, long paths, programs with 200,000 arguments and typed scripts; 9 µs for typed lines of one letter. In a recording of
   `churn` from the VM the estimate was at most 34 s at the VM's speed. A burst of 500,000 events (90 s of work), two minutes at the speed of `churn`, or a build that is one and a half times as fast
   as hostlog for 15 minutes do not end a run.

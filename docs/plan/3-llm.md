@@ -782,9 +782,11 @@ medium confidence changed, no low one was left, and ambiguous ones fell to 669. 
 
 **Very large runs.** An agent decides how much there is to compare, and comparing ten thousand equal requests with each other
 would take hours. So every loop that can grow faster than the log first takes steps, about a microsecond each, from a budget
-of 20 million (`MAX_STEPS`). Each phase has its own: reading the bodies, the links from the content, those with claims, the
-processes, the output. What does not fit in it is left out, and `problems` says so. A run with 5,000 tool calls and 57,000
-processes needs about a tenth of it for the links and the processes, and a fifth for reading 2 GB of bodies.
+of 200 million (`MAX_STEPS`). Each phase has its own: reading the bodies, the links from the content, those with claims, the
+processes, the output. What does not fit in it is left out, and `problems` says so. The limit is there for hostile runs only, and
+honest ones must stay far below it. Of the largest that were simulated, 400 subagents with 16,041 requests and 62,586 processes
+need up to a sixth of it in one phase, and 8,000 commands typed into eight shells up to a fifth. Reading 2 GB of bodies takes a
+fifth as well. Some costs stand for memory instead of time.
 
 - A request that was not compared has no link, so it begins a conversation of its own. If the search for the calls that
   started the conversations does not fit, none of them is attached. No link gets surer than it would have been.

@@ -113,3 +113,23 @@ convert to `complete`; 4,240 damaged logs and 300 cut ones without a silent loss
 | 7 | low | One odd symbolic link makes every later path through any link `null` | fixed |
 | 8 | low, suspected | A TCP connection opened by `sendto(MSG_FASTOPEN)` has no `net.connect` | fixed: fast open is off in the agent's namespace, shown on the VM |
 | 9 | low | If the clock is set during a run, shell input has wrong times for up to 30 s, without a notice | fixed: the warning `clock_set` |
+
+## Review of the fixes of both last reviews (2026-12-27)
+
+By somebody who had not written them. 523,135 simulated paths, a recording of the load test with 499,888 events and twelve recordings of ordinary agents: no wrong path, and the attacks of the last review no longer
+work. Two fixes had made honest runs worse:
+
+| # | Severity | Finding | Decision |
+|---|---|---|---|
+| 1 | high | While other transfers keep the site proxy busy, the end of a site's connection can get lost, with the answer before it: the site refuses an upload early (413) and closes, and the agent waits, for up to an hour. mitmproxy cancels the task that has the answer, and that task was waiting for its turn | fixed, with a test that makes it happen every time |
+| 2 | medium to high | The new limit of work in `sessions` is too low: with 400 subagents and 16,041 requests all conversations are `unplaced`, and after 8,000 commands typed into shells no match is `single` | fixed: ten times as high, with the same limits for memory |
+| 3 | medium, the kernel's part suspected | With a seccomp filter that logs `execve`, an `exec` can stand in the log before calls that other threads finish during it. It then counted as the end of these threads: a wrong path, or a wrong program for typed input, in a `complete` run. 67 attempts on the VM did not show it | fixed: such an `exec` ends no threads |
+| 4 | low, suspected | `log_behind` can end an honest run on a VM that is much slower than the owner's, while hostlog converts what it had held back | fixed: its speed counts only after 1 MiB |
+| 5 | low | One live test of the proxy fails on an idle machine | fixed, the product was right |
+
+Simplifications that the reviewer proposes, all for after the delivery, because each one changes code that has just been tested thoroughly:
+
+- **The text of the program wins** (rule 4 of the directory index), about 100 of the hardest lines. Without it, 16 of 166,322 paths of ordinary agents would become `null`, and up to 0.35 % in the load test.
+- **Steps in `sessions` and `toolmatch`:** a limit of processor time for each phase instead of about 40 estimated costs. The same run could then be cut at different places.
+- **The estimate behind `log_behind`:** a fixed limit in bytes, about 45 lines less. It would not adapt to the speed of the VM.
+- **Blank lines as one event:** about 12 lines and a field, because other cheap input costs as much, and the general limits cover all of it.

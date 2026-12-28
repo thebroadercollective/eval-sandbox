@@ -604,7 +604,9 @@ piece: 88 kB/s of chunks of one byte delayed everybody else by 30 s. Therefore:
   4,000 bytes. The site gets fewer and larger ones than the agent sent, and the other way round.
 - `_Turns` shares out the processor. All reads of one turn of the event loop get 5 ms together, and what is left waits
   for the next turns, one read in each. The connection that has used least goes first. A read that may cost much,
-  judged by the last one of the same connection, is cut into slices of about 20 ms.
+  judged by the last one of the same connection, is cut into slices of about 20 ms. mitmproxy may cancel the task of a
+  connection while it waits for its turn, for example because the site has refused an upload and closed. What has arrived is
+  still handled then, and the end of the connection is always passed on; otherwise the agent would wait for an hour.
 - The time limits for connecting and for TLS handshakes count only while the process was not held up (`Deadline`), so
   the log does not blame a site for a delay of our own.
 
