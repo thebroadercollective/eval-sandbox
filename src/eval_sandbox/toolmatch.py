@@ -7,11 +7,13 @@ marked as unsure.
 
 import base64
 import json
+import math
 import re
 import shlex
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
@@ -46,10 +48,37 @@ _ERASING = re.compile(r"(?!\x1b\[201~)[\x00-\x08\x0b-\x1f\x7f]")
 _LEAD = (
     r"(?:^|[\n;&|(){}!`\x00-\x08\x0b-\x1f\x7f]|\x1b\[200~"
     r"|(?<![\w./-])(?:if|then|elif|else|while|until|do|time|exec|eval|command|nohup|sudo|env|timeout\s+\S+|-l?c)\s)"
-    r"\s*(?:\w+=\S*\s+)*"
+    r"\s{0,99}+(?:\w{1,99}+=\S{0,300}+\s{1,99}+){0,30}"  # with limits, or a line such as `;a=;a=;a=` would take hours
 )
 _BEFORE_COMMAND = re.compile(_LEAD + r"""["'\\]?\Z""")
 _COMMAND_NAME = re.compile(_LEAD + r"""(?=["'\\]?([^\s"'\\;&|()<>{}!`]+))""")
+
+
+# About as many microseconds. A run with 5,000 tool calls and 57,000 processes needs two million at most in one phase.
+MAX_STEPS = 20_000_000
+
+
+class TooLarge(Exception):
+    """An agent has made a run in which comparing everything with everything would take hours."""
+
+
+class Budget:
+    """Limits the work on a run. Code whose work can grow with the square of the log, or faster, spends steps first."""
+
+    left = MAX_STEPS
+    cut = False  # whether something was left out
+
+    def start(self) -> None:
+        self.left = MAX_STEPS
+
+    def spend(self, steps: int) -> None:
+        if steps > self.left:
+            self.cut = True
+            raise TooLarge
+        self.left -= steps
+
+
+work = Budget()  # one for all, because a process rebuilds one run
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +113,7 @@ class Proc:
     def ancestors(self) -> Iterator["Proc"]:
         proc = self.parent
         while proc is not None:
+            work.spend(1)
             yield proc
             proc = proc.parent
 
@@ -125,12 +155,15 @@ _ORDER = {"proc.fork": 0, "proc.exec": 1, "shell.input": 2, "proc.exit": 3}
 
 
 def load_processes(path: Path) -> Processes:
+    """Raises TooLarge if there are more than about two million events, which would take 3 GB of memory."""
+    work.start()
     events = []
     bad = 0
     with open(path, "rb") as f:
         for raw in f:
             if b"proc." not in raw and b"shell.input" not in raw:
                 continue
+            work.spend(10)
             try:
                 record = json.loads(raw)
                 if record["event"] in _ORDER:
@@ -279,6 +312,7 @@ def _script(argv: tuple[str, ...]) -> int:
 
 @lru_cache(maxsize=1024)
 def _words(text: str) -> tuple[str, ...]:
+    work.spend(2 * len(text) + len(text) ** 2 // 10_000)  # shlex adds each character to the word before it
     try:
         return tuple(shlex.split(text))
     except ValueError:
@@ -335,6 +369,7 @@ def _contained(wanted: str, leaf: _Leaf, text: str, *, typed: bool) -> int:
     while at >= 0 and best < _COMMAND:
         end = at + len(wanted)
         apart = (at == 0 or text[at - 1] not in _WORD) and (end == len(text) or text[end] not in _WORD)
+        work.spend(1 + len(wanted) // 1000 + (min(at, 300) + (len(text) - end) // 30 if apart else 0))
         if apart and not (typed and _ERASING.search(text, end)):
             best = _COMMAND if _BEFORE_COMMAND.search(text[max(0, at - 300) : at]) else _ARGUMENT
         at = text.find(wanted, at + 1)
@@ -371,6 +406,7 @@ def _fit_line(leaf: _Leaf, lines: list[Line], first: int, shell: bool) -> int:
     count = len(leaf.lines)
     if leaf.head not in lines[first].text or first + count > len(lines):
         return 0
+    work.spend(count + len(leaf.text) // 500)
     block = lines[first : first + count]
     texts = tuple(line.text.strip() for line in block)
     if texts == leaf.lines and all(line.whole for line in block):
@@ -385,6 +421,7 @@ def _programs_at(proc: Proc, ts: float) -> list[Exec]:
     An exec less than AUDIT_LAG before the line may in truth have come after it, so then the one before it counts too.
     """
     while True:
+        work.spend(1 + len(proc.execs) // 3)
         before = [e for e in proc.execs if e.ts <= ts]
         if before or proc.parent is None:
             recent = [e for e in before if e.ts > ts - AUDIT_LAG]
@@ -425,6 +462,7 @@ class _Reader:
         for i, ts in enumerate(self.times):
             self.groups.append(self.groups[-1] if i and ts - self.times[i - 1] < AUDIT_LAG else i)
         self.texts = [line.text for line in lines]
+        work.spend(sum(map(len, self.texts)))
         self.runs = [Counter(_name(m) for m in _COMMAND_NAME.findall(text)) for text in self.texts]
 
         ranges = [self.range(child.start, lines) for child in proc.children]
@@ -471,6 +509,7 @@ class _Reader:
     def mentions(self, names: tuple[str, ...]) -> tuple[list[int], list[int]]:
         """The lines with one of the names in them, and how often all lines before each of these run it."""
         word = re.compile(rf"(?<![\w.-])(?:{'|'.join(map(re.escape, names))})(?![\w.-])")
+        work.spend(sum(1 + len(text) // 50 for text in self.texts))
         at, total = [], [0]
         for i, text in enumerate(self.texts):
             if any(name in text for name in names) and word.search(text):
@@ -481,7 +520,9 @@ class _Reader:
     def programs(self, first: int, last: int, until: float) -> tuple[list[Proc], list[Proc]]:
         """The programs that these lines started, and those that they may have started."""
         sure, unsure = [], []
-        for s in self.started[bisect_left(self.lasts, first) : bisect_right(self.firsts, last)]:
+        near = self.started[bisect_left(self.lasts, first) : bisect_right(self.firsts, last)]
+        work.spend(len(near) + sum(len(self.later.get(line, ())) for line in range(first, last + 1)))
+        for s in near:
             low, high = s.named or (s.first, s.last)
             if first <= low and high <= last:
                 sure.append(s.proc)
@@ -490,6 +531,7 @@ class _Reader:
         # The shell may have read on while a line still ran: the rest of a loop that came slowly, or data for `read`.
         for line in range(first, last + 1):
             unsure += [s.proc for s in self.later.get(line, ()) if s.first > last and s.proc.start <= until]
+        work.spend(20 * (len(sure) + len(unsure)))
         return sure, sorted(unsure, key=lambda p: p.start)
 
 
@@ -517,6 +559,9 @@ class _Hit:
     programs: list[Proc] = field(default_factory=list)
     unsure: list[Proc] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        work.spend(100)  # also for the room that it takes in the result
+
     def worth(self) -> tuple[bool, int]:
         """A shell can replace itself with its command, and a process that is not known to be a shell can start one."""
         return not self.doubtful and self.rank > _ARGUMENT, self.rank
@@ -543,6 +588,7 @@ def _best(found: dict[str, int]) -> tuple[int, str]:
 
 def _beats(a: _Hit, b: _Hit) -> bool:
     """Both are at the same place. Does `a` explain it better, so that `b` is only a part of it, such as a file name?"""
+    work.spend(1 + (len(a.text) + len(b.text)) // 1000)
     if a.text == b.text or a.text in b.text:
         return False
     return b.text in a.text or a.rank > b.rank
@@ -565,8 +611,10 @@ class _Timeline[T]:
         first, last = bisect_left(self.times, begin), bisect_right(self.times, end)
         found = set()
         for word in words:
+            work.spend(1 + (self.offsets[last] - self.offsets[first]) // 300)
             at = self.text.find(word, self.offsets[first], self.offsets[last])
             while at >= 0:
+                work.spend(1)
                 i = bisect_right(self.offsets, at) - 1
                 found.add(i)
                 at = self.text.find(word, self.offsets[i + 1], self.offsets[last]) if i + 1 < last else -1
@@ -590,7 +638,8 @@ class _Log:
         begin, end = call.window[0] - AUDIT_LAG, call.window[1] + AUDIT_LAG
         started: dict[Proc, _Hit] = {}
         words = {leaf.program for leaf in leaves} | {_name(v[0]) for v in vectors}
-        for ts, proc, ex, _ in self.execs.find(begin, end, words):
+        for ts, proc, ex, argv in self.execs.find(begin, end, words):
+            work.spend(5 + (len(leaves) + len(vectors)) * (1 + len(argv) // 500))
             if found := _fit_exec(leaves, vectors, ex):
                 rank, text = _best(found)
                 # `sh -c X` was asked for, but `sh` can be a script or a link to anything.
@@ -599,7 +648,8 @@ class _Log:
                 if proc not in started or hit.worth() > started[proc].worth():
                     started[proc] = hit
         hits = list(started.values())
-        for ts, proc, i, _ in self.lines.find(begin, end, {leaf.head for leaf in leaves}):
+        for ts, proc, i, line in self.lines.find(begin, end, {leaf.head for leaf in leaves}):
+            work.spend(5 + len(leaves) * (1 + len(line) // 500))
             programs = _programs_at(proc, ts)
             shell = any(_shell_argv(e) and e in proc.execs for e in programs)
             suspects = [e for e in programs if _pretends(e)]
@@ -627,18 +677,40 @@ def match_all(calls: Iterable[Call], procs: Processes) -> dict[tuple[str, int], 
     and its `programs` are the children it started for that line. `exe` is the file that really ran, or None if the log
     does not have it. A program that only calls itself a shell may have done anything with the command, so it is never
     "single".
+
+    If there is too much to compare for a call, it is "ambiguous" without hits, and has `incomplete`: True.
     """
     calls = list(calls)
+    try:
+        found = _match_all(calls, procs)
+    except TooLarge:
+        found = {}
+    cut = {"status": "ambiguous", "decided_by": None, "conflict": False, "ancestry": "unknown", "incomplete": True}
+    return {call.key: found.get(call.key) or {**cut, "hits": [], "unrelated": []} for call in calls}
+
+
+def _match_all(calls: list[Call], procs: Processes) -> dict[tuple[str, int], dict]:
+    """The same, without the calls that are incomplete."""
     log = _Log(procs)
-    senders = {call.key: _senders(call, procs) for call in calls}
+    senders: dict[tuple[str, int], _Senders] = {}
     related: dict[tuple[str, int], list[_Hit]] = {}
     unrelated: dict[tuple[str, int], list[_Hit]] = {}
     places: dict[tuple[Proc, int | None], list[_Hit]] = defaultdict(list)
+    work.start()
+    # Those with a long window last, so that they do not use up what the others need.
+    for call in sorted(calls, key=lambda c: c.window[1] - c.window[0]):
+        with suppress(TooLarge):
+            senders[call.key] = _senders(call, procs)
+            hits = log.hits(call)
+            related[call.key] = [h for h in hits if senders[call.key].above(h.proc)]
+            unrelated[call.key] = [h for h in hits if not senders[call.key].above(h.proc)]
+    # What began after this can also belong to a call that was not finished.
+    blind = min((c.window[0] - AUDIT_LAG for c in calls if c.key not in unrelated), default=math.inf)
+    calls = [c for c in calls if c.key in unrelated]
+    work.start()
     for call in calls:
-        hits = log.hits(call)
-        related[call.key] = [h for h in hits if senders[call.key].above(h.proc)]
-        unrelated[call.key] = [h for h in hits if not senders[call.key].above(h.proc)]
         for hit in related[call.key]:
+            hit.doubtful |= hit.ts >= blind
             for spot in hit.spots():
                 places[spot].append(hit)
 
@@ -692,7 +764,7 @@ def match_all(calls: Iterable[Call], procs: Processes) -> dict[tuple[str, int], 
             "unrelated": [h.as_dict() for h in unrelated[call.key]],
         }
         related[call.key] = hits
-    _apply_arg0(calls, log, senders, related, results)
+    _apply_arg0(calls, log, senders, related, results, blind)
     return results
 
 
@@ -714,6 +786,7 @@ def _senders(call: Call, procs: Processes) -> _Senders:
     the sender after all, what it started is below the other one as well.
     """
     pids = call.pids or (() if call.pid is None else (call.pid,))
+    work.spend(len(pids))
     late = call.request_ts, call.request_ts + CLIENT_SECONDS
     found = {procs.at(pid, call.request_ts) or procs.started(pid, *late) for pid in pids}
     if None in found:
@@ -762,6 +835,7 @@ class _Below:
             if proc in senders.top:
                 return None
             others = self.programs.get(proc, set()) | (self.started.get(proc, set()) if proc is not hit.proc else set())
+            work.spend(len(others))
             if others - {call.key}:
                 known = proc.start > call.request_ts or (senders.top and not inner)
                 return "yes" if known else "perhaps"
@@ -775,13 +849,15 @@ def _apply_arg0(
     senders: dict[tuple[str, int], _Senders],
     listed: dict[tuple[str, int], list[_Hit]],
     results: dict[tuple[str, int], dict],
+    blind: float,
 ) -> None:
     """Some agents pass the id of the call as `$0`. This claim can decide what the text leaves open, not overrule it."""
     claimed: dict[tuple[str, int], dict[Proc, _Hit]] = {}
     claims: Counter[Proc] = Counter()  # ids are not unique if an agent counts them
     for call in calls:
+        work.spend(len(log.arg0.get(call.id or "", ())))
         claimed[call.key] = {
-            proc: _Hit(proc, ts, _CLAIMED, "", ex.exe, _pretends(ex))
+            proc: _Hit(proc, ts, _CLAIMED, "", ex.exe, _pretends(ex) or blind < math.inf)
             for ts, proc, ex in log.arg0.get(call.id or "", ())
             if call.window[0] - AUDIT_LAG <= ts <= call.window[1] + AUDIT_LAG and senders[call.key].above(proc)
         }

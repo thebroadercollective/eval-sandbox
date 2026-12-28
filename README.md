@@ -117,6 +117,7 @@ sudo tail -f /var/log/eval-sandbox/RUN/output.log  # watch a run that goes on wi
 ```
 
 Of the files in `DIR`, `tool_calls.jsonl` says which process ran each tool call: `single`, `ambiguous` with all candidates, or `none`, for example when the agent wrote a file itself.
+If an agent has made more than can be compared in a few minutes, the summary says so, and the tool calls that were left out are marked `incomplete`.
 Each transcript begins with the system prompt and the tools that the agent sent, and says at which requests they changed. Only very long input schemas are left out, with their size and
 the file in `llm-bodies/` that has them. `body` in `edges.jsonl` names that file for every request.
 

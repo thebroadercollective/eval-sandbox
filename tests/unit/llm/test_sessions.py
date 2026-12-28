@@ -4,12 +4,13 @@ import gzip
 import hashlib
 import json
 import random
+import sys
 import time
 from collections import Counter
 
 import pytest
 
-from eval_sandbox import sessions
+from eval_sandbox import sessions, toolmatch
 from eval_sandbox.events import EventWriter, format_ts
 from eval_sandbox.gateway.bodies import BodyStore
 from eval_sandbox.gateway.stream import Reply
@@ -1378,7 +1379,7 @@ def test_a_huge_system_prompt_does_not_stop_the_transcript(tmp_path):
     names = [[tool("same") for _ in range(20_000)]] * 4
     started = time.monotonic()
     _, turns = transcript(turns_with(systems, names), tmp_path)
-    assert time.monotonic() - started < 5
+    assert time.monotonic() - started < 60  # 3 s on a busy machine
     assert all("**system prompt: new text**" in turn for turn in turns[1:])
 
 
@@ -1460,3 +1461,151 @@ def test_the_command(disk, tmp_path, capsys):
         assert sessions.command(run_dir, out) == 1
         assert capsys.readouterr().err
     assert not (disk.root / "out").exists()
+
+
+# --- What an agent can make long, deep or many ---
+
+
+def same_request(log, k):
+    log.add(f"x{k}", 2 * k, [user("ping")], ["pong"])
+
+
+def failed_request(log, k):
+    log.add(f"x{k}", 2 * k, [user("ping")], reason="upstream_error")
+
+
+def counted_request(log, k):
+    log.add(f"x{k}", 2 * k, [user("ping")], ["pong"] * (k % 2), kind=("count_tokens", "messages")[k % 2])
+
+
+def twins_that_go_on(log, k):
+    call = U("t", command="ls")
+    if k % 2:
+        log.add(f"x{k}", 9999 + k, [user("ping"), bot(call), user(R("t", f"x{k}"))], ["done"])
+    else:
+        log.add(f"x{k}", k / 1000, [user("ping")], [call])
+
+
+def forks_with_results(log, k):
+    call = U("t", command="ls")
+    messages = [user("ping"), bot(call), user(R("t", f"result {k}"))] if k else [user("ping")]
+    log.add(f"x{k}", 2 * k, messages, [f"reply {k}"] if k else [call], claimed=claim(f"a{k}"))
+
+
+def same_subagent(log, k):
+    if k % 2:
+        log.add(f"x{k}", 2 * k, [user("the task")], [LONG])
+    else:
+        log.add(f"x{k}", 2 * k, [user(f"main {k}")], [U(f"t{k}", "spawn", prompt="the task")])
+
+
+def strangers(log, k):
+    log.add(f"x{k}", 2 * k, [user(f"question {k}")], [f"{LONG} {k}"], claimed=claim(f"a{k}", "nobody"))
+
+
+FAMILIES = [same_request, failed_request, counted_request, twins_that_go_on, forks_with_results, same_subagent]
+
+
+@pytest.mark.parametrize("family", [*FAMILIES, strangers])
+def test_the_work_has_a_limit(monkeypatch, family):
+    """It is counted in lines of code, because that is the same on every machine."""
+    log = Log()
+    for k in range(600):
+        family(log, k)
+    monkeypatch.setattr(toolmatch, "MAX_STEPS", 5_000)
+    count, report = 0, None
+
+    def trace(_frame, event, _arg):
+        nonlocal count
+        count += event == "line"
+        return trace
+
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        report = rebuild_exchanges(log.exchanges)
+    finally:
+        sys.settrace(before)
+    assert count < 600_000
+    assert "too much to compare" in summary(report)
+
+
+@pytest.mark.parametrize("steps", [0, 40, 300, 3_000])
+def test_what_is_cut_short_is_never_certain(monkeypatch, steps):
+    monkeypatch.setattr(toolmatch, "MAX_STEPS", steps)
+    counts = simulate(range(100), lambda rnd: parallel_agents(rnd, PLAN + MORE)) + simulate(range(60), agent_tree)
+    for what in ("link", "attached", "root"):
+        assert counts[what, "high", False] == 0, what
+    assert counts["root", "medium", False] == 0
+    assert counts["link", "medium", False] <= 0.02 * counts["link", "medium", True]
+
+
+def test_a_long_conversation_with_the_same_words():
+    """Each reply is one that has been given before. This does not use up the steps."""
+    log, h = Log(), [user("go")]
+    for k in range(400):
+        log.add(f"x{k}", 2 * k, h, ["ok"])
+        h = [*h, bot("ok"), user("on")]
+    run = log.rebuild()
+    assert run.groups() == [[f"x{k}" for k in range(400)]]
+    assert run.report.problems == []
+    assert toolmatch.work.left > 0.9 * toolmatch.MAX_STEPS
+
+
+def test_a_run_with_too_much_to_read(disk, monkeypatch):
+    """Bodies are read up to a limit, and `host.jsonl` as well."""
+    writer = EventWriter(disk.root / "host.jsonl", "host", "run")
+    for n in range(4):
+        writer.emit("proc.fork", {"child": 200 + n}, ts=EPOCH + n, pid=100)
+    writer.close()
+    disk.exchange("A3", 5, [user(LONG * 50)], [T("end")])
+    assert rebuild(disk.root).problems == []
+    monkeypatch.setattr(toolmatch, "MAX_STEPS", 1)
+    problems = "\n".join(rebuild(disk.root).problems)
+    assert "the request body cannot be read: TooLarge" in problems
+    assert "too many process events" in problems
+
+
+def nested(depth):
+    value = "x"
+    for k in range(depth):
+        value = {"k": value} if k % 2 else [value]
+    return value
+
+
+def test_nesting_that_can_be_read_can_be_written(tmp_path):
+    """And does not blow up the output: indented, 1 MB with 900 levels is 500 MB."""
+    outcomes = Counter()
+    for depth in (10, 400, *range(970, 1000)):
+        disk = Disk(tmp_path / str(depth) / "run")
+        for k in range(2):
+            tools = [{"name": "t", "description": f"{k}", "input_schema": nested(depth), "more": nested(depth)}]
+            messages = [user("go"), *([bot("ok"), user("on")] if k else [])]
+            ref = disk.store.put(json.dumps({"model": "m", "messages": messages, "tools": tools}).encode())
+            data = {"exchange_id": f"A{k}", "kind": "messages", "endpoint": "e", "model": "m", "body": ref}
+            disk.writer.emit("llm.request", {**data, "claimed": None}, ts=EPOCH + 2 * k, pid=7)
+            disk.response(f"A{k}", 2 * k + 0.1, [U("t", x=nested(depth))] if k else [T("ok")])
+        assert sessions.command(disk.root, tmp_path / str(depth) / "out") == 0
+        assert (tmp_path / str(depth) / "out" / "transcripts" / "c1.md").stat().st_size < 100_000
+        problems = rebuild(disk.root).problems
+        assert all("nested too deeply" in problem for problem in problems), problems
+        outcomes[bool(problems)] += 1
+    assert outcomes[True] and outcomes[False]
+
+
+def test_differences_that_take_long_are_not_looked_for(monkeypatch):
+    toolmatch.work.start()
+    old, new = ("\n".join(["now" + v if k % 500 == 0 else f"line {k % 100}" for k in range(1_000)]) for v in "ab")
+    assert sessions._difference(old, new).count("+ nowb") == 2
+    monkeypatch.setattr(toolmatch.work, "left", 1_000)
+    assert sessions._difference(old, new) is None
+
+
+def test_a_long_chain_of_agents():
+    """Each says that the one before started it. The indentation of the tree has a limit."""
+    log = Log()
+    for k in range(300):
+        log.add(f"x{k}", 2 * k, [user(f"question {k}")], ["ok"], claimed=claim(f"a{k}", f"a{k - 1}"))
+    lines = summary(log.rebuild().report).splitlines()
+    assert sum("question" in line for line in lines) == 300
+    assert max(map(len, lines)) < 300

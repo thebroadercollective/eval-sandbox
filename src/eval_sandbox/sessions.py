@@ -16,6 +16,7 @@ import sys
 import zlib
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -28,7 +29,7 @@ from typing import NamedTuple
 from eval_sandbox.events import format_ts
 from eval_sandbox.gateway.bodies import read_body, read_part
 from eval_sandbox.gateway.stream import Reply, assemble_response
-from eval_sandbox.toolmatch import Call, Processes, load_processes, match_all
+from eval_sandbox.toolmatch import Call, Processes, TooLarge, load_processes, match_all, work
 
 # Lengths in characters from which a text says something about its origin.
 TELLING = 40  # unlikely to be written twice by chance
@@ -86,6 +87,7 @@ class Opening:
 
         1 stands for a fit that can be chance. It is given only if something else proves the origin.
         """
+        work.spend(1 + (len(self._joined) + len(leaf)) // 1000)
         if leaf in self._known:
             return 3
         for text in self._long:
@@ -492,11 +494,13 @@ class _Linker:
         for n, e in enumerate(self.exchanges):
             while self.unanswered and self.unanswered[0][0] <= e.ts:
                 self._index_reply(heapq.heappop(self.unanswered)[2])
-            self._link(e)
+            with suppress(TooLarge):  # then it stays without a link
+                self._link(e)
             self._index_request(e)
             if e.ts_first_byte is not None:
                 heapq.heappush(self.unanswered, (e.ts_first_byte, n, e))
-        self._settle_repeats()
+        with suppress(TooLarge):
+            self._settle_repeats()
 
     def _index_request(self, e: Exchange) -> None:
         if e.parent:
@@ -519,6 +523,8 @@ class _Linker:
             self.leaves.update(dict.fromkeys(call.leaves))
 
     def _link(self, e: Exchange) -> None:
+        e.link = self.settled.get(e.id, e.link)
+        work.spend(len(self.requests.get(e.h[-1], ())) // 3)
         same = [
             s
             for s in (self.requests.get(e.h[-1], ()) if e.items else ())
@@ -556,6 +562,7 @@ class _Linker:
                 continue
             sources = self.sayings.get((item.key, item.tool_id), ())
             if item.kind == "text":
+                work.spend(i // 3)
                 spoken = _spoken(e.items[:i])
                 fitting = [s for s in sources if self._could_become(s, e, spoken)]
                 if fitting and basis == "input_prefix" and i == reach + 1:
@@ -606,6 +613,7 @@ class _Linker:
                 found = index.get(e.h[i])
                 if not found or (basis == "input_prefix" and i == len(e.items)):
                     continue
+                work.spend(len(found) * (1 + i // 20))
                 agreeing = sum(self._same_tool_ids(e, i, c) for c in found)
                 if best is None:
                     if agreeing:
@@ -632,6 +640,7 @@ class _Linker:
         """Separates several candidates: the parent, what decided, how sure that is, and the candidates."""
         if len(found) == 1:
             return found[0], None, "high", found
+        work.spend(len(found) * (5 + len(e.items) // 10))
         tests = [
             ("tool_ids", lambda c: self._same_tool_ids(e, i, c), "high"),
             ("superseded", lambda c: not c.superseded_by, "medium"),
@@ -654,6 +663,7 @@ class _Linker:
     def _other_reading(self, e: Exchange, i: int, parent: Exchange) -> bool:
         """Whether another agent may have come to the same history by changing its own."""
         last = e.items[i - 1]
+        work.spend(len(self.sayings[last.key, last.tool_id]) // 5 + len(self.requests[parent.h[-1]]))
         others = [
             s for s in self.sayings[last.key, last.tool_id] if s is not parent and not s.superseded_by and s.items
         ]
@@ -670,6 +680,9 @@ class _Linker:
 
         `spoken` is what the assistant has said in `e`, up to the reply in question.
         """
+        if len(spoken) > len(s.spoken):
+            return False
+        work.spend(1 + len(s.items) // 10)
         return not s.heard.isdisjoint(e.heard) and _is_part(spoken, s.spoken)
 
     @staticmethod
@@ -683,6 +696,7 @@ class _Linker:
         Then a long text in it was passed on by the agent that made the call, and is not a compacted conversation.
         """
         origins = [leaf for leaf in self.leaves if e.opening.score(leaf) > 1]
+        work.spend(len(origins) * len(self.openings))
         return bool(origins) and any(Opening(self.openings).score(leaf) < 2 for leaf in origins)
 
     def _embedded(self, e: Exchange, prefix: Sequence[Exchange]) -> Item | None:
@@ -692,6 +706,7 @@ class _Linker:
         strangers = all(self.children[c.id] for c in prefix)
         texts = [i.text for i in e.items if i.role != "assistant" and i.kind == "text"]
         place = "\0".join([e.system_text, *texts])
+        work.spend(len(self.texts) * (1 + len(place) // 1000) // 3)
         for item, x in reversed(self.texts):
             if x.ts_first_byte <= after:
                 break
@@ -707,6 +722,7 @@ class _Linker:
             return
         contested = e.confidence == "ambiguous" and self.by_id[e.parent].who != e.who
         if e.parent is None or e.confidence == "low" or contested:
+            work.spend(len(earlier) // 3)
             linked = [x for x in earlier if x.basis in ("history", "quoted_output")]
             e.link = Link(_live(self.by_id, (linked or earlier)[-1]).id, "claimed", "medium", "claimed")
 
@@ -727,6 +743,7 @@ class _Linker:
 
     def _calls_for(self, e: Exchange) -> int:
         """How many earlier tool calls may have started an agent with this prompt."""
+        work.spend(len(self.exchanges) // 3)
         return sum(
             any(e.opening.score(leaf) > 1 for leaf in call.leaves)
             for x in self.exchanges
@@ -791,6 +808,7 @@ class _Ending:
         self._forms = {self.text, *(json.dumps(self.text, ensure_ascii=a)[1:-1] for a in (True, False))}
 
     def is_in(self, result: Item, sent: float) -> bool:
+        work.spend(2 + len(result.text) // 300)
         if not self.text or self.known > sent:
             return False
         if len(self.text) >= REPORTED:
@@ -804,7 +822,7 @@ def _is_declared_fork(e: Exchange, parent: Exchange) -> bool:
 
 
 def _continuation(
-    children: list[Exchange], declared: list[Exchange], size: dict[str, int], endings: dict[str, _Ending]
+    children: list[Exchange], declared: set[Exchange], size: dict[str, int], endings: dict[str, _Ending]
 ) -> tuple[Exchange | None, str, str | None, dict[str, str | None]]:
     """Which of the requests that build on one exchange continues its conversation, how sure that is at most, and why.
 
@@ -863,8 +881,11 @@ def _group(exchanges: list[Exchange], use_claims: bool) -> list[Conversation]:
     for e in reversed(exchanges):
         size[e.id] = 1 + sum(size[c.id] for c in children[e.id])
         known = [c for c in children[e.id] if c.id in endings]
-        declared = [c for c in known if use_claims and _is_declared_fork(c, by_id[c.parent])]
-        main[e.id], limit, reason, forks = _continuation(known, declared, size, endings)
+        declared = {c for c in known if use_claims and _is_declared_fork(c, by_id[c.parent])}
+        try:
+            main[e.id], limit, reason, forks = _continuation(known, declared, size, endings)
+        except TooLarge:
+            main[e.id], limit, reason, forks = max(known, key=lambda c: size[c.id]), "ambiguous", "size", {}
         limits[e.id] = limit, reason
         calls.update(forks)
         endings[e.id] = endings[main[e.id].id] if main[e.id] else _Ending(e)
@@ -1000,6 +1021,7 @@ class _Attacher:
         if self.use_claims:
             confidence = _cap(confidence, "medium")  # it was open before the claims were used
         possible = self._possible(c) if confidence == "ambiguous" else self.pool[c.id] if decided_by else ()
+        work.spend(20 * len(possible))
         attachment = Attachment(
             "call",
             call.exchange.id,
@@ -1062,7 +1084,7 @@ class _Attacher:
             if len(found) <= len(slots):
                 continue
             proven = [c for c in found if self._confirms(c, call)]
-            rest = sorted((c for c in found if c not in proven), key=lambda c: c.first.id not in self.given)
+            rest = sorted((c for c in found if not self._confirms(c, call)), key=lambda c: c.first.id not in self.given)
             if len(proven) > len(slots):
                 self._limit(proven, "medium")
             self._limit(rest[max(0, len(slots) - len(proven)) :], "low")
@@ -1106,6 +1128,7 @@ class _Attacher:
     def _by_claimed_parent(self, c: Conversation) -> None:
         claimed = c.first.claimed or {}
         parent = (claimed.get("session"), claimed.get("parent_agent"))
+        work.spend(len(self.exchanges) // 2)
         earlier = [x for x in self.exchanges if x.who == parent and x.ts <= c.first.ts and x.conversation != c.id]
         if earlier:
             c.kind = "subagent"
@@ -1131,6 +1154,7 @@ def _build(messages: list[Exchange], content: list[Conversation] | None) -> list
         started = {e.id for e in messages if _live(by_id, e).id in firsts}  # with the attempts that failed
         # An agent that its own tool call started is two agents with one name.
         shared = {by_id[first].who for first in firsts if by_id[first].who == by_id[called[first].exchange].who}
+    work.start()
     for e in messages:
         e.link = Link()
         e.repeat = e.repeat_of = e.superseded_by = e.conversation = None
@@ -1140,7 +1164,13 @@ def _build(messages: list[Exchange], content: list[Conversation] | None) -> list
         e.repeat, e.repeat_of, e.superseded_by = repeats[e.id]  # what replaced what is for the content to say
     conversations = _group(messages, content is not None)
     _find_results(messages)
-    _Attacher(conversations, messages, given).run()
+    attacher = _Attacher(conversations, messages, given)
+    try:
+        attacher.run()
+    except TooLarge:  # what was found so far may be wrong
+        for c in attacher.orphans:
+            c.attached = attacher.given.get(c.first.id)
+            c.kind = "subagent" if c.attached else "unplaced"
     by_id = {e.id: e for e in messages}
     for c in conversations:
         c.parent = by_id[c.attached.exchange].conversation if c.attached else None
@@ -1154,6 +1184,7 @@ def _place_count_tokens(e: Exchange, by_history: dict[bytes, list[Exchange]]) ->
 
     for i in range(len(e.items), 0, -1):
         if found := by_history.get(e.h[i]):
+            work.spend(len(found) * (3 + len(e.tool_ids) // 10))
             return min(found, key=distance).conversation
     return None
 
@@ -1161,6 +1192,7 @@ def _place_count_tokens(e: Exchange, by_history: dict[bytes, list[Exchange]]) ->
 def rebuild_exchanges(exchanges: Iterable[Exchange], procs: Processes | None = None) -> Report:
     ordered = sorted(exchanges, key=lambda e: e.order)
     messages = [e for e in ordered if e.kind == "messages"]
+    work.cut = False
     conversations = _build(messages, None)
     calls = [call for x in messages for call in x.calls]
     # What is matched to processes is fixed before claims are used: a false one must not hide a process from its call.
@@ -1178,7 +1210,8 @@ def rebuild_exchanges(exchanges: Iterable[Exchange], procs: Processes | None = N
     by_name = {c.id: c for c in conversations}
     for e in ordered:
         if e.kind != "messages":
-            e.conversation = _place_count_tokens(e, by_history)
+            with suppress(TooLarge):
+                e.conversation = _place_count_tokens(e, by_history)
             if e.conversation:
                 by_name[e.conversation].count_tokens.append(e)
 
@@ -1190,7 +1223,8 @@ def rebuild_exchanges(exchanges: Iterable[Exchange], procs: Processes | None = N
         matches = match_all(asked, procs)
         for call, _ in ran:
             call.processes = matches[call.exchange.id, call.block]
-    return Report(ordered, conversations, calls)
+    problems = ["too much to compare: links are missing or only guesses, or tool calls are marked as `incomplete`"]
+    return Report(ordered, conversations, calls, problems=problems if work.cut else [])
 
 
 def rebuild(run_dir: Path) -> Report:
@@ -1200,11 +1234,14 @@ def rebuild(run_dir: Path) -> Report:
     exchanges, denied = _read_log(run_dir, problems)
     procs = None
     if (run_dir / "host.jsonl").exists():
-        procs = load_processes(run_dir / "host.jsonl")
-        if procs.bad_lines:
+        try:
+            procs = load_processes(run_dir / "host.jsonl")
+        except TooLarge:
+            problems.append("host.jsonl: too many process events, so no tool call was matched with processes")
+        if procs and procs.bad_lines:
             problems.append(f"host.jsonl: {procs.bad_lines} process events could not be read and were skipped")
     report = rebuild_exchanges(exchanges, procs)
-    report.denied, report.problems = denied, problems
+    report.denied, report.problems = denied, problems + report.problems
     return report
 
 
@@ -1229,6 +1266,7 @@ def _read_log(run_dir: Path, problems: list[str]) -> tuple[list[Exchange], list[
             what = "the last line is incomplete" if number == len(lines) else f"line {number} cannot be read"
             problems.append(f"llm.jsonl: {what} and was skipped")
     reader = Reader()
+    work.start()
     exchanges = []
     for exchange_id, request in requests.items():
         try:
@@ -1249,8 +1287,9 @@ def _read_exchange(root: Path, reader: Reader, request: dict, response: dict | N
         if ref is None:
             return None
         try:
+            work.spend(ref["bytes"] // 500)  # 10 GB for all, because 1 GB on the disk can be a thousand
             return read_body(root, ref["sha256"])
-        except (OSError, EOFError, zlib.error) as e:
+        except (OSError, EOFError, zlib.error, TooLarge) as e:
             damaged.append(f"exchange {name}: the {what} body cannot be read: {type(e).__name__}")
             return None
 
@@ -1428,15 +1467,26 @@ def _describe(c: Conversation) -> str:
     return f"{c.kind} of {c.parent}, by {a.basis}, exchange {a.exchange}{call}: {a.confidence}{how}"
 
 
+def _depth(value: object) -> int:
+    inner = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return 1 + max(map(_depth, inner), default=0)
+
+
 def _pretty(value: object) -> str:
-    return json.dumps(value, indent=2, ensure_ascii=False)
+    # With 900 levels, each line would begin with 1,800 spaces.
+    return json.dumps(value, indent=2 if _depth(value) < 50 else None, ensure_ascii=False)
 
 
 def _difference(old: str, new: str) -> str | None:
     """The lines that differ, or None if the new text is shorter than that, or the comparison would take long."""
     a, b = old.split("\n"), new.split("\n")
-    changed = sum((Counter(a) - Counter(b)).values()) + sum((Counter(b) - Counter(a)).values())
+    had, has = Counter(a), Counter(b)
+    changed = sum((had - has).values()) + sum((has - had).values())
     if len(a) + len(b) > 20_000 or changed * len(b) > 1_000_000:
+        return None
+    try:  # for each change, difflib may go through all pairs of equal lines
+        work.spend(changed * sum(n * has[x] for x, n in had.items()) // 10)
+    except TooLarge:
         return None
     lines = []
     for what, i, j, k, m in SequenceMatcher(None, a, b).get_opcodes():
@@ -1606,7 +1656,7 @@ def _transcript(c: Conversation) -> str:
         for block in e.reply.content if e.reply else ():
             kind = block.get("type")
             if kind == "tool_use":
-                given = block.get("input_invalid") or json.dumps(block.get("input"), indent=2, ensure_ascii=False)
+                given = block.get("input_invalid") or _pretty(block.get("input"))
                 parts.append(_fenced(f"reply: tool call {_line(block.get('name'))} {_line(block.get('id'))}", given))
             elif isinstance(kind, str) and isinstance(block.get(kind), str):
                 parts.append(_fenced(f"reply: {kind}", block[kind]))
@@ -1619,6 +1669,7 @@ def write(report: Report, out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         raise FileExistsError(f"{out} is not empty")
+    work.start()
     conversation_of = {e.id: e.conversation for e in report.exchanges}
     for name, rows in (
         ("edges.jsonl", map(_edge, report.exchanges)),
@@ -1671,7 +1722,7 @@ def summary(report: Report) -> str:
         found, stack = [], [(top, 0)]
         while stack:
             c, depth = stack.pop()
-            found.append("  " * depth + _tree_line(c, calls[c.id]))
+            found.append("  " * min(depth, 40) + _tree_line(c, calls[c.id]))
             stack += [(child, depth + 1) for child in reversed(below[c.id])]
         return found
 

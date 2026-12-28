@@ -1,10 +1,13 @@
 import random
+import sys
+import time
 from collections import Counter, defaultdict
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from eval_sandbox import toolmatch
 from eval_sandbox.events import EventWriter
 from eval_sandbox.toolmatch import Call, Exec, load_processes, match_all, shell_c
 
@@ -1142,3 +1145,134 @@ def test_simulated_agents_with_programs_that_only_call_themselves_a_shell(tmp_pa
             assert pid is None or pid in pids, (c, pid, result)
     ran = [pid for _, pid in truth.values() if pid is not None]
     assert singles > 0.5 * sum(pid not in fakes for pid in ran)
+
+
+# --- What an agent can make long, deep or many ---
+
+
+@pytest.mark.parametrize("piece", [";a=", "\f", "a=b ;", "timeout ", "'"])
+def test_a_long_line(shell, match, piece):
+    """A line of 64 KB takes less than 0.3 seconds. The first of these once took 33, the second far more."""
+    shell.read(1.1, SHELL, piece * (64_000 // len(piece)) + "; npm test")
+    shell.run(1.12, 301, "npm", "test", by=SHELL)
+    before = time.process_time()
+    (result,) = match(shell, call("npm test"))
+    assert time.process_time() - before < 5
+    assert brief(result) == ("single", (SHELL, "input", "contained"))
+    # All of the line was searched, so a second process with the command makes a difference.
+    shell.run(1.2, 302, "sh", "-c", "cd /w; npm test")
+    assert match(shell, call("npm test"))[0]["status"] == "ambiguous"
+
+
+def same_command(host: Host, count: int) -> list[Call]:
+    for n in range(count):
+        host.run(1.1 + n / 1000, 200 + n, "sh", "-c", "npm test")
+    return [call("npm test", (1, 99)) for _ in range(count)]
+
+
+def one_command_for_all(host: Host, count: int) -> list[Call]:
+    host.run(1.1, 200, "sh", "-c", "npm test")
+    return [call("npm test", (1, 99)) for _ in range(count)]
+
+
+def one_below_the_other(host: Host, count: int) -> list[Call]:
+    for n in range(count):
+        host.run(1.1 + n / 1000, 200 + n, "sh", "-c", f"npm test {n}", by=199 + n if n else AGENT)
+    return [call(f"npm test {n}", (1 + n / 1000, 1.5 + n / 1000)) for n in range(count)]
+
+
+def forks_that_read(host: Host, count: int) -> list[Call]:
+    host.run(1.1, 200, "/bin/bash")
+    for n in range(count):
+        host.fork(1.2 + n / 1000, 200 + n, 201 + n)
+        host.read(1.3 + n / 1000, 201 + n, "npm test")
+    return [call("npm test", (1, 99))]
+
+
+def one_shell_with_many_programs(host: Host, count: int) -> list[Call]:
+    host.run(0.2, SHELL, "/bin/bash")
+    for n in range(count):
+        host.read(1.1 + n / 50, SHELL, f"p{n} x")
+        host.run(1.11 + n / 50, 200 + n, f"p{n}", "x", by=SHELL)
+    return [call(f"p{n} x", (1, 99)) for n in range(count)]
+
+
+def one_id_for_all(host: Host, count: int) -> list[Call]:
+    for n in range(count):
+        host.run(1.1 + n / 1000, 200 + n, "sh", "-c", f". /tmp/{n}", "id")
+    return [call(f"npm run {n}", (1, 99), id="id") for n in range(count)]
+
+
+def many_strings(host: Host, count: int) -> list[Call]:
+    for n in range(count):
+        host.run(1.1 + n / 1000, 200 + n, "sh", "-c", f"word{n}x word{count - n}")
+    return [call({"list": [f"word{n}" for n in range(count)]}, (1, 99))]
+
+
+FAMILIES = [same_command, one_command_for_all, one_below_the_other, forks_that_read, one_shell_with_many_programs]
+
+
+@pytest.mark.parametrize("make", [*FAMILIES, one_id_for_all, many_strings])
+def test_the_work_has_a_limit(tmp_path, monkeypatch, make):
+    """It is counted in lines of code, because that is the same on every machine."""
+    host = Host()
+    asked = make(host, 600)
+    host.run(0.1, 199, "sh", "-c", "make")
+    asked.append(call("make", (0.05, 0.9)))
+    procs = load_processes(host.write(tmp_path / "log"))
+    monkeypatch.setattr(toolmatch, "MAX_STEPS", 20_000)
+    count, found = 0, {}
+
+    def trace(_frame: object, event: str, _arg: object) -> object:
+        nonlocal count
+        count += event == "line"
+        return trace
+
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        found = match_all(asked, procs)
+    finally:
+        sys.settrace(before)
+    assert count < 600_000  # without the limit, more than a million
+    assert any(r.get("incomplete") for r in found.values())
+    assert not any(r["status"] != "ambiguous" or r["hits"] for r in found.values() if r.get("incomplete"))
+
+
+@pytest.mark.parametrize("steps", [300, 3_000, 30_000])
+def test_a_match_that_was_cut_short_is_never_certain(tmp_path, monkeypatch, steps):
+    truth, _, _ = simulate_agents(tmp_path, "unique", fakes=False, count=200)
+    procs = load_processes(tmp_path / "unique")
+    monkeypatch.setattr(toolmatch, "MAX_STEPS", steps)
+    found = match_all([c for c, _ in truth.values()], procs)
+    assert any(r.get("incomplete") for r in found.values())
+    for key, (_, pid) in truth.items():
+        if found[key]["status"] == "single":
+            assert [h["pid"] for h in found[key]["hits"]] == [pid]
+        elif found[key]["status"] == "none":
+            assert pid is None
+
+
+def test_a_call_that_was_not_finished_may_have_started_what_came_after_it(tmp_path, monkeypatch):
+    host = Host()
+    host.run(0.1, 199, "sh", "-c", "make")
+    host.run(1.5, 600, "sh", "-c", "git status")
+    for n in range(300):
+        host.run(2 + n / 1000, 1000 + n, "sh", "-c", "npm test")
+    procs = load_processes(host.write(tmp_path / "log"))
+    calls = [call("make", (0.05, 0.9)), call("git status", (1.4, 1.9)), call("npm test", (1.1, 99))]
+    assert [r["status"] for r in match_all(calls, procs).values()] == ["single", "single", "ambiguous"]
+    monkeypatch.setattr(toolmatch, "MAX_STEPS", 5_000)
+    make, git, npm = match_all(calls, procs).values()
+    assert brief(make) == ("single", (199, "exec", "equal"))
+    assert brief(git) == ("ambiguous", (600, "exec", "equal"))
+    assert "incomplete" not in git
+    assert npm["incomplete"] is True
+
+
+def test_a_log_with_too_many_events(host, tmp_path, monkeypatch):
+    host.run(1, 200, "ls")
+    log = host.write(tmp_path / "log")
+    monkeypatch.setattr(toolmatch, "MAX_STEPS", 20)
+    with pytest.raises(toolmatch.TooLarge):
+        load_processes(log)

@@ -780,6 +780,16 @@ replies came from a small vocabulary, to provoke collisions. Without any hints:
 Another 1,528 requests that did continue something were left unlinked. With claims from every agent, no link of high or
 medium confidence changed, no low one was left, and ambiguous ones fell to 669. The simulation is part of the tests (8.1).
 
+**Very large runs.** An agent decides how much there is to compare, and comparing ten thousand equal requests with each other
+would take hours. So every loop that can grow faster than the log first takes steps, about a microsecond each, from a budget
+of 20 million (`MAX_STEPS`). Each phase has its own: reading the bodies, the links from the content, those with claims, the
+processes, the output. What does not fit in it is left out, and `problems` says so. A run with 5,000 tool calls and 57,000
+processes needs about a tenth of it for the links and the processes, and a fifth for reading 2 GB of bodies.
+
+- A request that was not compared has no link, so it begins a conversation of its own. If the search for the calls that
+  started the conversations does not fit, none of them is attached. No link gets surer than it would have been.
+- Request and reply bodies are read up to 10 GB, uncompressed. The others count as damaged.
+
 ### 4.4 Conversations
 
 ```
@@ -881,13 +891,15 @@ be read, and for each of the two whether it stayed the same in all requests, or 
 - the system prompt in full, or the statement that there is none. Its text blocks are joined by line breaks;
 - the names of all tools, and for each its description in full, its input schema, and any other fields. A schema of more than
   60 lines or 3,000 characters, written with one value per line, is replaced by its size and the name of the body;
+- JSON that is nested 50 levels deep or more, here and in tool calls, is written on one line. Indented, 1 MB of it could
+  become 500 MB;
 - `cache_control` is left out, because agents move it from request to request.
 
 Where one of them differs from the request before, that request says so, before its new items:
 
 | Change | Shown |
 |---|---|
-| System prompt | the lines that differ: `@ line 12`, counted in the new text, then `- ` old and `+ ` new. Of a long line only the place that differs. The new text in full if that is shorter |
+| System prompt | the lines that differ: `@ line 12`, counted in the new text, then `- ` old and `+ ` new. Of a long line only the place that differs. The new text in full if that is shorter, or if the comparison would take long |
 | Tools | how many there are now, and which are new, gone and changed. New ones as above, changed ones by the lines that differ |
 | Back to an earlier state of the same conversation | the request that had it first |
 | Request body missing or damaged | that it cannot be read. The next one is compared with the last one that could |
@@ -896,7 +908,7 @@ Where one of them differs from the request before, that request says so, before 
 match status, claims by convention. If more than a tenth of the links are low, ambiguous or missing, `summary` opens with a
 sentence that says so and that the raw log is complete.
 
-`summary` then prints the tree, two spaces per level: conversation, kind, claimed agent, number of exchanges and tool calls,
+`summary` then prints the tree, two spaces per level, up to 40 levels: conversation, kind, claimed agent, number of exchanges and tool calls,
 tokens, confidence, first text. Below it: unplaced conversations, ambiguous links, conflicts, denied requests, incomplete
 replies, problems.
 
@@ -983,6 +995,19 @@ if status is single and arg0 is not empty without it:   conflict = true
 Result: `{"status","decided_by","conflict","ancestry":"checked"|"unknown","hits":[…],"unrelated":[…]}`, where a hit is
 `{"pid","start","kind":"exec"|"input","ts","match","programs":[{"pid","start"}],"programs_unsure":[…]}`. With several hits
 all are listed and none is chosen.
+
+**Very large runs.** The same budget as in 4.3, once for finding the hits and once for comparing them:
+
+- Calls with a short window come first, so that a few that never got a result do not use up the steps of the others.
+- A call that does not fit is `ambiguous` without hits, and has `"incomplete": true`.
+- No other call is `single` with a process that began after the window of such a call did, because that call may have
+  started it.
+- If the comparison does not fit, all calls are `incomplete`.
+- A log with more than two million process events is not used at all, and no call has `processes`.
+
+Texts of any length are searched to their end, but two things have limits: before a command, at most 30 settings such as
+`A=1` with at most 300 characters each are recognised; and `shlex` is not used for texts for which it would need the whole
+budget, about 400,000 characters. Then the call is `incomplete`.
 
 **Commands in plain text** (not built, see `contracts.md`). Some agents do not use tools: the model writes a command into its reply and the agent runs it.
 For a reply without `tool_use`, take every shell `-c` command string and every line read by a known shell in the window that
@@ -1354,6 +1379,10 @@ inside another call's command (none); reused pid without an exit record; a shell
 execs); nested shells (outermost only); unknown `pid`; a broker process (none, with `unrelated`); a command in plain text
 (`possible`). `test_toolmatch_sim.py` is the simulation of 4.6: 8,000 sessions with a fixed seed, no program in `programs`
 that belongs to another line, none missing.
+
+**Limits.** For both modules: logs of kinds that once took minutes to hours, with a small `MAX_STEPS`; the number of executed
+lines of code stays below a bound. With small budgets, the simulations still give no wrong `single` and no wrong link of high
+confidence. JSON of every depth that can be read can be written.
 
 **Integration.** After a SIGKILL mid-stream, `rebuild` reports `no_response` with the partial text. The agent as a
 subprocess: directly against the stub in every shell style, then through the gateway for every shipped scenario, with and

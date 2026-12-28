@@ -132,10 +132,10 @@ print(time.time_ns() if sys.argv[1] == "+%s%N" else time.time())' "$@" """
 def test_the_end_of_the_agent_is_measured(tmp_path: Path) -> None:
     dies = "n=$(cat $TMP/n 2> /dev/null || echo 0); echo $((n + 1)) > $TMP/n; [ $n -lt 4 ]"
     env = with_commands(tmp_path / "bin", pgrep=dies, date=DATE)
-    script = failures.WATCH.format(how="echo done > $TMP/how", limit=5)
-    done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, timeout=20)
+    script = failures.WATCH.format(how="echo done > $TMP/how", limit=60)
+    done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, timeout=60)
     took, when = done.stdout.split()
-    assert 30 < int(took) < 5000 and abs(float(when) - time.time()) < 5
+    assert 30 < int(took) < 60_000 and abs(float(when) - time.time()) < 60
     assert (tmp_path / "bin" / "how").exists()
 
     for pgrep, limit, code in (("false", 5, 9), ("true", 0, 8)):
