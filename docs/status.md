@@ -81,7 +81,8 @@ Technical decisions are in `design.md`, the rulings made during planning and imp
 - **At most 100 threads in one process on the development machine.** A script with 1,500 threads crashed the kernel of macOS on 2026-12-27. Open many connections from one thread instead.
 - **Never on the development machine:** `install.sh`, `eval-sandbox`, the `host-*` scenarios, `tests/e2e/harness/tools/setup.sh`.
 - **One user of the VM at a time.** VM tests use a frozen copy of a commit, so that nobody changes the code under them.
-- **`/private/tmp` is cleared by a reboot.** What must last but does not belong in git goes to `build/dev/` (ignored by git): test captures, the frozen copy, helper scripts.
+- **`/private/tmp` is cleared by a reboot.** What must last but does not belong in git goes to `build/dev/` (ignored by git): helper scripts, frozen copies, recordings. The recordings of 2026-12-27 that
+  the documents mention have been deleted; the tests make new ones.
 - **The VM can lock you out:** its firewall admits SSH only from `admin.ssh_from`. The test drivers take that network from `EVAL_SSH_FROM`; without it they allow only the current address, which DHCP can change.
 - Subagents do not commit. The main session checks their results itself, then commits, citing requirement numbers.
 

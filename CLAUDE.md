@@ -32,6 +32,7 @@ uv run ruff check . && uv run ruff format --check .
 # On the test VM; they need EVAL_VM and the other variables described in tests/e2e/vm.py
 uv run --no-sync python tests/vm/installer.py --fresh         # acceptance of the installer
 uv run --no-sync python tests/e2e/run.py --fresh              # end to end; --list and --only NAME for parts
+uv run --no-sync python tests/vm/sshguard.py --help           # SSH lockout protection, after changes to firewall or sshd
 ```
 
 VM tests roll the VM back, so only one may run at a time. Run them from a frozen copy of a commit, not from the working tree.

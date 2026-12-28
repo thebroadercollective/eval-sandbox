@@ -5,7 +5,7 @@ and rules are in the four plans in `docs/plan/`; `docs/plan/contracts.md` wins o
 `docs/research/` are history: evidence, sources and rejected alternatives. **A setting that appears only in a report does
 not apply.** The adversarial review of this design is in `docs/research/design-review.md`, its outcome in section 14.
 
-Section 12 says what has been shown on a VM, `docs/status.md` what is still open.
+Section 12 says what has been shown on a VM, `docs/status.md` where the project stands and what has not been tested.
 
 ## 1. Summary
 
@@ -467,10 +467,8 @@ the config instead.
 part with packages from the real PyPI and npm, attacks from inside, failures of each component, real fake-site containers, and an acceptance with a real
 model server and agents that nobody here wrote. `docs/research/code-review.md` has the attacks on the code.
 
-**Still open** (`docs/status.md`):
-- The directory index under heavy parallel load, on the VM. Its first version gave up to 54 wrong paths in 500,000 file events. The present
-  one gave none for the same five recordings, converted again on the Mac.
-- What changed after those tests: the directory index and the two proxies. All of them are repeated once with the final code.
+Everything was repeated together with the final code, including the directory index under heavy parallel load: 535,009 file events, none with a wrong or
+an unknown path. `docs/status.md` lists what has not been tested anywhere.
 
 ## 13. Accepted limits
 
