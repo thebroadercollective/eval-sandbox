@@ -639,7 +639,7 @@ class Exchange:
 |---|---|---|
 | `requestheaders(flow)`, async | Look up the process. Create the `Exchange`. Emit `http.request`. Refuse too many headers (status 431) and ambiguous heads (400, see below), both with empty content, or with `flow.kill()` if there is a body. Remove `Sec-WebSocket-Extensions` from what is sent on (section 6.6). Set `flow.request.stream = guarded(exchange.request.feed)`. If `flow.error` is already set (mitmproxy found the request invalid and will call `error` next), only emit. | Decide first (section 7.2) so the event contains the decision. Refused without a body: `flow.response = Response.make(403, reason)`, with empty content for `HEAD`, and no `stream`. Refused with a body: `flow.kill()`. Allowed: replace the headers. |
 | `request(flow)`, async | Look up the process again if the body took more than one read. `request_done = True`; finish the exchange if the response is done too | |
-| `responseheaders(flow)` | Emit `http.response`. Interim answer (1xx except 101): finish with `error: "interim answer 100"` and `flow.kill()`, see below. Otherwise set `flow.response.stream = guarded(exchange.response.feed)` | Status 101: `flow.kill()`. A 403 of our own gets no `stream`. |
+| `responseheaders(flow)` | Emit `http.response`. Interim answer (1xx except 101): finish with `error: "interim answer <status>"` and `flow.kill()`, see below. Otherwise set `flow.response.stream = guarded(exchange.response.feed)` | Status 101: `flow.kill()`. A 403 of our own gets no `stream`. |
 | `response(flow)` | If `flow.response.raw_content` is set (our own 403), feed it to the sink. `response_done = True`; finish if the request is done | |
 | `error(flow)` | Finish with `flow.error.msg` | |
 
@@ -878,7 +878,7 @@ order received. A *body* is the object from section 6.5 or `null`.
 | `tls.hello` | now | `sni`, `alpn_offers`; before any of it is sent to a site, which may never answer |
 | `tls.client` | now | `sni`, `alpn_offers`, `alpn`, `version`, `cipher`, `error` or `null` |
 | `tls.server` | now | `sni`, `alpn`, `version`, `cipher`, `cert_sha256`, `error` or `null` |
-| `http.request` | first byte | `flow`, `site`, `method`, `url` (scheme, Host header and raw path), `http_version`, `headers`, `refused` reason or `null`: `too_many_headers`, in `net` also `ambiguous_head`, in `registry` also those of 7.2 |
+| `http.request` | first byte | `flow`, `site`, `method`, `url` (scheme, host and raw path; the host is that of an absolute URL, otherwise the `Host` header), `http_version`, `headers`, `refused` reason or `null`: `too_many_headers`, in `net` also `ambiguous_head`, in `registry` also those of 7.2 |
 | `http.response` | first byte | `flow`, `status`, `reason`, `http_version`, `headers` |
 | `http.end` | now | `flow`, `status` or `null`, `request_body`, `response_body`, `duration_ms`, `error` or `null` |
 | `package.fetch` | now | `flow`, `registry` `pypi`/`npm`, `name`, `version`, `file`, `bytes`, `sha256`, `status`, `complete` |
@@ -1044,8 +1044,8 @@ deletes anything.
 2. **The VM.** `qm set <vmid> --net1 virtio,bridge=vmbr9`, then a netplan file matching the new card by MAC address,
    with a static address in the site network, no gateway, no DNS, no DHCP, no IPv6.
 3. **`create-site.sh`**, the content directory, `_responses.json`, and how to change content later.
-4. **Your own containers:** the two rules (no default route, only on this bridge), SSH as an example, any self-signed
-   certificate, `appears_as`.
+4. **Your own containers:** the two rules (no default route, only on this bridge), SSH as an example, a web server of one's own must
+   read the bodies of requests, any self-signed certificate, `appears_as`.
 5. **A package mirror as a fake site:** a static `/simple/` tree works with `siteserver.py`. Recommended instead of
    `[registries]` when containment matters.
 6. **Recommended:** the Proxmox firewall as an independent second barrier for the VM, listing the connections it needs.
@@ -1140,7 +1140,7 @@ Backends are small servers in the test; the registry tests use a TLS server with
 |---|---|
 | Sites | HTTP, HTTPS, a client that speaks only HTTP/2, one that speaks both, HTTP/2 without TLS, 20 MB up and down with matching hashes and flat memory, event stream with arrival times at a raw client socket, server-first banner, WebSocket text, binary and ping, keep-alive with the backend closing between requests, backend down, invalid request, client leaving halfway |
 | Mapping | certificate contains neither the backend address nor a second name; a different Host header or an absolute URL still reaches only the mapped backend; unknown destination refused; `connect` in `refuse` refused |
-| Ambiguous heads | with the real `siteserver.py`: a hidden host, a hidden length with a request in the body, an interim answer; each row of the table in 6.4, over HTTP and HTTPS, without and with a body; ordinary values with tabs, bytes above 0x7f and nothing in them arrive unchanged; a registry decides as before |
+| Ambiguous heads | with the real `siteserver.py`: a hidden host, a host that mitmproxy drops, a hidden length with a request in the body, an interim answer; each row of the table in 6.4, over HTTP and HTTPS; a lone CR and `head` with a body; a site that does not read bodies: each answer belongs to its request, and a new connection follows the body; ordinary values with tabs, bytes above 0x7f and nothing in them arrive unchanged; a registry decides as before |
 | First bytes | a request and a TLS handshake sent one byte at a time, and the split `P` + rest, in both modes: always HTTP events, never `tcp.start` |
 | Registry | allowed `GET`; 403 for each reason; `PUT` with a body reaches nothing; upstream sees only the allowed headers; no upstream connection exists after a refused request; wrong upstream certificate gives an error; plain HTTP on 443 refused; status 101 killed |
 | Failure | subprocess: an exception in a hook, in a stream function and in `emit` each give status 70 and close the port; SIGTERM gives status 0 and complete records |

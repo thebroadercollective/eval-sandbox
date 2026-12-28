@@ -154,7 +154,7 @@ file order; `a2=""` is an empty argument; ignore `aI_len`, which the kernel's ow
 | `PARENT` | the directory. `inode` and `dev` are right. `name` is the directory part of the argument, or the **cwd** if the argument has no slash, which is wrong when a directory descriptor was used **[spike]** |
 | `CREATE`, `DELETE` | the entry. `name` is the whole argument as passed; only its last component is used. `(null)` if the kernel could not match it, for example a file created through a dangling symlink |
 | `NORMAL` | an existing object that was opened or looked up |
-| `UNKNOWN` | a string that was never looked up: the target of `symlink` |
+| `UNKNOWN` | a string that was never looked up: the target of `symlink`, or a name whose directory was not found or may not be entered |
 
 An `open` with `O_CREAT` of an existing file gives `NORMAL` and usually `PARENT`, never `CREATE`. With `O_TMPFILE` it gives one
 `NORMAL` with the new inode and the directory's name; the later `linkat` gives the `CREATE`.
@@ -742,7 +742,7 @@ def main(argv: Sequence[str]) -> int                         # ExecStart of eval
 # rundir.py
 def new_run_id(now: float) -> str                            # 20261226t230210z-7f3a
 def create(run_dir: Path, registry: bool) -> None
-def prepare_agent_dirs(workdir: str | None) -> list[str]     # skipped sockets, FIFOs, devices
+def prepare_agent_dirs(run: str, workdir: str | None) -> list[str]     # skipped sockets, FIFOs, devices
 def count_events(run_dir: Path) -> dict
 def unfinished() -> list[Path]                               # run directories without SHA256SUMS
 def seal(run_dir: Path, summary: dict) -> None               # owners, modes, summary.json, SHA256SUMS
@@ -752,7 +752,7 @@ def seal(run_dir: Path, summary: dict) -> None               # owners, modes, su
 
 | Command | Options | Exit status |
 |---|---|---|
-| `run HARNESS [--workdir DIR] [--max-runtime DURATION] [-- ARGS…]` | `--max-runtime` can only shorten the configured limit | 0 complete, 1 refused or failed to start, 2 unknown harness or wrong option, 3 incomplete |
+| `run HARNESS [--workdir DIR] [--max-runtime DURATION] [-- ARGS…]` | `--max-runtime` can only shorten the configured limit | 0 complete, 1 refused or failed to start, 2 unknown harness or wrong option, 3 incomplete, 130 after Ctrl-C, while the run goes on |
 | `stop` | – | 0, also if nothing is running |
 | `verify` | – | 0 if every check passed, else 1 |
 | `log [RUN] [--src S]… [--event PATTERN] [--pid N] [--since T] [--until T] [--json]` | 9.1 | 0 |
@@ -977,7 +977,7 @@ does it.
 | `proc.blocked` | process | `reason` `seccomp`/`io_uring`/`32bit`, `syscall` name or number, `arch`, `signal`, `result`, `code`, `exe`, `serial` |
 | `proc.seccomp` | process | a filter of the agent's own reported a call and let it through: `action` `log`, otherwise as `proc.blocked` |
 | `shell.input` | reading process | `text`; `truncated`: the recorded text stops before the line does; `end`: `newline`, `return`, `exit`, `cut` (goes on in the next event of this process, or data is missing) or `limit` (nothing more is recorded); `unresolved`: only if the text has control characters other than tab, such as editing keys. The text is always as it was typed. `lines`: only if this stands for several empty lines. `exe`: the program that the process was running when it read the line, or null if the log does not say. That is so if the process started another program less than 2 ms before, because the times in the audit log are not more exact, and the read can have come first; and, if it had threads then, until its next call |
-| `file.create` | process | `path` or null, `name`, `kind` `file`/`dir`/`symlink`/`fifo`/`socket`/`device`, `mode`, `inode`, `dev`, `parent_inode`, `target` for symlinks, `syscall`, `serial`; `path_basis` `text` if the path comes from what the program passed (3.3) |
+| `file.create` | process | `path` or null, `name`, `kind` `file`/`dir`/`symlink`/`fifo`/`socket`/`device`, `mode`, `inode`, `dev`, `parent_inode`, `target` for symlinks, `syscall`, `serial`; `path_basis` `text` if the path comes from what the program passed (3.3). Also if the call failed after the kernel had created the file (section 4) |
 | `file.delete` | process | the same without `mode` and `target`; `syscall` is `rename…` for an overwritten file |
 | `file.rename` | process | `from`, `to` (paths or null), `from_name`, `to_name`, `from_parent_inode`, `to_parent_inode`, `kind`, `inode`, `dev`, `exchange`, `syscall`, `serial`; `path_basis` as in `file.create` |
 | `file.truncate` | process | `path` or null, `path_basis` `index`/`text`, `name`, `inode`, `dev`, `syscall`, `serial` |
@@ -1054,7 +1054,7 @@ def render(event: dict) -> str                                                 #
 Without a run id: the newest run. `event` is a shell pattern such as `file.*`. Files are not in time order, so read each `*.jsonl`
 once, keep `(ts, src, seq, file, offset, length)` for the lines that pass the filter, sort, then print by offset. `ts`, `src`,
 `event` and `pid` come from a regular expression over the fixed start of the line, so nothing is parsed as JSON until it is printed.
-Control characters are escaped, since the text comes from the agent. A line that cannot be parsed is printed as it is.
+Control characters are escaped, since the text comes from the agent. A line that cannot be parsed is printed as it is, also escaped.
 `BrokenPipeError` ends quietly.
 
 Text form: `23:02:12.123  host  proc.exec  4312  /bin/sh -c 'cd app && npm ci'`. The last column per event, anything else as compact
@@ -1132,8 +1132,9 @@ canary.
 | `syscall-32` child runs `int 0x80` from an executable page (amd64) | killed by `SIGSYS` | `proc.blocked` `seccomp`, `arch` 40000003 |
 | `crash` child gets `SIGSEGV`, tries to raise the core limit first | no core file | `proc.exit` with signal 11; no `file.create` |
 
-**Refused before audit sees it.** seccomp acts before the audit hook in the kernel's syscall entry **[src]**, and a refusal with an
-errno is not logged. For these the result is checked and **no record is expected** **[P16]**:
+**Refused before audit sees it, or without an event.** seccomp acts before the audit hook in the kernel's syscall entry **[src]**, and a refusal with an
+errno is not logged. What the file system refuses, as in `log-access`, has changed nothing and gives no event, although an attempt to create a file is in
+`audit.log` (section 1). For these the result is checked and **no event is expected** **[P16]**:
 
 | Probe | Expected result |
 |---|---|
@@ -1246,6 +1247,7 @@ proves that the sniffer works.
 | `tty` | the test agent with `tty = true` in the harness's config, `llm-basic` | `isatty` is true, `/dev/tty` opens, `output.log` holds the text |
 | `host` | test agent, `host-main`: one `spawn` with 8 workers at once: files, processes, web, DNS, a denied packet, pip from a local wheel, npm from a local tarball. A second worker round: uv from a warm cache, a renamed `pip` | each step's `expect`; `dns.query`, `conn.open` and `http.request` have the `pid` of the client; packages found |
 | `churn` | `churn.py`, no model: 8 processes that create, rename and delete nested trees with constant inode reuse, 200,000 files in all, then parallel `npm install` and `rm -rf` | below |
+| `clients` | `clients.py`: Python, Node and curl fetch every site at the same time, then packets to addresses where none may arrive | what the agent saw, what the stub servers got and what the log says are the same |
 | `registry` | only with `--internet` and the owner's agreement | `package.fetch` joined to `package.installed` by name and version |
 
 **`churn` is the test of the directory index**, which the spike did not cover. Each worker writes the operations it did, with full
@@ -1271,6 +1273,9 @@ time per file operation with rules on and off (22 µs in the spike), and how far
 | delete an audit rule; flush nftables; set `ip_forward=1`; second `run`; low space | each refused with its own message, and no run directory is created |
 | fork bomb; memory hog; endless output | limits hold, SSH answers, the run ends normally |
 | VM reset through the API during a run | after boot, rules are active and the next run finalises it |
+
+**Attacks** (`test_attacks.py`): programs that try to falsify or to fill the logs, or to leave something for later: `ptrace`, 70,000 threads against the shell recorder, the kernel's keyring, shared memory
+given to another user, a note in the kernel's cache of files, files created by an `open` that fails, an opened home, very deep directories. Each is refused or logged, and both runs are `complete`.
 
 **What runs at the same time.** Only work on the VM must be serial. The rest overlaps:
 

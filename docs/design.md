@@ -73,8 +73,8 @@ mitmproxy and aiohttp are pinned with hashes in one virtual environment, `/opt/e
 package. Everything else we write uses only the standard library. Ubuntu's own mitmproxy (8.1.1) is too old.
 
 The proxies start mitmproxy's engine through an entry point of our own, not `mitmdump`, which would add its own protocol
-detection and addons. All our changes to the engine are in `proxy/engine.py`: limits for one connection, and error pages that
-show the agent neither a backend address nor mitmproxy.
+detection and addons. All our changes to the engine are in `proxy/engine.py`: limits for one connection, no second request on
+a connection to a site after one with a body, and error pages that show the agent neither a backend address nor mitmproxy.
 
 We answer DNS ourselves because mitmproxy fails to log malformed queries (R7) and hides which server was addressed.
 
@@ -201,7 +201,8 @@ loss. The eBPF tools drop records without slowing the agent.
 
 Rules match on `uid=agent`. That uid cannot change: no capabilities, `NoNewPrivileges`, no user namespaces. Rules cover
 program execution with full arguments, process creation and exit, file creation, deletion, rename, links and truncation,
-`connect`, and any 32-bit system call as a tripwire. io_uring is disabled because it bypasses system call auditing. `ptrace` is
+`connect`, and any 32-bit system call as a tripwire. Calls that open a file are recorded also when they fail, because the
+kernel may have created the file before it refused to open it. io_uring is disabled because it bypasses system call auditing. `ptrace` is
 disabled because a program could use it to falsify the arguments that are logged for its children.
 
 **auditd settings.** The defaults keep 40 MB and silently suspend logging when the root disk fills, so they are replaced:
@@ -523,7 +524,7 @@ an unknown path. `docs/status.md` lists what has not been tested anywhere.
 25. Fake-site containers on one bridge are not isolated from each other, and one can answer in the place of another. The log names the address of a site, not the container that answered.
     A site that is meant to be attacked needs a bridge of its own (`proxmox/README.md`).
 26. If a site sends an interim answer (`103 Early Hints`) before the real one, the request fails and the connection ends, with the reason in the log: mitmproxy takes it for the final one. Web servers
-    do not send it unless told to.
+    do not send it unless told to, or if the agent sends two `Expect` headers or a list in one.
 27. If two processes hold the same socket, and the one that sends on it has put its descriptor into the queue of a Unix socket and closed it, only the other one is found, and the request is logged
     under that one. `conn.open` and `net.connect` name the process that opened the connection.
 28. An answer of a fake site with contradictory or odd length headers becomes status 502 for the agent: `Content-Length` twice or together with `Transfer-Encoding: chunked`, a length like `005`,
@@ -533,11 +534,13 @@ an unknown path. `docs/status.md` lists what has not been tested anywhere.
 30. The proxy for fake sites and the one for registries each keep at most 1,024 connections and 640 MB of unfinished data. An agent that uses this up is refused or cut off, with a record, and
     the other proxy and the model gateway are not affected. While it keeps the proxy busy, its other connections there are slower.
 31. An agent can leave a few dozen bytes for the next run that no log mentions: in the times of device nodes such as `/dev/null` and in counters of the kernel, until the VM is restarted,
-    and in the free space and the inode numbers of the agent volume. Roll the VM back between runs if that matters.
-32. A request to a fake site that servers could read in different ways is refused with status 400, and with the reason `ambiguous_head` in the log: a header line folded over two lines, a lone CR or a
-    NUL in a header, `head` in small letters, a version other than HTTP/1.x. No client in use that we know sends these.
+    and in the free space and the inode numbers of the agent volume. A setup script can read the counters too. Roll the VM back between runs if that matters.
+32. A request to a fake site that servers could read in different ways is refused with status 400, or by closing the connection if it has a body, and with the reason `ambiguous_head` in the log: a header
+    line folded over two lines, a lone CR or a NUL in a header, `head` in small letters, a version other than HTTP/1.x. No client in use that we know sends these. An absolute URL with another `Host`
+    header is passed on: `url` in the log has the host of the URL, `headers` has the other one, and most servers go by the header.
 33. If the server of a fake site does not read the bodies of requests, an agent can hide a request in one. The site carries it out, and the log shows it only as a body. No answer to it comes back.
-    `siteserver.py` reads them.
+    `siteserver.py` reads them, or closes the connection. Because of such servers the proxy opens a new connection to the site after each request with a body, so a login that is tied to the connection,
+    such as NTLM, begins again.
 
 ## 14. Review outcome
 
@@ -556,7 +559,7 @@ The package is `src/eval_sandbox/`; the code below is relative to it, except `in
 | | Code | `tests/unit/` | `tests/vm/` | `tests/e2e/` |
 |---|---|---|---|---|
 | R1 | `install.sh`, `provision.py`, `update.py` | `test_packaging`, `test_provision`, `test_apply` | `installer` | |
-| R2 | `provision.py`, `harness.py`, `supervisor.py` (agent unit) | `test_provision`, `test_harness`, `test_supervisor` | `installer` | `test_probes`, `test_failures` |
+| R2 | `provision.py`, `harness.py`, `supervisor.py` (agent unit) | `test_provision`, `test_harness`, `test_supervisor` | `installer` | `test_probes`, `test_failures`, `test_attacks` |
 | R3 | `config.py`, `render.py`, `templates/nftables.nft`, `firewall.py`, `sshguard.py`, `gateway/policy.py` | `test_config`, `test_render`, `test_firewall`, `test_sshguard`, `llm/test_policy`, `llm/test_server` | `installer`, `sshguard` | `test_probes`, `test_network` |
 | R4 | `dns.py`, `proxy/`, `proxmox/` | `test_dns`, `test_proxy_live`, `test_siteserver` | `installer` | `test_network`, `test_host` |
 | R5 | `config.py`, `render.py` (`site_targets`), `proxy/addon.py` | `test_config`, `test_render`, `test_proxy_live` | | `test_probes`, `test_network` |
@@ -564,7 +567,7 @@ The package is `src/eval_sandbox/`; the code below is relative to it, except `in
 | R6b | `gateway/`, `sessions.py` | in `llm/`: `test_server`, `test_stream`, `test_bodies`, `test_claims`, `test_sessions`, `test_integration` | | `test_llm_runs` |
 | R7 | `dns.py` | `test_dns` | | `test_probes`, `test_network` |
 | R8 | `hostlog/`: `rules`, `records`, `converter`, `proctree`, `shellinput`, `inputlines` | in `hostlog/`: `test_` and the same names, `test_service` | `installer` | `test_probes`, `test_host`, `test_llm_runs`, `test_attacks` |
-| R9 | `hostlog/`: `dirindex`, `converter` | `hostlog/test_dirindex`, `hostlog/test_converter` | | `test_probes`, `test_host`, `test_churn` |
+| R9 | `hostlog/`: `dirindex`, `converter` | `hostlog/test_dirindex`, `hostlog/test_converter` | | `test_probes`, `test_host`, `test_churn`, `test_attacks` |
 | R10 | `events.py`, `portowner.py`, `hostlog/kmsg.py`, `toolmatch.py`, `timeline.py`, `supervisor.py`, `rundir.py` | `test_events`, `test_portowner`, `hostlog/test_kmsg`, `llm/test_toolmatch`, `test_timeline`, `test_supervisor`, `test_rundir` | | `test_network`, `test_llm_runs`, `test_failures` |
 | R11 | `proxy/registries.py`, `proxy/addon.py`, `hostlog/packages.py` | `test_registries`, `test_proxy_live`, `hostlog/test_packages` | | `test_network` (run `registry`), `test_host` (run `packages`), `test_churn` |
 

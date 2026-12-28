@@ -133,3 +133,34 @@ Simplifications that the reviewer proposes, all for after the delivery, because 
 - **Steps in `sessions` and `toolmatch`:** a limit of processor time for each phase instead of about 40 estimated costs. The same run could then be cut at different places.
 - **The estimate behind `log_behind`:** a fixed limit in bytes, about 45 lines less. It would not adapt to the speed of the VM.
 - **Blank lines as one event:** about 12 lines and a field, because other cheap input costs as much, and the general limits cover all of it.
+
+## Security review of main (2026-12-28)
+
+Commit 5a8adbf: eleven reviewers, one for each part of the product, and a separate one for each finding, who tried to refute it. No direct way out of the sandbox was found, and the gateway, the DNS responder, the firewall,
+the registry rules, the installer and the scripts for Proxmox held. Findings 1, 2 and 3 were shown on the VM with the code before the fixes, finding 4 with the real proxy and `siteserver.py` on the development machine,
+finding 5 with unit tests:
+
+| # | Severity | Finding | Decision |
+|---|---|---|---|
+| 1 | medium | A setup script, which has internet, can read the kept homes of earlier runs if the agent has opened its home, and `update` runs every script again | fixed: the setup unit cannot see our directories, and only root can enter the top of the agent volume |
+| 2 | medium | Shared memory, semaphores and message queues that a program gives to another user survive `RemoveIPC=yes`, for the next run and for setup scripts | fixed: both units have an IPC namespace of their own |
+| 3 | medium | An `open` that the program lets fail after the kernel has created the file (Landlock) leaves a file without a record, in a `complete` run | fixed: `open*` and `creat` are recorded also when they fail, and count if a file came into being |
+| 4 | medium | A lone CR in a header hides a length or a host from the proxy but not from the site: the log shows the answer to a hidden request under another one | fixed: such requests are refused |
+| 5 | medium | Names of files that a setup script made reach the owner's terminal with their control characters | fixed: escaped |
+
+Each fix then had an adversarial reviewer of its own, and so had the corrections. What they added:
+
+| Fix | Finding | Decision |
+|---|---|---|
+| 1, 2 | **The kernel's cache of files** can carry kilobytes to the next run or to a setup script: which pages of a large file under `/usr` are in memory. Shown on the VM | fixed: the cache is emptied before each run and each setup script, which takes 0.4 s |
+| 1 | Homes that are there already would have kept their old barrier | fixed: the barrier is the top of the volume, and `apply` sets it |
+| 2 | Times of device nodes and counters of the kernel carry a few dozen bytes | described (`design.md`, section 13) |
+| 2 | systemd goes on without the namespace if it cannot make one | `verify` notices it for the agent unit, the installer's test on the VM for the setup unit |
+| 4 | Two `Expect` headers, `head` in small letters and HTTP/2.0 in the request line lead to the same false log | fixed: refused, and an interim answer ends the connection |
+| 4 | So does every site whose server does not read the bodies of requests. Tried with 13 kinds of server | fixed: no second request on a connection to a site after one with a body. That the site carries out the hidden request is described |
+| 5 | **A message of the highest priority to the journal** reaches every terminal unescaped. Shown on the VM | fixed: the setup unit cannot reach the journal, so `logger` fails there |
+| 1 | Claimed: files in `/dev/shm` whose names begin with a dot, or thousands of long names, survive the cleaning | refuted on the VM: systemd removes them all |
+| 2 | Claimed: a socket that the kernel still serves after its program has ended keeps pages in the cache | refuted on the VM: the kernel refuses the necessary socket filter |
+
+Noticed and left as they are, because they falsify nothing: `detect.py` takes `GET`, a vertical tab and a path for raw TCP, which Python's server would answer; the bytes are in the log. The transcripts of
+`sessions --out` hold the text of the agent and the model as it is, and the manual says how to show them.

@@ -153,8 +153,12 @@ with these decisions:
 - **Directories created with a trailing slash** have no name in the audit log. The index asks an injected `find_name(parent_path, key)`, which the service (T7) implements by listing
   the directory on the host, and every name found is saved in the run directory so that `rebuild` can use it.
 
-- **Harness setup** runs through `/bin/sh -c 'trap "exit 143" ...; "$0"; exit $?'` instead of `/usr/bin/env` (plan 1 section 4.6): systemd counts a script ended by SIGTERM as a success, so a
+- **Harness setup** runs through `/bin/sh -c 'trap "exit 143" ...; "$0"; exit $?'` (plan 1 section 4.6): systemd counts a script ended by SIGTERM as a success, so a
   setup that was cut off would have been installed. `ensure_volumes` takes `(cfg, facts)`.
+- **Nothing of a run may be left for a later run or for a setup script**, which has internet: both units have their own IPC namespace, `system.forget_files()` empties the kernel's cache of files before each of
+  them starts, the top of the agent volume is 0700, and the setup unit can see neither our directories nor the journal. What remains is in `design.md`, section 13, item 31.
+- **Text that an untrusted party chose** reaches the owner's terminal, and the logs of `apply` and `update`, only through `system.one_line`, `supervisor.printable`, `sessions._line`, `harness._Printable` or `repr`.
+- **The audit rules** ask for `creat` and `open*` also when they fail, because the file may have come into being. The converter makes a `file.create` of a failed call exactly if a `CREATE` record has an inode.
 - **Tool matching**, as built, is stricter than plan 3 section 4.6; the docstrings of `toolmatch.py` describe the rules.
   Every hit shows `exe`. A match that rests on a shell is `single` only if `exe` is a known shell outside the directories that the agent can write to; a shell that an agent brings in its home
   gives `ambiguous`, because the log cannot show that it is one.
@@ -164,6 +168,8 @@ with these decisions:
   request lines than the four rules name go to the HTTP layer. HTTP/2 without TLS stays raw TCP. Error pages show the agent neither a backend address nor mitmproxy.
   All changes to mitmproxy's engine are in `proxy/engine.py`; its test fails if an upgrade moves what they replace. Each proxy keeps at most 1,024 connections and 640 MB of unfinished data, a request or
   an answer at most 1,000 headers. The class `Budget` in `budget.py` counts for the gateway too.
+- **A site must read the same requests as the log shows.** A head that servers could read in another way is refused (`ambiguous_head`), except an absolute URL with another `Host` header, of which the log has both; an interim answer ends the connection; and a connection to a site is not
+  used again after a request with a body (`2-network.md`, section 6.4).
 - **At most 100 threads in one process on the development machine**, in tests and in experiments. On 2026-12-27 a script with 1,500 threads crashed the kernel of macOS. Open many
   connections from one thread; larger loads run only on the VM.
 - **Tests never contact public addresses.** Use the documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) or loopback. Where an address must count as public, the test

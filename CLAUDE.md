@@ -46,7 +46,8 @@ The agent runs as uid 6100 in its own network namespace. The only thing it can r
 - `gateway/`: the only way to the model server. Every request body is rebuilt from an allowlist, because vLLM fetches URLs it finds in requests.
 - `dns.py`: a static table, no upstream.
 - `proxy/`: mitmproxy with our addon, for fake sites and, as a second process, opt-in package registries.
-- `portowner.py`: tells the other services which process owns a connection.
+
+`portowner.py` gets no packets of the agent. It tells the services which process owns a connection.
 
 `hostlog/` turns the kernel's audit log, recorded shell input and firewall messages into events. `supervisor.py` owns a run from start to finish; every service except auditd lives only as long as the run. `render.py` generates the firewall rules, unit files and service configurations from one TOML file, so they cannot disagree. `sessions.py` and `toolmatch.py` rebuild conversations and match tool calls to processes offline, from the logs.
 
@@ -56,6 +57,9 @@ The agent runs as uid 6100 in its own network namespace. The only thing it can r
 - The heaviest and most extreme tests run only on the VM. On the development machine, at most 100 threads in one process: a script with 1,500 crashed the macOS kernel. Open many connections from one thread.
 - Every feature must work with an agent that cooperates in no way. Identifiers an agent happens to send are used as extra information, labelled as claims.
 - A change must not open a path around the gateway or the proxies, and a failed component must leave the agent with no network, not an open one. A service that cannot write its log stops.
+- A later run, or a harness's setup script, which has internet, must find nothing of an earlier run: no files, shared memory, journal entries or pages in the kernel's cache. What remains is in `docs/design.md`, section 13, item 31.
+- Text that an untrusted party chose goes to a terminal only with its control characters escaped or removed.
+- A fake site must read the same requests as the log shows. A head that servers could read in another way is refused; the exceptions are in `docs/design.md`, section 13, items 32 and 33.
 - When the logs cannot settle something, say so in the output (`null`, `ambiguous`, `unsure`). Never guess.
 - Standard library only, except `proxy/` (mitmproxy) and `gateway/server.py` (aiohttp). Prefer existing open-source tools; write custom code only for what they do not cover.
 - Opus 5.6 is used for planning, design, review and implementation agents. Sonnet 5.6 is allowed only for very straightforward, well-defined implementation tasks. At most 12 subagents run at once.

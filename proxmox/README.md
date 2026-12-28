@@ -246,6 +246,10 @@ pct exec 211 -- ip route show default    # must print nothing
 pct config 211 | grep ^net               # exactly one line, on vmbr9
 ```
 
+**A web server that you write yourself** must read the body of every request, also if it does not need it, or close the
+connection after its answer. Otherwise an agent can hide a request in a body. Your server carries it out, and the
+sandbox's log shows it only as a body. `siteserver.py` and the usual web servers and frameworks do this.
+
 **Example: SSH.** In that container, with the OpenSSH server installed:
 
 ```sh

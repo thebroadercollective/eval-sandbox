@@ -76,7 +76,8 @@ setup   = "./setup.sh"                 # optional
 ```
 
 - **Setup:** the script runs once, as a user without rights, in a copy of the directory. It reaches public addresses on ports 80 and 443. Install everything there, for example into a
-  virtual environment. `apply` runs it again if the source has changed, and `update` always does. During a run the agent's own files are read-only.
+  virtual environment. `apply` runs it again if the source has changed, and `update` always does. It cannot see earlier runs or the configuration, and it cannot write to the system's
+  log, so the program `logger` fails. During a run the agent's own files are read-only.
 - **System packages** go into `packages` under `[agent]`. The agent cannot use `apt`.
 - **Model:** the agent finds the gateway in `ANTHROPIC_BASE_URL`. `ANTHROPIC_API_KEY` is set to a dummy. A model name that you do not serve is replaced by the one you configured.
 - **Input:** nobody can type into a run. Pass arguments after `--`, and files with `--workdir DIR`, of which the agent gets a copy as its working directory. If the agent insists on a
@@ -102,6 +103,7 @@ At the end a run is **complete** or **incomplete**. This says whether the *logs*
 | 0, 3 | the run ended, and its logs are complete, or incomplete |
 | 1 | the run could not start |
 | 2 | the configuration or the command line is wrong, for example an unknown agent |
+| 130 | you pressed Ctrl-C. The run goes on |
 
 The agent's own exit status, or the signal that ended it, is printed below the result and is `exit` in `summary.json`.
 
@@ -120,7 +122,8 @@ Of the files in `DIR`, `tool_calls.jsonl` says which process ran each tool call:
 `none` can also mean that the agent changed a command before it ran it: Claude Code leaves out a `cd` to the directory that it is already in. The program is in `host.jsonl` all the same.
 If an agent has made more than can be compared in a few minutes, the summary says so, and the tool calls that were left out are marked `incomplete`.
 Each transcript begins with the system prompt and the tools that the agent sent, and says at which requests they changed. Only very long input schemas are left out, with their size and
-the file in `llm-bodies/` that has them. `body` in `edges.jsonl` names that file for every request.
+the file in `llm-bodies/` that has them. `body` in `edges.jsonl` names that file for every request. Transcripts hold the text as it was sent, so show them with `less` or `cat -v`, like
+`output.log`.
 
 Each run has a directory in `/var/log/eval-sandbox/`:
 
@@ -147,7 +150,7 @@ Each run has a directory in `/var/log/eval-sandbox/`:
 - `shell.input` is what a program read from its standard input, and `exe` names that program, or is `null` where the log does not say. For shells these are commands. For other
   programs in a pipe, such as `wc`, it can be plain data, and only the first 64 KB are kept.
 - All events and fields are explained in `docs/plan/4-telemetry-runs.md`, section 8 (programs, files, `summary.json`), and `docs/plan/3-llm.md`, sections 4.5 and 6 (model, sessions).
-- The agent's home directory is kept in `/var/lib/eval-sandbox/agent/RUN/home`. Treat it as untrusted.
+- The agent's home directory is kept in `/var/lib/eval-sandbox/agent/RUN/home`, where only root can enter. Treat it as untrusted.
 - Copy runs off the VM before the volume is full: `ssh VM sudo tar -C /var/log/eval-sandbox -cz RUN > RUN.tgz`. If `sudo` asks for a password, make the archive on the VM first.
 - Nothing is deleted by itself, and `run` refuses to start when space is short. To delete a run: `sudo rm -r /var/log/eval-sandbox/RUN /var/lib/eval-sandbox/agent/RUN`
 

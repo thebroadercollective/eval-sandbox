@@ -1,7 +1,7 @@
 # Plan 1: installer and configuration
 
 **Implemented**, and run on the VM (`spike-results.md`). Still the reference for the ruleset and its reasons (1), configuration rules and messages (3.4), and what happens after an interruption (4).
-Overtaken by the code: the units of hostlog, shellinput and supervisor (2.3), the trial script and which logins count (4.4, see `sshguard.py`), the setup command (4.6, see `harness.py`), the tasks (5). The rulings in `contracts.md` win.
+Overtaken by the code: the units of hostlog, shellinput and supervisor (2.3), the trial script and which logins count (4.4, see `sshguard.py`), the tasks (5). The rulings in `contracts.md` win.
 
 Covers `install.sh`, the shared base modules, configuration, rendering, the complete firewall, all unit templates, users, volumes, CA, hardening,
 the online window, the SSH safety check, harness installation, `apply`, `update`, and the dependency lock. Requirements: R1, R2, and the
@@ -610,6 +610,8 @@ def processes_of(*uids: int) -> list[int]
 def kill_uid(uid: int) -> list[str]       # SIGKILL until none is left, at most 5 s; returns "pid comm" of each
 def read_untrusted(path, max_bytes: int) -> bytes   # O_NOFOLLOW|O_NONBLOCK, fstat must say regular file, cap; else UntrustedFileError
 def copy_tree(src, dst, *, uid: int = 0, gid: int = 0) -> CopyReport
+def forget_files() -> None                # writes back, then empties the kernel's cache of files and names
+def one_line(text: str) -> str            # everything that a terminal acts on, or that hides or reorders text, is escaped
 ```
 
 - `run` never uses a shell. `stdin` is `/dev/null` unless `input` is given. With `log`, output is streamed to that file and the terminal, and the returned
@@ -860,7 +862,7 @@ def cli.main(argv=None) -> int                      # entry point eval_sandbox.c
 | each generated file has its applied hash | `<path> was changed by hand: run "eval-sandbox apply"` |
 | `live_hash() == file_hash(...)`, neither `None` | `the active firewall is not the generated one: run "eval-sandbox apply"` |
 | `window_open()` is false | `an online window is open` |
-| the three sysctls in `/proc/sys` | `<name> is <value>, expected <value>` |
+| each setting of `sysctl.conf`, read from `/proc/sys` | `<name> is <value>, expected <value>` |
 | both volumes are mount points | `<path> is not mounted` |
 | each harness has a matching stamp and tree | `harness "<n>" is not installed: run "eval-sandbox apply"` |
 
@@ -1070,7 +1072,7 @@ setuid bits and open files would have to be cleaned up in place. Instead the bui
 3. Delete `STATE/build/<name>`; `copy_tree(source, STATE/build/<name>, uid=6105, gid=6105)`; create `/opt/harness/<name>` if missing. Then run, with the
    output in `system/setup-<name>-<time>.log`:
    ```
-   systemd-run --unit=eval-setup-<name> --wait --collect --pipe --quiet
+   systemd-run --unit=eval-setup-<name> --wait --collect --pipe --quiet --expand-environment=no
      -p User=eval-build -p Group=eval-build -p WorkingDirectory=/opt/harness/<name>
      -p BindPaths=/var/lib/eval-sandbox/build/<name>:/opt/harness/<name>
      -p ProtectSystem=strict -p ReadWritePaths=/opt/harness/<name> -p ProtectHome=yes
@@ -1110,7 +1112,7 @@ Interrupted anywhere before 7: no stamp, so the whole installation is repeated.
 | Node | unpack the official Node archive to `node/`, then `PATH="$PWD/node/bin:$PATH" npm install -g --prefix "$PWD" PACKAGE` | `command = ["./bin/PROGRAM"]`, `env = { PATH = "/opt/harness/NAME/node/bin:/usr/local/bin:/usr/bin:/bin" }` |
 | Binary | `curl -fsSLo agent URL`, check its SHA-256, `chmod +x agent` | `command = ["./agent"]` |
 
-- System packages belong in `[agent].packages`. A setup script has no root, and reaches only public IPv4 addresses on ports 80 and 443.
+- System packages belong in `[agent].packages`. A setup script has no root, reaches only public IPv4 addresses on ports 80 and 443, and cannot write to the journal.
 - A harness without a setup script is copied as it is. A virtual environment made elsewhere will not work; let a setup script create it.
 - The tree is read-only during a run, so an agent cannot update itself.
 - The agent's home is new for every run and does not contain what the setup script left in its own. An agent that needs a settings file there gets a
@@ -1192,13 +1194,13 @@ no answer fails the test. A `root` fixture redirects the path constants to a tem
 | Area | Cases |
 |---|---|
 | Events | exact line for fixed input; `seq`; 8 threads × 1,000 events give 8,000 valid lines; valid and invalid UTF-8 bytes; a lone surrogate is written and does not raise; a closed descriptor raises, and so does the next call; `format_ts` for 0 and for a value that rounds up to a full second |
-| System | `write_file` with unchanged and changed content and mode; `copy_tree` with symlink, broken symlink, FIFO, socket, setuid and world-writable file, and unchanged modification times; `read_untrusted` with symlink, FIFO, directory, too large; `notify_ready` against a real datagram socket; `run` timeout and error text |
+| System | `write_file` with unchanged and changed content and mode; `copy_tree` with symlink, broken symlink, FIFO, socket, setuid and world-writable file, and unchanged modification times; `read_untrusted` with symlink, FIFO, directory, too large; `notify_ready` against a real datagram socket; `run` timeout and error text; names of skipped files with control characters; files are written back before the cache is emptied |
 | Config | each row of 3.4; the example file equals the expected objects; defaults; `./` in `command` becomes the installed path and other elements stay unchanged; `ANTHROPIC_BASE_URL` and `PATH` accepted in `env`, each reserved name refused |
 | nftables | goldens: example; full (two sites, one with `appears_as`, both registries, NTP, IPv6 in `ssh_from`, a public LLM address); no sites. Structure: braces balance; each set, chain and counter used is defined, and each defined one is used; no empty `elements`; every prefix ends in a space; in `output` the 6100 rule is first and the 6101-6104 rule comes before `oifname "lo"`; `tcp reset` does not occur in `output` |
 | Rendering | missing and unused placeholder; modes and groups as in 2.1; registry files absent by default; hash round trip, and a changed byte gives `None`; every unit has `Restart=no` or is a oneshot; the netns unit has none of the options plan 2 forbids, and the shellinput unit none of those in 2.3; set elements equal the `targets` in the JSON files |
 | SSH guard | `parse_logins` with journal lines for key and password logins, IPv6, failed logins; a remembered address and port does not count, nor does a wrong user; each interruption; the timer is armed before `nft -f` |
-| Provisioning | each function with a clean, a complete and a half-done fake system; uid conflict; growing a volume |
-| Harness | fingerprint changes with content, execute bit, link target and `setup`, not with modification time; the exact `systemd-run` command; a missing or non-executable `command[0]` leaves the old tree and no stamp; prune |
+| Provisioning | each function with a clean, a complete and a half-done fake system; uid conflict; growing a volume; the top of the agent volume becomes 0700, also if it was 0711 |
+| Harness | fingerprint changes with content, execute bit, link target and `setup`, not with modification time; the exact `systemd-run` command; a missing or non-executable `command[0]` leaves the old tree and no stamp; prune; names with control characters, in the output and in error messages |
 | Apply, update | order; window opened only when needed and always closed, also after an exception; stale files deleted; `live_problems` one by one |
 | Packaging | versions in `requirements.lock` equal those in `pyproject.toml`; every entry has a hash; the window mark, table name, paths and package list in `install.sh` equal `constants.py`; no `autoremove` anywhere |
 
@@ -1218,7 +1220,8 @@ Driven from macOS over SSH, because 3 to 5 need a second connection. Starts from
 10. Window closed: as root, `curl` and `apt-get update` fail at once. Open: both work; as `eval-build`, a LAN address on port 80 is refused. A long download
     is cut within a second when the window is closed, and when it times out.
 11. Killing `apply` during a harness setup: the window times out; the next `apply` stops the setup unit and finishes.
-12. A setup script that leaves a background process, a socket with mode 0777 and a FIFO: none is left afterwards. Then four real installations, each started
+12. A setup script that leaves a background process, shared memory, a socket with mode 0777 and a FIFO: none is left afterwards. It can neither see our
+    directories nor write to the journal. Then four real installations, each started
     afterwards as `agent` from `/opt/harness/<name>`: a Python virtual environment with a console script; the official Node archive with a global npm
     package; a downloaded static binary; and `uv tool install` with a Python that uv downloads into `$HOME`, which is the case with the most absolute
     paths.
