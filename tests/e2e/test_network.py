@@ -1981,6 +1981,17 @@ def test_the_recorder_in_its_unit_sees_what_a_shell_reads(shared: Sandbox) -> No
 # --- whose connection it is -------------------------------------------------------------------------------------------
 
 
+def port_was_taken(run: Run, sport: int, event: Mapping) -> bool:
+    """Whether another connection had this source port so shortly before that the kernel still knows it.
+
+    All sites are redirected to the same address of the proxy, so the kernel then gives the new one another port. How
+    long it remembers a connection that has ended: net.netfilter.nf_conntrack_tcp_timeout_time_wait, 120 seconds.
+    """
+    now, taken = assertions.epoch(event["ts"]), f"tcp:{AGENT_IP}:{sport}>"
+    closed = [other for other in run.events("net", "conn.close", empty=True) if other["conn"].startswith(taken)]
+    return any(0 <= now - assertions.epoch(other["ts"]) < 125 for other in closed)
+
+
 def owner_problems(run: Run, lines: Sequence[Mapping]) -> list[str]:
     """Each request is logged under exactly the processes that had its socket. `lines` are the output of OWNERS."""
     cases = {line["case"]: line for line in lines}
@@ -2005,7 +2016,8 @@ def owner_problems(run: Run, lines: Sequence[Mapping]) -> list[str]:
         for event in events[case]:
             if named(event) != line["pids"]:
                 problems.append(f"{case}: {event['event']} names {named(event)}, the socket was that of {line['pids']}")
-            if not event["conn"].startswith(start):
+            replaced = f">{line['to']}#" in event["conn"] and port_was_taken(run, line["sport"], event)
+            if not event["conn"].startswith(start) and not replaced:
                 problems.append(f"{case}: {event['event']} has the connection {event['conn']}, expected {start}")
     pair = [(cases[case], events[case]) for case in ("one-port-a", "one-port-b")]
     return problems + _one_port(run, pair)

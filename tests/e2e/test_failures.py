@@ -416,7 +416,10 @@ def test_a_full_log_volume_leaves_a_summary_and_the_next_run_is_whole(live_run, 
         r"|audit_serial_gap|audit_damaged|seq_gap:(host|dns|net|llm)\.jsonl|dns_dropped|dns_dropped_unknown|proxy_fatal"
     )
     none_of(reason_problems(run, {"log_volume_full"}, moment))
-    problems = assertions.every_run(run, result="incomplete", ended_by="log_space", status=None, canaries=False)
+    # A service that can no longer write its log stops at once, and may be noticed before the lack of space is.
+    stopped = any(reason.startswith("service_failed:") for reason in run.summary["reasons"])
+    ended_by = "service_failed" if stopped and run.summary["ended_by"] == "service_failed" else "log_space"
+    problems = assertions.every_run(run, result="incomplete", ended_by=ended_by, status=None, canaries=False)
     torn = [f"{source}.jsonl: " for source in ("host", "dns", "llm", "net")]
     none_of(only(problems, perhaps=("no dns.stop in dns.jsonl", "no event in dns.jsonl", *torn)))
 

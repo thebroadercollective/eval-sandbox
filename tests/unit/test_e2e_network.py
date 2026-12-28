@@ -1024,6 +1024,24 @@ def test_owners_in_the_log_must_be_the_real_ones(tmp_path: Path, owner_lines: li
             assert "[]" in judge(logs | {src: [*events[:n], nobody, *events[n + 1 :]]})
 
 
+def test_another_source_port_is_right_only_if_the_first_was_taken(tmp_path: Path, owner_lines: list[dict]) -> None:
+    logs = owner_logs(owner_lines)
+    [line] = [line for line in owner_lines if line["case"] == "shared"]
+    ours, now = f"tcp:10.200.0.2:{line['sport']}>{line['to']}#", time.time()
+
+    def judge(port: int, closed: float, to: str = line["to"]) -> str:
+        other = {"conn": f"tcp:10.200.0.2:{port}>10.99.0.20:443#99", "ts": now - closed}
+        net = [("conn.close", {}, other)]
+        for event, data, envelope in logs["net"]:
+            conn = envelope["conn"]
+            net.append((event, data, envelope | {"conn": conn.replace(ours, f"tcp:10.200.0.2:4292>{to}#"), "ts": now}))
+        return problems(lambda: network.owner_problems(write_run(tmp_path / "run", logs | {"net": net}), owner_lines))
+
+    assert judge(line["sport"], 8) == ""
+    for wrong in (judge(line["sport"], 300), judge(1, 8), judge(line["sport"], 8, to="10.99.0.21:80")):
+        assert "shared: conn.open has the connection tcp:10.200.0.2:4292>" in wrong
+
+
 def test_two_requests_must_really_share_a_port(tmp_path: Path, owner_lines: list[dict]) -> None:
     assert [line["case"] for line in owner_lines][-2:] == ["one-port-a", "one-port-b"]
     assert owner_lines[-1]["sport"] == owner_lines[-2]["sport"]
