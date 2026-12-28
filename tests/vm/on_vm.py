@@ -408,7 +408,11 @@ def attempt(kind: str, target: tuple[str, int]) -> list:
 
 
 def remote_reach(login: str, public: str, resolver: str) -> dict:
-    """What becomes of connections from each user, all at the same time."""
+    """What becomes of connections from each user, all at the same time.
+
+    "left out" is how many refusals the kernel did not send meanwhile, because it limits them: net.ipv4.icmp_msgs_burst.
+    A program then learns that it is refused only from its next attempt, a second later.
+    """
     import pwd
 
     targets = {
@@ -419,6 +423,7 @@ def remote_reach(login: str, public: str, resolver: str) -> dict:
         "own-ssh": ("127.0.0.1", 22),
     }
     names = {"login": login, "nobody": "nobody", **{name: name for name in (*ONLINE, *SANDBOX_USERS)}}
+    before = refusals_left_out()
     children = {}
     for name, account in names.items():
         entry = pwd.getpwnam(account)
@@ -441,7 +446,12 @@ def remote_reach(login: str, public: str, resolver: str) -> dict:
         with open(read, "rb") as pipe:
             found[name] = json.loads(pipe.read())
         os.waitpid(pid, 0)
-    return found
+    return found | {"left out": refusals_left_out() - before}
+
+
+def refusals_left_out() -> int:
+    names, values = (line.split() for line in text_of("/proc/net/snmp").splitlines() if line.startswith("Icmp: "))
+    return int(values[names.index("OutRateLimitGlobal")])
 
 
 _APT = ("apt-get", "-o", "DPkg::Lock::Timeout=60", "-o", "Acquire::Retries=0", "-o", "Acquire::http::Timeout=10")

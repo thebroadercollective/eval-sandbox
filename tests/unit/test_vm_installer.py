@@ -189,7 +189,7 @@ def reach(online: set[str]) -> dict:
             "own-ssh": tried(user not in installer.SANDBOX_USERS),
         }
         for user in (*installer.ONLINE, *installer.SANDBOX_USERS, "login", "nobody")
-    }
+    } | {"left out": 0}
 
 
 def answers(downloads: bool) -> dict[str, dict]:
@@ -551,6 +551,16 @@ def test_damage_is_noticed_by_the_right_check(stage: str, where: str, value: obj
     target[last] = value
     noticed = [each.look.__name__ for each in installer.CHECKS if each.stage == stage and installer.judge(each, data)]
     assert sorted(noticed) == sorted(expected.split())
+
+
+def test_only_as_many_late_refusals_are_excused_as_the_kernel_has_left_out() -> None:
+    found = reach(set()) | {"left out": 1}
+    found["nobody"]["public"] = ["No route to host", 1.03]
+    assert list(installer.reach_problems(found, set())) == []
+    found["root"]["site"] = ["No route to host", 1.03]
+    assert len(list(installer.reach_problems(found, set()))) == 2
+    found["root"]["site"] = CONNECTED  # this is never excused
+    assert list(installer.reach_problems(found, set())) == ["root reached site"]
 
 
 def test_every_check_is_tested_with_damage() -> None:

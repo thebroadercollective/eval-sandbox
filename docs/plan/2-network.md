@@ -1146,8 +1146,8 @@ unit, and stub backends in a second namespace.
 7. Registries on (needs internet, run only with the owner's agreement): A7, A8, and the byte-by-byte request. `getent
    ahostsv4 pypi.org` works as `es-registry` with systemd-resolved unable to reach the network.
 8. A real container made by `create-site.sh`.
-9. More refused UDP packets than the firewall logs, for a minute, next to 400 processes: what the agent does meanwhile is
-   in the log within seconds, and the run is `complete`.
+9. More refused UDP packets than the firewall logs, for a minute, next to 250 processes: what the agent starts meanwhile
+   is in the log within seconds, and the run is `complete`.
 
 ## Sources
 

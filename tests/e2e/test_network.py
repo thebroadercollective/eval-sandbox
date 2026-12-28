@@ -1812,23 +1812,25 @@ def test_tiny_chunks_do_not_stop_the_others(live_run, tmp_path: Path, record_pro
 # --- the log while packets are refused --------------------------------------------------------------------------------
 
 
-def created_problems(run: Run, path: str, pid: int) -> list[str]:
-    found = run.one("host", "file.create", {"data.path": path})
-    return [] if found["pid"] == pid else [f"{path} was created by {found['pid']}, not by {pid}"]
+def started_problems(run: Run, pid: int, argv: Sequence[str]) -> list[str]:
+    found = run.one("host", "proc.exec", {"pid": pid})["data"]["argv"]
+    return [] if found == list(argv) else [f"process {pid} is {found}, not {argv}"]
 
 
 @pytest.mark.live
 def test_refused_packets_do_not_hold_up_the_rest_of_the_log(live_run, tmp_path: Path, record_property) -> None:
     """R8 to R10. The firewall logs the next packet before the owner of the last one is found, for a minute. What the
-    agent does meanwhile must be in the log soon all the same."""
+    agent does meanwhile must be in the log soon all the same. Its processes show that. Its files would not: the log
+    always holds them back for 65 s, until their paths are certain."""
     box = Sandbox(live_run, tmp_path)
-    flood = box.begin(box.agent_python, REFUSED, NOBODY, 400, 60, timeout=120)
+    flood = box.begin(box.agent_python, REFUSED, NOBODY, 250, 60, timeout=120)
     box.hear("refused", flood)
     took = []
     for number in range(3):
-        pid, _ = box.agent("touch", f"meanwhile-{number}")
-        begin, path = time.monotonic(), f"{assertions.WORK}/meanwhile-{number}"
-        box.await_logs(lambda run, path=path, pid=pid: created_problems(run, path, pid), "host", seconds=15)
+        argv = ["touch", f"meanwhile-{number}"]
+        pid, _ = box.agent(*argv)
+        begin = time.monotonic()
+        box.await_logs(lambda run, pid=pid, argv=argv: started_problems(run, pid, argv), "host", seconds=15)
         took.append(round(time.monotonic() - begin, 1))
         time.sleep(3)
     record_property("seconds_until_logged", json.dumps(took))

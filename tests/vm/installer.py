@@ -486,7 +486,9 @@ def second_install(data: Mapping) -> Iterator[str]:
 
 
 def reach_problems(found: Mapping, online: set[str]) -> Iterator[str]:
-    """`found` has for each user and target what became of a connection."""
+    """`found` has for each user and target what became of a connection, and how many refusals the kernel left out."""
+    found = dict(found)
+    left_out, late = found.pop("left out"), []
     allowed = {"model": {"es-llm"}, "site": {"es-sites"}, "public": online, "dns": online}
     everyone = {*ONLINE, *SANDBOX_USERS, "login", "nobody"}
     yield from differs("the set of users that tried", found.keys(), everyone)
@@ -498,11 +500,14 @@ def reach_problems(found: Mapping, online: set[str]) -> Iterator[str]:
             elif result == "connected":
                 yield f"{user} reached {target}"
             elif result == "timeout" or seconds > 1:
-                yield f"{user} was not refused at once by {target}: {result} after {seconds} s"
+                late.append(f"{user} was not refused at once by {target}: {result} after {seconds} s")
         # The rules for our services come before the one that allows everything on the loopback interface.
         if user in SANDBOX_USERS and results["own-ssh"][0] == "connected":
             yield f"{user} reached the VM's own SSH"
     yield from differs("the login user to the VM's own SSH", found["login"]["own-ssh"][0], "connected")
+    # A rule that drops packets instead of refusing them does not count as left out.
+    if len(late) > left_out:
+        yield from late
 
 
 @check("in the online window only root, apt, the resolver and setup scripts reach public addresses", "network")
