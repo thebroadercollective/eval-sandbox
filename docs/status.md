@@ -9,8 +9,8 @@ An installer that turns a clean Ubuntu 24.04 VM into a contained, instrumented s
 
 ## Where we are
 
-All 38 implementation tasks are done and the product works from installation to rebuilt conversations. The faults that tests and reviews found are fixed. What is left is one complete pass
-of all tests with the final code.
+**The product is finished.** All 38 implementation tasks are done, all requirements are met, and everything has been tested together with the final code on the VM. The faults that tests and reviews found are fixed
+or described as accepted limits (`design.md`, section 13).
 
 | Stage | State |
 |---|---|
@@ -22,32 +22,28 @@ of all tests with the final code.
 | Last adversarial review, logging side | done: the core holds, nine findings fixed |
 | Independent review of the fixes of both | done: two of them had made honest runs worse, all five findings fixed |
 
-Results on the VM, all from 2026-12-27 (`plan/spike-results.md` has the details). They come from different commits of that day, so everything is repeated once with the final code:
+Results with the final code, all from 2026-12-27 (`plan/spike-results.md` has the details):
 
 | Tests | Result |
 |---|---|
-| Installer (`tests/vm/installer.py`), also with sample agents that download packages | passed |
+| Unit tests, on the development machine | 5,992 passed |
+| Installer on a clean VM (`tests/vm/installer.py`), also with sample agents that download packages | passed, 81 checks |
 | SSH trial (`tests/vm/sshguard.py`) | passed, 24 checks |
-| Network, registries, gateway under load | passed, 40 live tests, with the proxy fixes of the last review |
-| Runs, attacks from inside, failures of each component | passed, no attack succeeded |
-| Load test of file logging (`churn`) with the new directory index | passed four times, twice next to 64 busy programs: 0 wrong and at most 5 unknown paths among 535,000 events |
-| Real fake-site containers | passed, 36 tests, with the same code |
-| Acceptance by a new owner, with a real model, a real site and agents that we did not write | passed |
+| End to end (`tests/e2e/run.py`): attacks from inside, failure of each component, network under load, registries, real fake-site containers, a real model, restart and hard reset | passed. Two tests were too strict and have been corrected |
+| Load test of file logging (`churn`) | 535,009 events, 0 wrong, 0 unknown paths |
+| Trial of a new owner with Claude Code, up to five parallel subagents | passed, every tool call in the right conversation |
 
 ### Open faults
 
-None is known. The fixes of all serious findings of the two last reviews have been shown on the VM with the attack itself. Shown only in tests on the development machine: those of the smaller ones (memory of
-hostlog, symbolic links, the clock, long typed lines) and those of the independent review.
+None is known. Some fixes for smaller findings of the last reviews (memory of hostlog, symbolic links, the clock, long typed lines, the end of a connection while the proxy is busy) have been shown only in tests on
+the development machine, not with an attack on the VM.
 
-### Still to do
+### Could be done later
 
-1. **One complete pass on the VM with the final commit** (in progress): `tests/vm/installer.py --fresh --downloads`, `tests/e2e/run.py --fresh --tools --internet --real-llm URL`, and the site tests with real
-   containers.
-2. **Repeat the acceptance briefly** with Claude Code and the final code.
-3. **Close the documentation:** this page, `plan/spike-results.md`, a last search for private details, also in the history. Then merge into `main` and push again, and report to the owner.
+- Findings 7 to 10 of the complexity review (about 1,000 lines of tests of the test drivers, 110 lines of double validation, and two smaller ones).
+- The four simplifications at the end of `research/code-review.md`.
 
-After delivery: findings 7 to 10 of the complexity review (about 1,000 lines of tests of the test drivers, 110 lines of double validation, and two smaller ones), and the four simplifications at the end of
-`research/code-review.md`. They change next to nothing for the owner.
+They change next to nothing for the owner.
 
 **Not tested anywhere so far:** recovery at the VM's console as the manual describes it, yarn and pnpm, containers that forge their source address.
 

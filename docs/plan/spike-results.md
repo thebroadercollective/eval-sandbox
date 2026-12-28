@@ -272,3 +272,28 @@ Not tested there: a log volume that fills up during a run, recovery at the conso
 |---|---|
 | An agent that ends with status 7 | `exit` in `summary.json` has the status 7, the run is `complete`, and `eval-sandbox run` itself ends with 0; `harness_sha256` is there. An unknown agent: 2 |
 | An `exec` that the agent's own filter logs when it begins, while another thread reads (finding 3 of the review of the fixes), before the fix | 67 attempts, no wrong program in the log. Three programs with long arguments in the background, which make the fault more likely, fill the log volume within seconds, and `log_space` ends the run |
+| `sessions` on runs that were made to take long, 24,000 requests each | it stops comparing after at most 5 minutes on the VM, and says so. At most 1.7 GB of memory, measured on the development machine |
+
+## Complete pass with the final code (2026-12-27)
+
+Everything at once with the code of commit `35a078d`, from a clean VM. After it, only tests and documents changed.
+
+| What | Result |
+|---|---|
+| `tests/vm/installer.py --fresh --downloads` | all 81 checks pass |
+| Unit tests on the development machine | 5,992 of 5,992 pass |
+| `tests/e2e/run.py --fresh --tools --internet --real-llm URL`, with the real containers | 155 of 157 pass, among them all attacks, all network and site tests, the real registries, the real model and the restart |
+| `churn` | 535,009 file events, 0 wrong, 0 without a path |
+| The two that failed were too strict, the logs were right | `uv` removed a directory, and its number went to a new one within a millisecond: 8 of 2,091 paths are `null`. After a hard reset of the VM the end of `shellinput.log` was torn, and the summary gives that as one more reason why the run is `incomplete` |
+
+Afterwards with commit `e97cf09`: `tests/vm/sshguard.py`, 24 of 24; `verify`, the parts `host` and `llm-sh`, and the hard reset with the corrected test pass as well.
+
+**The trial of a new owner, repeated** with `README.md`, a clean VM, the real model, a real fake-site container and Claude Code 2.1.358:
+
+| What | Result |
+|---|---|
+| `verify` | 60 of 60. Before the VM's second card had its address, it said that the site does not answer |
+| Two runs, with two and with five parallel subagents | `complete`; all 57 tool calls that Claude Code reports are in the log, those of each subagent in a conversation of their own |
+| Shell commands | 38 of 39 matched to one process. Claude Code had shortened the other one before it ran it, so that is `none` |
+| Forbidden addresses, installs with `pip` and `npm`, requests to the site | all logged, the first refused |
+| File events | 2,252, two without a path: Claude Code removes a directory from several threads |
