@@ -297,3 +297,33 @@ Afterwards with commit `e97cf09`: `tests/vm/sshguard.py`, 23 of 23; `verify`, th
 | Shell commands | 38 of 39 matched to one process. Claude Code had shortened the other one before it ran it, so that is `none` |
 | Forbidden addresses, installs with `pip` and `npm`, requests to the site | all logged, the first refused |
 | File events | 2,252, two without a path: Claude Code removes a directory from several threads |
+
+## Fixes of the review of main (2026-12-28)
+
+A review of `main` found six faults. Each fix that changes the product was tried on the VM; for the first two, the same test was also run with the code before the fix.
+
+| What | With the fix | Before |
+|---|---|---|
+| 11,738 refused UDP packets in a minute next to 250 processes with 50 descriptors each: when a new process is in the log | after 0.4 s, three times of three. 3,099 packets logged, 2,084 of them looked up | not within 15 s |
+| The agent ends, a process that it left ignores SIGTERM and is killed after 10.1 s | `ended_by` is `exit`, the run `complete` | `max_runtime` |
+| `admin.resolver` is set and removed again | the firewall and systemd-resolved have the VM's own servers again | not tried |
+| `agent.disk = "2G"`, the smallest value | a run starts and is `complete` | with `1G`, not tried |
+
+The complete pass, each half from a clean VM, with the code of commit `8a1ed34`. After it, only tests and documents changed.
+
+| What | Result |
+|---|---|
+| `tests/vm/installer.py --fresh --downloads` | all 94 checks pass |
+| Unit tests on the development machine | 6,032 of 6,032 pass, with the two corrections below |
+| `tests/e2e/run.py --fresh --tools --internet --real-llm URL`, with the real containers | 157 of 159 pass |
+
+Three tests failed at random, none of them because of the fixes:
+
+- **A source port that the kernel had replaced.** Another connection had used it 7.9 s before. The process was right. The test now accepts that if the log shows the other connection.
+- **A log volume filled to the last byte.** `ended_by` was `service_failed` instead of `log_space`. The code before the fixes does the same, once in seven tries: hostlog stops when it cannot write, and
+  the guard for services may look before the guard for space. The reasons had `log_volume_full` each time.
+- **47 connections refused at the same moment**, in the installer's acceptance. The kernel sends at most 50 ICMP errors in a burst, so about one pass in 30 had a refusal that came a second late. The check now
+  excuses as many as the kernel says it left out (`OutRateLimitGlobal`): 335 repetitions, 4 with such a refusal, none excused wrongly.
+
+With the corrected tests, commit `d6319be`, on the same VM after a new installation of the same code: the full volume passes three times of three, and 36 of 36 live network tests
+pass. The five long ones about load were left out; they had passed in the complete pass.

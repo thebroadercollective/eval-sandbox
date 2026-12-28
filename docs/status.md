@@ -1,6 +1,6 @@
 # Project status
 
-Last updated: 2026-12-27. Read this first when you pick up the project. Update it whenever a decision is made or an open point is settled.
+Last updated: 2026-12-28. Read this first when you pick up the project. Update it whenever a decision is made or an open point is settled.
 
 ## Goal
 
@@ -22,22 +22,26 @@ or described as accepted limits (`design.md`, section 13).
 | Last adversarial review, logging side | done: the core holds, nine findings fixed |
 | Independent review of the fixes of both | done: two of them had made honest runs worse, all five findings fixed |
 
-Results with the final code, all from 2026-12-27 (`plan/spike-results.md` has the details):
+Results with the final code, from 2026-12-28, and from 2026-12-27 where it says so (`plan/spike-results.md` has the details):
 
 | Tests | Result |
 |---|---|
-| Unit tests, on the development machine | 5,992 passed |
-| Installer on a clean VM (`tests/vm/installer.py`), also with sample agents that download packages | passed, 81 checks |
-| SSH trial (`tests/vm/sshguard.py`) | passed, 23 checks |
-| End to end (`tests/e2e/run.py`): attacks from inside, failure of each component, network under load, registries, real fake-site containers, a real model, restart and hard reset | passed. Two tests were too strict and have been corrected |
-| Load test of file logging (`churn`) | 535,009 events, 0 wrong, 0 unknown paths |
-| Trial of a new owner with Claude Code, up to five parallel subagents | passed, every tool call in the right conversation |
+| Unit tests, on the development machine | 6,032 passed |
+| Installer on a clean VM (`tests/vm/installer.py`), also with sample agents that download packages | passed, 94 checks |
+| SSH trial (`tests/vm/sshguard.py`) | passed, 23 checks (2026-12-27) |
+| End to end (`tests/e2e/run.py`): attacks from inside, failure of each component, network under load, registries, real fake-site containers, a real model, restart and hard reset | passed. Two tests that failed at random were too strict and have been corrected |
+| Load test of file logging (`churn`) | 535,009 events, 0 wrong, 0 unknown paths (2026-12-27); passed again |
+| Trial of a new owner with Claude Code, up to five parallel subagents | passed, every tool call in the right conversation (2026-12-27) |
 
 ### Open faults
 
 None is known. Some fixes for smaller findings of the last reviews (memory of hostlog, symbolic links, the clock, long typed lines, the end of a connection while the proxy is busy) have been shown only in tests on
-the development machine, not with an attack on the VM. The same is true of four later fixes: `ended_by` when an agent leaves a process that ignores SIGTERM, hostlog while many
-packets are refused, the VM's own DNS servers after `admin.resolver` has been removed, and `agent.disk`, which must now be at least 2G.
+the development machine, not with an attack on the VM.
+
+Known and harmless: if the log volume is filled to the last byte in an instant, `ended_by` can be `service_failed` instead of `log_space`, because a service may stop before the lack of space is noticed. The
+reasons have `log_volume_full` in both cases.
+
+**When a VM from before 2026-12-28 is updated:** `agent.disk` must be at least 2G. If `admin.resolver` was ever set, `facts.json` in the state directory holds that address as if it were the VM's own; correct it there.
 
 ### Could be done later
 
