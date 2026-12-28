@@ -7,6 +7,7 @@ not raise on anything a client or server can send. They read the raw bytes of a 
 import asyncio
 import itertools
 import logging
+import re
 import time
 import traceback
 from collections.abc import Callable
@@ -57,6 +58,7 @@ MAX_CONNECTIONS = 1024  # at a time. An idle one takes 0.2 MB with TLS. For the 
 # In a request or an answer. Tiny ones take 20 times their size in memory. Web servers allow about 100.
 MAX_HEADERS = 1000
 MAX_SEARCHES = 64  # at once. The port owner answers all that wait with one search
+_NOT_IN_A_HEAD = re.compile(rb"[\r\n\0]")  # inside of a line. RFC 9110, section 5.5
 
 
 @dataclass
@@ -296,6 +298,8 @@ class SandboxAddon:
         refused = exchange.decision.refused if exchange.decision else None
         if len(headers) > MAX_HEADERS:
             refused = "too_many_headers"
+        elif not self._registry and _is_ambiguous(request):  # a registry gets headers of ours, after `decide`
+            refused = "ambiguous_head"
         scheme = request.scheme or (b"https" if flow.client_conn.tls else b"http")
         host = request.authority or next((value for name, value in headers if name.lower() == b"host"), b"")
         data = {
@@ -317,7 +321,8 @@ class SandboxAddon:
         elif refused and _has_body(flow.request):
             flow.kill()  # with an answer instead, mitmproxy would first collect the body in memory
         elif refused:
-            status, text = (431, "") if refused == "too_many_headers" else (403, refused)
+            # A site could answer like this, too. Only the refusals of a registry give the reason.
+            status, text = {"too_many_headers": (431, ""), "ambiguous_head": (400, "")}.get(refused, (403, refused))
             flow.response = http.Response.make(status, b"" if request.method == b"HEAD" else text.encode())
         else:
             if exchange.decision:
@@ -359,6 +364,11 @@ class SandboxAddon:
             flow.kill()
         elif len(response.headers.fields) > MAX_HEADERS:
             self._finish(conn, exchange, f"more than {MAX_HEADERS} headers in the answer")
+            flow.kill()
+        elif 100 <= response.status_code < 200 and response.status_code != 101:
+            # mitmproxy takes it for the final one, and the final one for the answer to the next request. An agent can
+            # get it from ordinary servers with two `Expect` headers: mitmproxy answers only a single one itself.
+            self._finish(conn, exchange, f"interim answer {response.status_code}")
             flow.kill()
         elif not exchange.refused:
             flow.response.stream = _recorder(exchange, exchange.response)
@@ -613,6 +623,21 @@ def _recorder(exchange: Exchange, sink: BodySink) -> Callable[[bytes], bytes | l
         return [] if exchange.ended else sink.feed(chunk)
 
     return record
+
+
+def _is_ambiguous(request: http.RequestData) -> bool:
+    """Whether a site may read this in another way than mitmproxy, and so than the log. It could find a request in what
+    is a body to us, serve another host, or send a body that we do not expect. mitmproxy itself refuses names of headers
+    that are not tokens, and unclear lengths."""
+    texts = [request.method, request.authority, request.path, *(value for _, value in request.headers.fields)]
+    return (
+        # Some servers, such as Python's, end a header at a CR alone. mitmproxy joins folded headers with CR and LF.
+        any(map(_NOT_IN_A_HEAD.search, texts))
+        # mitmproxy expects no body after any spelling of HEAD, servers send one unless it is in capitals.
+        or (request.method != b"HEAD" and request.method.upper() == b"HEAD")
+        # mitmproxy makes HTTP/1.1 of HTTP/2.0 and drops the host of an absolute URL. Answers to HTTP/0.9 have no head.
+        or not request.http_version.startswith(b"HTTP/1.")
+    )
 
 
 def _has_body(request: http.Request) -> bool:

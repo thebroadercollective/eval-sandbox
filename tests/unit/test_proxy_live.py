@@ -10,6 +10,7 @@ import base64
 import contextlib
 import hashlib
 import http.client as http_client
+import http.server as http_server
 import inspect
 import json
 import os
@@ -23,6 +24,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -41,6 +43,7 @@ from eval_sandbox.portowner import Owner
 from eval_sandbox.proxy import __main__ as entry
 from eval_sandbox.proxy import addon, engine
 from eval_sandbox.proxy.config import ProxyConfig, Target
+from proxmox import siteserver
 
 DRIVER = """
 import asyncio, os, pathlib, sys, threading
@@ -87,6 +90,8 @@ DYING, SECURE_DYING = ("192.0.2.15", 80), ("192.0.2.15", 443)
 NOT_TLS, QUIET = ("192.0.2.17", 443), ("192.0.2.18", 443)
 FLOODING, HOLDING = ("192.0.2.19", 9999), ("192.0.2.20", 9999)
 CLOSING, RESETTING, TALKING = ("192.0.2.21", 25), ("192.0.2.22", 25), ("192.0.2.23", 9999)
+CARELESS = ("192.0.2.25", 80)  # does not read the bodies of requests
+REAL = ("192.0.2.24", 80)  # the server that the owner runs for fake sites
 INDEX, FILES, WRONG_CERT, SWITCHING = ((f"198.18.0.{n}", 443) for n in (1, 2, 3, 4))
 WHEEL = f"/packages/ab/cd/{'0' * 60}/six-1.17.0-py2.py3-none-any.whl"
 BIG = 20 * 1024 * 1024
@@ -552,6 +557,29 @@ def backends(upstream_ca) -> dict[tuple[str, int], Backend]:
     }
 
 
+@dataclass
+class RealSite:
+    port: int
+    seen: list[str]  # what it takes for requests
+
+
+@pytest.fixture(scope="module")
+def real_site(tmp_path_factory) -> Iterator[RealSite]:
+    """The content of each file is its own URL."""
+    root = tmp_path_factory.mktemp("real-site").resolve()
+    for name in ("a.example.com/harmless", "a.example.com/secret", "b.example.com/harmless"):
+        (root / name).parent.mkdir(exist_ok=True)
+        (root / name).write_text(f"http://{name}")
+    with pytest.MonkeyPatch.context() as patch:
+        server = siteserver.SiteServer(("127.0.0.1", 0), root, siteserver.load_all(root))
+        site = RealSite(server.server_address[1], [])
+        patch.setattr(siteserver, "log_line", lambda **line: site.seen.append("{method} {host}{path}".format(**line)))
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        yield site
+        server.shutdown()
+        server.server_close()
+
+
 class Failing(dict):
     """Proxies that fail in one way each, by the name of the way. Each starts when the test asks for it."""
 
@@ -586,8 +614,38 @@ def failing(tmp_path, ca, backends) -> Iterator[Failing]:
 
 
 @pytest.fixture(scope="module")
-def sites(tmp_path_factory, ca, backends) -> Iterator[Proxy]:
+def careless_site() -> Iterator[RealSite]:
+    """Python's own server, as one writes it in ten lines. It answers with the URL of what it takes for a request."""
+
+    class Handler(http_server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            url = f"http://{self.headers['Host']}{self.path}"
+            site.seen.append(url)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(url)))
+            self.end_headers()
+            self.wfile.write(url.encode())
+
+        do_POST = do_GET
+
+        def log_message(self, *_) -> None:
+            pass
+
+    server = http_server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    site = RealSite(server.server_address[1], [])
+    threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+    yield site
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture(scope="module")
+def sites(tmp_path_factory, ca, backends, real_site, careless_site) -> Iterator[Proxy]:
     targets = {key: ("127.0.0.1", backend.port, None) for key, backend in backends.items()}
+    targets[REAL] = ("127.0.0.1", real_site.port, None)
+    targets[CARELESS] = ("127.0.0.1", careless_site.port, None)
     targets[DOWN] = targets[SECURE_DOWN] = ("127.0.0.1", free_port(), None)
     proxy = Proxy(tmp_path_factory.mktemp("sites"), ca, "sites", targets)
     yield proxy
@@ -885,6 +943,142 @@ def received_by_backend(events: list[dict], backend: Backend) -> bytes:
     """What the backend got on the connections of these events. `conn.backend` proves there was one to look at."""
     assert "conn.backend" in names(events)
     return bytes(backend.peers[-1].received)
+
+
+# A site must read the same requests as the log shows
+
+GET = b"GET /%s HTTP/1.1\r\nHost: a.example.com\r\n\r\n"
+HARMLESS, SECRET = GET % b"harmless", GET % b"secret"
+SWALLOWING = SECRET[:-2] + b"Content-Length: %d\r\n\r\n" % len(HARMLESS)  # takes the next request for its body
+
+
+@pytest.mark.parametrize(
+    "sent,refused",
+    [
+        (SECRET + HARMLESS, [None, None]),
+        (b"GET /harmless HTTP/1.1\r\nX: a\rHost: b.example.com\r\nHost: a.example.com\r\n\r\n", ["ambiguous_head"]),
+        (b"GET http://a.example.com/harmless HTTP/2.0\r\nHost: b.example.com\r\n\r\n", ["ambiguous_head"]),
+        (
+            b"POST /harmless HTTP/1.1\r\nHost: a.example.com\r\nX: a\r\rb\r\nContent-Length: %d\r\n\r\n"
+            % len(SWALLOWING)
+            + SWALLOWING
+            + HARMLESS,
+            ["ambiguous_head"],
+        ),
+    ],
+    ids=["ordinary", "hidden host", "dropped host", "hidden length"],
+)
+def test_site_gets_the_requests_that_the_log_shows(sites, real_site, sent, refused):
+    """The server of proxmox/siteserver.py ends a header at a lone CR."""
+    real_site.seen.clear()
+    with sites.connect(REAL) as sock:
+        port = port_of(sock)
+        sock.sendall(sent)
+        until(lambda: names(sites.events(port, "http.end")).count("http.end") == len(refused))
+    events = sites.events(port)
+    requests = [e["data"] for e in events if e["event"] == "http.request"]
+    assert [request["refused"] for request in requests] == refused
+    passed = {request["flow"]: request for request in requests if request["refused"] is None}
+    assert real_site.seen == [f"{r['method']} {r['url'].removeprefix('http://')}" for r in passed.values()]
+    for end in (e["data"] for e in events if e["event"] == "http.end" and e["data"]["flow"] in passed):
+        assert end["response_body"] == stored(sites, passed[end["flow"]]["url"].encode())
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        b"GET /ambiguous HTTP/1.1\r\nX: a\rb",
+        b"GET /ambiguous HTTP/1.1\r\nX: a\0b",
+        b"GET /ambiguous HTTP/1.1\r\nX: a\r\n folded",
+        b"GET /ambiguous HTTP/1.1\nX: a\n\tContent-Length: 5",
+        b"GET /ambiguous HTTP/1.1\r\nX: a\r\n ",  # a line that looks empty
+        b"GET /ambiguous HTTP/1.1\r\nX:\r\n folded",
+        b"GET /ambiguous HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nX: a\rb",
+        b"HEAD /ambiguous HTTP/1.1\r\nX: a\rb",
+        b"GET /ambiguous\0 HTTP/1.1",
+        b"head /ambiguous HTTP/1.1",
+        b"GET /ambiguous HTTP/0.9\r\nConnection: keep-alive",
+        b"GET /ambiguous HTTP/2.0",
+    ],
+)
+@pytest.mark.parametrize("destination", [WEB, SECURE])
+def test_ambiguous_head_is_refused(sites, backends, destination, head):
+    with (sites.connect if destination == WEB else sites.connect_tls)(destination) as sock:
+        port = port_of(sock)
+        sock.sendall(head + b"\r\nHost: x\r\n\r\n")
+        refusal = answer(sock, "HEAD")  # so that an unexpected body would be in the next answer
+        assert (refusal.status, refusal.getheaders()) == (400, [("content-length", "0")])
+        assert ask(sock, path="/next").content == b"hello"
+    events = sites.events(port)
+    first, second = (e["data"] for e in events if e["event"] == "http.request")
+    assert (first["refused"], second["refused"]) == ("ambiguous_head", None)
+    assert [e["data"]["status"] for e in events if e["event"] == "http.end"] == [400, 200]
+    assert received_by_backend(events, backends[destination]).startswith(b"GET /next ")
+    assert not any(b"/ambiguous" in peer.received for peer in backends[destination].peers)
+
+
+@pytest.mark.parametrize("method", [b"POST", b"head"])
+@pytest.mark.parametrize("length", [b"Content-Length: 5\r\n\r\nhello", b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"])
+def test_ambiguous_head_with_a_body_closes_the_connection(sites, backends, method, length):
+    with sites.connect(WEB) as sock:
+        port = port_of(sock)
+        sock.sendall(method + b" / HTTP/1.1\r\nHost: x\r\nX: a\rb\r\n" + length + HARMLESS)
+        assert drain(sock) == b""
+    events = sites.events(port)
+    assert data(events, "http.request")["headers"][1] == ["X", "a\rb"]
+    assert data(events, "http.request")["refused"] == "ambiguous_head"
+    assert data(events, "http.end")["error"] == "Connection killed."
+    assert received_by_backend(events, backends[WEB]) == b""
+
+
+def test_ordinary_header_values_arrive_unchanged(sites, backends):
+    values = [
+        b"",
+        b"a\tb  c",
+        "grüße €".encode(),
+        b"gr\xfc\xdfe \x85\xa0",
+        b"\x01\x0b\x1b[2J\x7f",
+        b'a:b, c; d="e"',
+        b"a" * 9000,
+    ]
+    sent = b"GET /ordinary HTTP/1.1\r\nHost: x\r\n" + b"".join(b"X-%d: %s\r\n" % v for v in enumerate(values)) + b"\r\n"
+    with sites.connect(WEB) as sock:
+        sock.sendall(sent)
+        assert answer(sock).status == 200
+        assert backends[WEB].peer(b"/ordinary").received == sent
+        connection = http_client.HTTPConnection("docs.example.com")
+        connection.sock = sock
+        connection.request("GET", "/library", headers={"A": "", "B": "a\tb  c", "C": "grüße", "D": b"\x85\xff"})
+        assert connection.getresponse().status == 200
+
+
+def test_upload_that_waits_for_permission(sites, backends):
+    with sites.connect(WEB) as sock:
+        port = port_of(sock)
+        sock.sendall(b"POST /permission HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+        assert drain_until(sock, b"\r\n\r\n") == b"HTTP/1.1 100 Continue\r\n\r\n"
+        sock.sendall(b"hello")
+        assert answer(sock).status == 200
+    assert data(sites.events(port), "http.end")["request_body"] == stored(sites, b"hello")
+    assert b"Expect" not in backends[WEB].peer(b"/permission").received
+
+
+def test_interim_answer_does_not_shift_the_answers(sites, real_site):
+    """mitmproxy leaves two `Expect` headers to the site. It took the "100 Continue" for the answer, and the answer for
+    that to the next request."""
+    real_site.seen.clear()
+    with sites.connect(REAL) as sock:
+        port = port_of(sock)
+        sock.sendall(SECRET[:-2] + b"Expect: 100-continue\r\nExpect: x\r\nContent-Length: 5\r\n\r\n")
+        sites.events(port, "http.end")
+        with contextlib.suppress(OSError):
+            sock.sendall(b"hello" + HARMLESS)
+        assert b"example.com" not in drain(sock)
+    events = sites.events(port)
+    assert data(events, "http.request")["url"] == "http://a.example.com/secret"
+    end = data(events, "http.end")
+    assert (end["status"], end["error"], end["response_body"]) == (100, "interim answer 100", None)
+    assert "GET a.example.com/harmless" not in real_site.seen
 
 
 # What the agent can see of the proxy and of the backends: nothing
@@ -2277,6 +2471,47 @@ def test_registry_sees_only_the_allowed_parts(registry, registry_backends):
     body = {"bytes": 5, "sha256": digest(b"hello"), "file": None, "complete": True}
     assert data(events, "http.end")["response_body"] == body
     assert "package.fetch" not in names(events)
+
+
+@pytest.mark.parametrize("method", [b"GET", b"POST"])
+@pytest.mark.parametrize("chunked", [False, True], ids=["length", "chunked"])
+def test_site_that_does_not_read_bodies_cannot_shift_the_answers(sites, careless_site, method, chunked):
+    """The last header of the hidden request is not complete, so it takes the first line of the next one."""
+    careless_site.seen.clear()
+    hidden = SECRET[:-2] + b"X: "
+    head = method + b" /upload HTTP/1.1\r\nHost: a.example.com\r\n"
+    if chunked:
+        body = b"Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n" % (len(hidden), hidden)
+    else:
+        body = b"Content-Length: %d\r\n\r\n" % len(hidden) + hidden
+    with sites.connect(CARELESS) as sock:
+        port = port_of(sock)
+        sock.sendall(head + body + HARMLESS + HARMLESS)
+        received = [answer(sock).content for _ in range(3)]
+    assert received == [f"http://a.example.com/{name}".encode() for name in ("upload", "harmless", "harmless")]
+    events = sites.events(port)
+    urls = [e["data"]["url"].encode() for e in events if e["event"] == "http.request"]
+    ends = [e["data"] for e in events if e["event"] == "http.end"]
+    assert urls == received and [end["response_body"] for end in ends] == [stored(sites, url) for url in urls]
+    assert {end["error"] for end in ends} == {None}
+    # A new connection after the body, and the same one for the rest.
+    assert names(events).count("conn.backend") == 2
+
+
+def test_odd_header_does_not_change_what_a_registry_decides(registry, registry_backends):
+    odd = ["X: a\rHost: elsewhere", "Y: a\r\n folded", "Z: a\0b"]
+    with registry.connect_tls(INDEX, "localhost") as sock:
+        port = port_of(sock)
+        assert ask(sock, path="/simple/odd/", host="localhost", headers=odd).status == 200
+        refusal = ask(sock, "DELETE", "/simple/odd/", host="localhost", headers=odd)
+        assert (refusal.status, refusal.content) == (403, b"method")
+    assert bytes(registry_backends[INDEX].peer(b"/simple/odd/").received) == (
+        b"GET /simple/odd/ HTTP/1.1\r\nHost: localhost\r\nUser-Agent: registry-proxy/1.0\r\n"
+        b"Accept: */*\r\nAccept-Encoding: identity\r\n\r\n"
+    )
+    requests = [e["data"] for e in registry.events(port) if e["event"] == "http.request"]
+    assert [request["refused"] for request in requests] == [None, "method"]
+    assert requests[0]["headers"][1:] == [["X", "a\rHost: elsewhere"], ["Y", "a\r\n folded"], ["Z", "a\0b"]]
 
 
 def test_package_download(registry):

@@ -12,7 +12,8 @@ request or an answer, a WebSocket message or a ClientHello, for the time a backe
 all connections hold together. It handles everything that came with one read without a pause, piece by piece.
 
 After an error of its own, mitmproxy carries on with the same connection, and may handle the same data again. Here such
-a connection ends at once.
+a connection ends at once. And a connection to a site is not used again after a request with a body, because mitmproxy
+cannot know whether the site has read it.
 
 HTTP/2 is off, so mitmproxy's code for it is not changed here. `ClientTls` refuses clients that speak nothing else.
 """
@@ -537,6 +538,15 @@ class Http1Client(_Http1, _http1.Http1Client):
 
     def refuse(self) -> layer.CommandGenerator[None]:
         yield from ()
+
+    def mark_done(self, *, request: bool = False, response: bool = False) -> layer.CommandGenerator[None]:
+        """A site that does not read the body of a request takes it for the next request. The answer to that must not
+        pass for the answer to a later request of the agent, so that one gets a new connection."""
+        had_body = self.request is not None and http1.expected_http_body_size(self.request) != 0
+        yield from super().mark_done(request=request, response=response)
+        if had_body and self.request is None and self.conn.state is not ConnectionState.CLOSED:
+            yield commands.CloseConnection(self.conn)
+            self.state = self.done
 
 
 class _Unreadable(CloseConnection):

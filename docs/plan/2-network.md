@@ -404,7 +404,7 @@ cannot pass silently.
 | `http3` | `False` | `False` | UDP is rejected anyway |
 | `tcp_timeout` | `3600` | `120` | seconds without any traffic before a connection is closed |
 | `connect_addr` | `None` | `"0.0.0.0"` | binding to an IPv4 address makes asyncio skip IPv6 results |
-| `validate_inbound_headers` | `True` | `True` | refuses request smuggling |
+| `validate_inbound_headers` | `True` | `True` | refuses header names that are not tokens, and unclear lengths. It does not look at header values, see *ambiguous heads* in section 6.4 |
 | `store_streamed_bodies` | `False` | `False` | bodies would stay in memory |
 | `stream_large_bodies`, `body_size_limit` | `None` | `None` | the addon streams everything |
 | `ignore_hosts`, `allow_hosts`, `tcp_hosts` | `[]` | `[]` | each would pass traffic unlogged or unparsed |
@@ -637,9 +637,9 @@ class Exchange:
 
 | Hook | Sites | Registry, in addition |
 |---|---|---|
-| `requestheaders(flow)`, async | Look up the process. Create the `Exchange`. Emit `http.request`. Remove `Sec-WebSocket-Extensions` from what is sent on (section 6.6). Set `flow.request.stream = guarded(exchange.request.feed)`. If `flow.error` is already set (mitmproxy found the request invalid and will call `error` next), only emit. | Decide first (section 7.2) so the event contains the decision. Refused without a body: `flow.response = Response.make(403, reason)`, with empty content for `HEAD`, and no `stream`. Refused with a body: `flow.kill()`. Allowed: replace the headers. |
+| `requestheaders(flow)`, async | Look up the process. Create the `Exchange`. Emit `http.request`. Refuse too many headers (status 431) and ambiguous heads (400, see below), both with empty content, or with `flow.kill()` if there is a body. Remove `Sec-WebSocket-Extensions` from what is sent on (section 6.6). Set `flow.request.stream = guarded(exchange.request.feed)`. If `flow.error` is already set (mitmproxy found the request invalid and will call `error` next), only emit. | Decide first (section 7.2) so the event contains the decision. Refused without a body: `flow.response = Response.make(403, reason)`, with empty content for `HEAD`, and no `stream`. Refused with a body: `flow.kill()`. Allowed: replace the headers. |
 | `request(flow)`, async | Look up the process again if the body took more than one read. `request_done = True`; finish the exchange if the response is done too | |
-| `responseheaders(flow)` | Emit `http.response`. Set `flow.response.stream = guarded(exchange.response.feed)` | Status 101: `flow.kill()`. A 403 of our own gets no `stream`. |
+| `responseheaders(flow)` | Emit `http.response`. Interim answer (1xx except 101): finish with `error: "interim answer 100"` and `flow.kill()`, see below. Otherwise set `flow.response.stream = guarded(exchange.response.feed)` | Status 101: `flow.kill()`. A 403 of our own gets no `stream`. |
 | `response(flow)` | If `flow.response.raw_content` is set (our own 403), feed it to the sink. `response_done = True`; finish if the request is done | |
 | `error(flow)` | Finish with `flow.error.msg` | |
 
@@ -661,6 +661,37 @@ Facts this relies on, all **[src]**:
   connection is broken off.
 - A client that closes its sending side after the request (`nc -N`) gets no answer, although the site has received the
   request. mitmproxy cannot tell it from a client that has gone, and neither can we.
+
+**Ambiguous heads.** If a site reads the head of a request in another way than mitmproxy, it can find a second request
+in what is a body to us. That request is then missing in the log, and its answer is recorded for the next one. Or the
+site serves another host than the one in the log. So the site proxy refuses these with `ambiguous_head`, and nothing of
+them reaches the site:
+
+| Head | Difference |
+|---|---|
+| CR, LF or NUL in a header value or the request line | mitmproxy ends a line only at LF and passes on a CR within it. Python's `http.server`, and so `siteserver.py`, also ends a header there. RFC 9110 section 5.5 forbids all three |
+| folded header lines | mitmproxy joins them with CR, LF and a space, so the rule above covers them. Some servers join them too, others refuse them or could take them for headers or for the end of the head. RFC 9112 section 5.2 lets a server refuse them |
+| `head`, `Head` and so on | mitmproxy expects no body in the answer, as for `HEAD`. Many servers send one, which would count as the next answer |
+| a version other than `HTTP/1.x` | mitmproxy turns HTTP/2.0 into HTTP/1.1 and drops the host of an absolute URL, so that the `Host` header decides. Python answers HTTP/0.9 without a head |
+
+Tabs, other control characters and bytes above 0x7f in values pass: no server we know ends a line there. mitmproxy
+itself refuses a line without a colon, an empty name, and a space or CR in a name. It removes white space around a value.
+
+A registry gets only headers of ours, and `decide` checks everything else, so this rule does not apply there.
+
+An *interim answer* has a similar effect: mitmproxy takes it for the final one, and the final one for the answer to the
+next request. mitmproxy answers `Expect: 100-continue` itself and does not pass it on, but it passes on two `Expect`
+headers, or a list, and ordinary servers then send `100 Continue`. So any interim answer ends the connection.
+
+*A site that does not read bodies* takes the body of a request for the next request. Handlers written in a few lines with
+Python's `http.server` do that. So a connection to a site is not used again after a request with a body
+(`engine.Http1Client.mark_done`), and the answer to the hidden request reaches nobody. What stays open: such a site still
+carries out the hidden request, and the log shows it only as the body of the other one. The price is one more
+`conn.backend`, over TLS also one more `tls.server`, after each request with a body, and a login that is tied to the
+connection, such as NTLM, begins again. `siteserver.py` reads bodies, or closes the connection.
+
+An absolute URL whose host is not the one in the `Host` header is passed on. `url` in the log has the host of the URL,
+`headers` the other one, and most servers go by the header.
 
 ### 6.5 Bodies: `proxy/bodies.py`
 
@@ -847,7 +878,7 @@ order received. A *body* is the object from section 6.5 or `null`.
 | `tls.hello` | now | `sni`, `alpn_offers`; before any of it is sent to a site, which may never answer |
 | `tls.client` | now | `sni`, `alpn_offers`, `alpn`, `version`, `cipher`, `error` or `null` |
 | `tls.server` | now | `sni`, `alpn`, `version`, `cipher`, `cert_sha256`, `error` or `null` |
-| `http.request` | first byte | `flow`, `site`, `method`, `url` (scheme, Host header and raw path), `http_version`, `headers`, `refused` reason or `null`: `too_many_headers`, in `registry` also those of 7.2 |
+| `http.request` | first byte | `flow`, `site`, `method`, `url` (scheme, Host header and raw path), `http_version`, `headers`, `refused` reason or `null`: `too_many_headers`, in `net` also `ambiguous_head`, in `registry` also those of 7.2 |
 | `http.response` | first byte | `flow`, `status`, `reason`, `http_version`, `headers` |
 | `http.end` | now | `flow`, `status` or `null`, `request_body`, `response_body`, `duration_ms`, `error` or `null` |
 | `package.fetch` | now | `flow`, `registry` `pypi`/`npm`, `name`, `version`, `file`, `bytes`, `sha256`, `status`, `complete` |
@@ -1109,6 +1140,7 @@ Backends are small servers in the test; the registry tests use a TLS server with
 |---|---|
 | Sites | HTTP, HTTPS, a client that speaks only HTTP/2, one that speaks both, HTTP/2 without TLS, 20 MB up and down with matching hashes and flat memory, event stream with arrival times at a raw client socket, server-first banner, WebSocket text, binary and ping, keep-alive with the backend closing between requests, backend down, invalid request, client leaving halfway |
 | Mapping | certificate contains neither the backend address nor a second name; a different Host header or an absolute URL still reaches only the mapped backend; unknown destination refused; `connect` in `refuse` refused |
+| Ambiguous heads | with the real `siteserver.py`: a hidden host, a hidden length with a request in the body, an interim answer; each row of the table in 6.4, over HTTP and HTTPS, without and with a body; ordinary values with tabs, bytes above 0x7f and nothing in them arrive unchanged; a registry decides as before |
 | First bytes | a request and a TLS handshake sent one byte at a time, and the split `P` + rest, in both modes: always HTTP events, never `tcp.start` |
 | Registry | allowed `GET`; 403 for each reason; `PUT` with a body reaches nothing; upstream sees only the allowed headers; no upstream connection exists after a refused request; wrong upstream certificate gives an error; plain HTTP on 443 refused; status 101 killed |
 | Failure | subprocess: an exception in a hook, in a stream function and in `emit` each give status 70 and close the port; SIGTERM gives status 0 and complete records |
