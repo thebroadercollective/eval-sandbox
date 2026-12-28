@@ -682,7 +682,7 @@ it needs is already invalid. `bool` is not accepted where an integer is expected
 | `agent.memory_max` | `1%` to `100%`, or a size | `must be a percentage such as "75%" or a size such as "8G"` |
 | `agent.max_runtime` | duration | `must be a duration such as "90m" or "4h"` |
 | `agent.disk`, `logging.*` | size | `must be a size such as "20G"` |
-| `agent.disk` | at least 1G | `must be at least 1G` |
+| `agent.disk` | at least 2G: a run needs 1 GiB free, which a file system of 1 GiB never has | `must be at least 2G` |
 | `logging.volume_size` | at least 2G | `must be at least 2G` |
 | `logging.stop_run_free` | at least 256M; `volume_size` at least twice as much plus 512M | `must be at least 256M, and volume_size must be at least twice as much plus 512M` |
 | `agent.packages[i]` | `^[a-z0-9][a-z0-9+.-]+$` | `not a Debian package name: "<v>"` |
@@ -762,12 +762,14 @@ def fill(template: str, **values: str) -> str
 class Facts:                                             # in config.py; used by config, render, sshguard and provision
     resolvers: tuple[IPv4Address, ...]; apt_uid: int; resolve_uid: int; own_addresses: tuple[IPv4Address | IPv6Address, ...]
     ssh_ports: tuple[int, ...]; ssh_clients: tuple[tuple[str, int], ...]; admin_user: str; admin_has_key: bool; free_bytes: int
+    detected_resolvers: tuple[IPv4Address, ...]
 def gather_facts(cfg: Config) -> Facts                   # in provision.py
 ```
 
 | Fact | Source |
 |---|---|
-| `resolvers` | `cfg.admin.resolver`; else `STATE/facts.json`; else the IPv4 `nameserver` lines of `/run/systemd/resolve/resolv.conf`, at most three, in order |
+| `detected_resolvers` | `STATE/facts.json`; else the IPv4 `nameserver` lines of `/run/systemd/resolve/resolv.conf`, at most three, in order |
+| `resolvers` | `cfg.admin.resolver`; else `detected_resolvers` |
 | `admin_user` | `facts.json`; else `SUDO_USER`; else `root` |
 | `admin_has_key` | `ssh-keygen -l -f ~<admin_user>/.ssh/authorized_keys` prints at least one key |
 | `apt_uid`, `resolve_uid` | `pwd.getpwnam` |
@@ -776,7 +778,7 @@ def gather_facts(cfg: Config) -> Facts                   # in provision.py
 | `ssh_clients` | `ss -Htn state established '( sport = :22 )'`, IPv4-mapped addresses converted |
 
 The detected resolvers and `admin_user` are written to `STATE/facts.json` at the end of the first successful `apply`. Later runs do not detect again,
-because the resolver is then ours. To change it, set `admin.resolver`.
+because the resolver is then ours. To change it, set `admin.resolver`. That one is not written there, so without the setting the detected ones count again.
 
 ### 3.7 `firewall.py`
 

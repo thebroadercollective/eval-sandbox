@@ -134,6 +134,7 @@ class Facts:
     admin_user: str
     admin_has_key: bool
     free_bytes: int
+    detected_resolvers: tuple[IPv4Address, ...] = ()  # what the VM uses if the configuration names none
 
 
 class ConfigError(Exception):
@@ -351,7 +352,7 @@ class _Parser:
             except ValueError:
                 self.problem("agent.max_runtime", 'must be a duration such as "90m" or "4h"')
 
-        disk = self.size(t, "disk", "20G", "1G")
+        disk = self.size(t, "disk", "20G", "2G")  # a run needs 1 GiB free, which an ext4 of 1 GiB never has
 
         packages = t.strings("packages", []) or []
         for i, package in enumerate(packages):

@@ -35,7 +35,7 @@ def make_config(admin="", agent="", logging='volume_size = "2G"') -> config.Conf
         ssh_from = ["192.168.1.0/24"]
         {admin}
         [agent]
-        disk = "1G"
+        disk = "4G"
         {agent}
         [[llm]]
         name = "coder"
@@ -432,7 +432,7 @@ def test_no_key_means_no_key(facts_vm, monkeypatch):
 
 def test_saved_facts_win_over_detection_and_the_config_wins_over_both(facts_vm, monkeypatch):
     provision.ensure_directories()
-    saved = dataclasses.replace(FACTS, resolvers=(IPv4Address("8.8.8.8"),), admin_user="ubuntu")
+    saved = dataclasses.replace(FACTS, detected_resolvers=(IPv4Address("8.8.8.8"),), admin_user="ubuntu")
     assert provision.save_facts(saved) is True
     assert provision.save_facts(saved) is False
     monkeypatch.setenv("SUDO_USER", "root")
@@ -440,6 +440,23 @@ def test_saved_facts_win_over_detection_and_the_config_wins_over_both(facts_vm, 
     assert (facts.resolvers, facts.admin_user) == ((IPv4Address("8.8.8.8"),), "ubuntu")
     facts = provision.gather_facts(make_config(admin='resolver = "10.0.0.53"'))
     assert facts.resolvers == (IPv4Address("10.0.0.53"),)
+
+
+def test_without_the_setting_the_resolvers_of_the_vm_come_back(facts_vm):
+    """What was configured is not what the VM uses by itself, so it must not be remembered as that."""
+    provision.ensure_directories()
+    own = (IPv4Address("9.9.9.9"), IPv4Address("1.1.1.1"))
+    for setting, expected in (
+        ('resolver = "10.0.0.53"', (IPv4Address("10.0.0.53"),)),
+        ("", own),
+        ('resolver = "10.0.0.54"', (IPv4Address("10.0.0.54"),)),
+        ("", own),
+    ):
+        facts = provision.gather_facts(make_config(admin=setting))
+        assert facts.resolvers == expected
+        provision.save_facts(facts)
+        # `apply` has made systemd-resolved use them.
+        Path(provision.RESOLV_CONF).write_text("".join(f"nameserver {address}\n" for address in expected))
 
 
 def test_a_removed_admin_account_is_not_used(facts_vm):
@@ -564,7 +581,10 @@ def test_volumes_on_an_empty_vm(vm):
     assert vm.mounted == {constants.LOG_ROOT, constants.AGENT_DATA}
     assert mode(constants.LOG_ROOT) == mode(constants.AGENT_DATA) == 0o711
     assert mode(f"{constants.LOG_ROOT}/audit") == mode(f"{constants.LOG_ROOT}/system") == 0o700
-    assert vm.filesystems == {f"{constants.STATE}/volumes/log.img": 2 * G, f"{constants.STATE}/volumes/agent.img": G}
+    assert vm.filesystems == {
+        f"{constants.STATE}/volumes/log.img": 2 * G,
+        f"{constants.STATE}/volumes/agent.img": 4 * G,
+    }
     # mkfs.ext4 discards the blocks of the image, so they must be allocated after it.
     image = f"{constants.STATE}/volumes/log.img"
     assert [c for c in vm.calls if image in c[-1]][-1] != ["mkfs.ext4", "-q", "-F", "-m", "0", image + ".new"]

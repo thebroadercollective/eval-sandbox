@@ -950,6 +950,8 @@ class Supervisor(_Run):
         self.served = False  # the services were started, or at least some of them
         self.end_marked = False
         self.agent: subprocess.Popen[bytes] | None = None
+        self.agent_since = 0.0  # when it was started, on the monotonic clock
+        self.time_is_up = False  # its unit ended after the time limit
         self.output: Output | None = None
         self.raw: tail.Tailer | None = None
         self.unseen: dict[int, float] = {}  # number of a heartbeat, and when it was sent
@@ -1099,6 +1101,7 @@ class Supervisor(_Run):
         argv = agent_argv(self.limits, self.req, self.output.tty_path)
         for guard in self.guards.values():
             guard.start()
+        self.agent_since = time.monotonic()
         self.agent = subprocess.Popen(argv, **self.output.popen_args)
         self.emit("run.agent_start", {})
 
@@ -1129,6 +1132,7 @@ class Supervisor(_Run):
                     self.agent.wait(timeout=TICK)
                 except subprocess.TimeoutExpired:
                     continue
+                self.time_is_up = time.monotonic() - self.agent_since >= self.req.max_runtime_s
                 # Not `_active`: a unit that could not be started may still be on its way down.
                 if system.unit_state(f"{AGENT}.service") == "active":
                     raise SandboxError("systemd-run ended before the agent did")
@@ -1237,7 +1241,8 @@ class Supervisor(_Run):
                 elif found is None:
                     self.ended_by = "start_failed"
                     self.because("agent_start_failed")
-                elif found["result"] == "timeout":
+                elif found["result"] == "timeout" and self.time_is_up:
+                    # systemd says the same of an agent that has finished, if a process that it left ignores SIGTERM.
                     self.ended_by = "max_runtime"
         if self.agent is not None:
             nothing = {"result": None, "code": None, "status": None}

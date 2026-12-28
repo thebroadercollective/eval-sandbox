@@ -113,7 +113,7 @@ sudo eval-sandbox log RUN --event "file.*" --since 14:05     # UTC
 sudo eval-sandbox sessions                         # conversations, subagents and their tool calls of the newest run
 sudo eval-sandbox sessions RUN --out DIR           # the same as files, with transcripts. They belong to root
 sudo ls /var/log/eval-sandbox                      # all runs, named by their start in UTC
-sudo tail -f /var/log/eval-sandbox/RUN/output.log  # watch a run that goes on without you
+sudo tail -f /var/log/eval-sandbox/RUN/output.log | cat -v   # watch a run that goes on without you
 ```
 
 Of the files in `DIR`, `tool_calls.jsonl` says which process ran each tool call: `single`, `ambiguous` with all candidates, or `none`, for example when the agent wrote a file itself.
@@ -133,7 +133,7 @@ Each run has a directory in `/var/log/eval-sandbox/`:
 | `net.jsonl`, `net-bodies/` | traffic to fake sites |
 | `registry.jsonl` | traffic to package registries, if you allow any |
 | `dns.jsonl` | every DNS query and its answer |
-| `output.log` | what the agent printed, up to 256 MiB |
+| `output.log` | what the agent printed, up to 256 MiB. Show it only through `cat -v`: control characters in it could take over your terminal |
 | `config.toml`, `system-packages.txt` | the configuration and the installed Ubuntu packages |
 | `audit.log`, `shellinput.log` | the raw records behind `host.jsonl` |
 | `raw-audit/` | only if `host.jsonl` could not be completed: the audit log as Ubuntu wrote it |

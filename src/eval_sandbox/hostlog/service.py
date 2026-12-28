@@ -40,6 +40,9 @@ INPUT_IDLE_SECONDS = 1.0
 END_QUIET_SECONDS = 1.0
 END_SECONDS = 5.0
 FRESH_SECONDS = 2.0  # a kernel line older than this says nothing about the sockets that exist now
+# For the kernel log in one round. The agent can have packets refused faster than their processes are found, and the
+# audit log must be read all the same. What is left waits for the next round, and gets no search once it is too old.
+KERNEL_LOG_SECONDS = 0.1
 
 # The agent decides how often its directories are searched for a name, or a package.json is read for its version, and
 # each time costs us much more than the agent. An ordinary run needs well under a second.
@@ -473,7 +476,7 @@ class Service:
             if moment >= next_clock:
                 kernel_log.write(clock_line(self._now()))
                 next_clock = moment + CLOCK_SECONDS
-            self._read_kernel_log(pipeline, kernel_log)
+            self._read_kernel_log(pipeline, kernel_log, KERNEL_LOG_SECONDS)
 
             now = self._now()  # before reading: a line that comes later must not be older than what is then settled
             lines = tailer.read(READ_BYTES)
@@ -500,8 +503,9 @@ class Service:
                 return
             busy = bool(lines or typed_lines)
 
-    def _read_kernel_log(self, pipeline: Pipeline, kernel_log: KernelLog) -> None:
-        while True:
+    def _read_kernel_log(self, pipeline: Pipeline, kernel_log: KernelLog, seconds: float = math.inf) -> None:
+        end = self._monotonic() + seconds
+        while self._monotonic() < end:
             try:
                 raw = kernel_log.read()
             except BrokenPipeError:

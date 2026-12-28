@@ -478,7 +478,7 @@ start:  index.scan(ROOTS); write dirs.json
         kmsg = open /dev/kmsg non-blocking, seek to the end; write a clock line
         writer = EventWriter(RUN_DIR + "/host.jsonl", "host", RUN_ID); system.notify_ready()
 loop:   poll kmsg, 200 ms if the last round read nothing, else 0
-        handle every waiting kmsg record
+        handle the waiting kmsg records, for at most 0.1 s; the rest waits for the next round
         lines = tailer.read(); copy to audit.log, assemble, convert
         read up to 256 KiB of new lines from shellinput.log; InputLines.feed. Each finished line waits until the audit log is 5 s past it,
         then the process tree tells `exe`. If 100,000 lines or 64 MiB wait, the rest stays in the file
@@ -493,7 +493,8 @@ end:    end marker seen, and then either 1 s without data or 5 s passed
 The supervisor stops `eval-shellinput` **before** it writes the end marker, so `shellinput.log` is complete when the marker is seen.
 
 One thread. The limit of 256 KiB per source and round keeps kernel lines, and so the process lookup for denied packets, fresh even when the audit log
-is behind. Any `OSError` or `LogWriteError` on writing, `LogLost`, or an unexpected exception: one line on stderr, exit 1; the agent unit is bound to
+is behind. The limit of 0.1 s is for the opposite case: the firewall logs up to 100 UDP packets per second, and next to 100 processes a lookup takes 12 ms, so without it hostlog
+would not read the audit log while an agent has packets refused. Any `OSError` or `LogWriteError` on writing, `LogLost`, or an unexpected exception: one line on stderr, exit 1; the agent unit is bound to
 this service, so the run ends.
 
 `Stats` (also returned by `rebuild`): `events` by name, `missing_serials`, `gaps`, `partial_events`, `bad_lines`, `convert_errors`, `unresolved_paths`,
@@ -753,7 +754,7 @@ This part runs in the CLI, as root, holding `system.lock()` from the first step 
 5. `follow`: print `output.log` as it grows until the unit is inactive, then the result, the reasons, how the agent ended, and whether its output was cut. Ctrl-C only stops following, and says so.
 
 **`follow` escapes control characters** except newline and tab, and turns `\r\n` into a newline, because the output comes from the agent and is printed on the admin's terminal.
-`output.log` keeps the original bytes.
+`output.log` keeps the original bytes, so the manual shows it only through `cat -v`.
 
 | Check | How |
 |---|---|
@@ -917,7 +918,8 @@ logs are then completed as usual, and the run is `complete`. If less than 11 to 
 which stops writing below 64 MiB, is not affected. The run gets the reasons `log_volume_full` and `host_log_missing` and keeps the raw log; `rebuild` would need even more space and is not tried.
 
 The supervisor looks for heartbeats with its **own** `Tailer` and a plain byte search. It does not ask hostlog, which may be minutes behind without anything being wrong. The time limit is only systemd's `RuntimeMaxSec`, which reports the
-result `timeout`. If a service ends, `BindsTo` stops the agent too, but with ten seconds of grace; step 12 finds out which service it was. If `systemctl is-system-running` says `stopping`, `ended_by` is `shutdown`.
+result `timeout`. systemd reports the same if the agent has finished, but a process that it left ignores SIGTERM until it is killed. So `ended_by` is `max_runtime` only if the time was really up, and
+otherwise `exit`. If a service ends, `BindsTo` stops the agent too, but with ten seconds of grace; step 12 finds out which service it was. If `systemctl is-system-running` says `stopping`, `ended_by` is `shutdown`.
 
 ### 7.7 Interrupted runs
 

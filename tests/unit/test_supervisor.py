@@ -878,9 +878,18 @@ def test_the_end_of_the_agent(
     machine: Machine, exit_file: str | None, code: int, ended_by: str, reasons: list[str]
 ) -> None:
     machine.agent_exit = (exit_file, code)
-    summary = finish(machine)
+    summary = finish(machine, dataclasses.replace(REQUEST, max_runtime_s=int(machine.agent_seconds)))
     assert (summary["ended_by"], summary["reasons"]) == (ended_by, reasons)
     assert data_of("run.agent_exit")[0]["ended_by"] == ended_by
+
+
+@pytest.mark.parametrize("exit_file", ["timeout exited 0", "timeout exited 5"])
+def test_a_process_that_outlives_the_agent_is_no_time_limit(machine: Machine, exit_file: str) -> None:
+    """systemd also says `timeout` if what the agent has left behind ignores SIGTERM until it is killed."""
+    machine.agent_exit = (exit_file, 1)
+    summary = finish(machine)
+    assert (summary["ended_by"], summary["reasons"]) == ("exit", [])
+    assert data_of("run.agent_exit")[0]["ended_by"] == "exit"
 
 
 def hostlog_fails_at_its_end(machine: Machine) -> None:
@@ -2280,6 +2289,30 @@ REFUSALS: dict[str, tuple[Callable[[Machine], object], str]] = {
     "program": (lambda m: (m.root / "opt/agent").chmod(0o744), "that the agent can execute"),
     "work directory": (lambda m: (m.root / "work").rmdir(), "is not a directory"),
 }
+
+
+def test_a_run_has_room_on_the_smallest_agent_volume(machine: Machine, cfg: config.Config) -> None:
+    def accepted(mib: int) -> bool:
+        text = f"""
+            version = 1
+            [admin]
+            ssh_from = ["192.168.1.0/24"]
+            [agent]
+            disk = "{mib}M"
+            [[llm]]
+            name = "coder"
+            url = "http://192.168.1.50:8000"
+            models = ["m"]
+        """
+        try:
+            return config.parse(text).agent.disk == mib * MIB
+        except config.ConfigError:
+            return False
+
+    smallest = next(mib for mib in range(512, 8192, 64) if accepted(mib))
+    # ext4 takes 6% of so small a volume for itself: inodes, journal, and blocks that it keeps back.
+    machine.free[constants.AGENT_DATA] = smallest * MIB * 93 // 100
+    assert supervisor._space_problems(cfg) == []
 
 
 @pytest.mark.parametrize("name", REFUSALS)

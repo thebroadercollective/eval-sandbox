@@ -36,7 +36,8 @@ Results with the final code, all from 2026-12-27 (`plan/spike-results.md` has th
 ### Open faults
 
 None is known. Some fixes for smaller findings of the last reviews (memory of hostlog, symbolic links, the clock, long typed lines, the end of a connection while the proxy is busy) have been shown only in tests on
-the development machine, not with an attack on the VM.
+the development machine, not with an attack on the VM. The same is true of four later fixes: `ended_by` when an agent leaves a process that ignores SIGTERM, hostlog while many
+packets are refused, the VM's own DNS servers after `admin.resolver` has been removed, and `agent.disk`, which must now be at least 2G.
 
 ### Could be done later
 

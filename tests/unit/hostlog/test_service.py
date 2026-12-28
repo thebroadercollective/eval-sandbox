@@ -469,6 +469,34 @@ def test_denied_packets(machine):
     assert found[0]["ts"].startswith("2026-12-26T23:02:10.")
 
 
+def test_refused_packets_do_not_keep_it_from_the_audit_log(machine):
+    """A hundred lines in a second, and each search for a process takes 15 ms, as next to 100 processes on the VM."""
+    machine.marker("start")
+    due = deque(machine.time + n / 100 for n in range(6_000))  # for a minute
+    read = machine.read
+
+    def arrive_and_read() -> bytes | None:
+        while due and due[0] <= machine.time:
+            machine.packet("es-deny ", "UDP", "SPT=40000 DPT=9 LEN=8", ago=machine.time - due.popleft())
+        return read()
+
+    def lookup(*_) -> Owner:
+        machine.time += 0.015
+        return Owner(500, (500,))
+
+    def end() -> None:
+        machine.steps.append(end) if due else machine.marker("end")
+
+    machine.read, machine.lookup = partial(arrive_and_read), lookup
+    machine.steps += [lambda: machine.exit(500), end]
+    directory = machine.run_dir()
+    stats = machine.service(directory).run()
+    names = [event["event"] for event in events(directory)]
+    assert names.count("net.denied") == 6_000 and stats.end_seen
+    assert names.index("proc.exit") < 100, "the audit log was not read while packets came"
+    assert stats.lookups > 1_000  # many of them still get their process
+
+
 def test_overwritten_kernel_lines_are_counted(machine):
     machine.marker("start")
 

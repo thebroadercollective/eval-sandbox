@@ -136,7 +136,7 @@ def test_full_file():
     assert cfg.admin.ssh_from == tuple(map(ip_network, ["192.168.1.0/24", "2001:db8::/32", "172.20.0.5/32"]))
     assert cfg.admin.resolver == (IPv4Address("192.168.1.1"), IPv4Address("9.9.9.9"))
     assert cfg.admin.ntp_server == IPv4Address("192.168.1.1")
-    assert cfg.agent == Agent("8G", 5400, G, ("git", "g++"))
+    assert cfg.agent == Agent("8G", 5400, 2 * G, ("git", "g++"))
     assert [(e.url, e.port, e.thinking_budget, e.max_effort) for e in cfg.llm] == [
         ("http://192.168.1.50:8000", 8000, False, "xhigh"),
         ("https://93.184.215.14:443", 443, True, "max"),
@@ -170,7 +170,7 @@ def test_all_problems_are_reported_at_once():
         'admin.ssh_from[0]: "192.168.1.7/24" has host bits set; did you mean "192.168.1.0/24"?',
         "agent.colour: unknown key",
         'agent.max_runtime: must be a duration such as "90m" or "4h"',
-        "agent.disk: must be at least 1G",
+        "agent.disk: must be at least 2G",
         "llm[0].name: must match [a-z0-9-]{1,32}",
         'llm[0].url: "vllm.local" is not an IPv4 address: use the server\'s address, '
         "because nothing resolves names during a run",
@@ -251,7 +251,7 @@ def url(value: str) -> str:
         (doc('[agent]\nmax_runtime = "0h"'), 'agent.max_runtime: must be a duration such as "90m" or "4h"'),
         (doc('[agent]\ndisk = "20GB"'), 'agent.disk: must be a size such as "20G"'),
         (doc('[agent]\ndisk = "20G\\n"'), 'agent.disk: must be a size such as "20G"'),
-        (doc('[agent]\ndisk = "1023M"'), "agent.disk: must be at least 1G"),
+        (doc('[agent]\ndisk = "2047M"'), "agent.disk: must be at least 2G"),
         (doc('[agent]\npackages = ["Git"]'), 'agent.packages[0]: not a Debian package name: "Git"'),
         (doc('[agent]\npackages = ["-y"]'), 'agent.packages[0]: not a Debian package name: "-y"'),
         # apt would remove the first and install the second.
@@ -422,7 +422,7 @@ def test_refused(text, expected):
 def test_accepted_at_the_limits():
     config.parse(doc('[logging]\nvolume_size = "4G"\nstop_run_free = "1792M"'))
     config.parse(doc('[logging]\nvolume_size = "2G"\nstop_run_free = "768M"'))
-    config.parse(doc('[agent]\nmemory_max = "100%"\ndisk = "1024M"'))
+    config.parse(doc('[agent]\nmemory_max = "100%"\ndisk = "2048M"'))
     # Two sites may share an address on different ports.
     config.parse(site(second_site(address='"10.66.0.10"', ports="[80]")))
 

@@ -359,7 +359,7 @@ def vm(clean, capsys) -> Machine:
     return clean
 
 
-def configure(sources, admin="", disk="1G", packages="", registries="", end="") -> None:
+def configure(sources, admin="", disk="2G", packages="", registries="", end="") -> None:
     path = Path(constants.CONFIG_PATH)
     path.parent.mkdir(exist_ok=True)
     path.write_text(
@@ -549,7 +549,7 @@ def scenario(request, new_machine, sources):
         apply.command(check=False)
         if request.param == "everything different":
             admin = 'resolver = "9.9.9.9"\nntp_server = "192.168.1.1"'
-            configure(sources, admin=admin, disk="2G", packages='"jq"', registries='"pypi"')
+            configure(sources, admin=admin, disk="3G", packages='"jq"', registries='"pypi"')
         else:
             # The configuration is the same, so only `applied.json` can prevent a run.
             generated("nftables.nft").write_text("old")
@@ -1016,7 +1016,7 @@ DAMAGE = {
     "no record": (lambda vm, s: generated("applied.json").unlink(), "the sandbox is not set up"),
     "record cut off": (lambda vm, s: generated("applied.json").write_text('{"config": "'), "the sandbox is not set up"),
     "record of something else": (lambda vm, s: generated("applied.json").write_text("[]"), "the sandbox is not set up"),
-    "config edited": (lambda vm, s: configure(s, disk="2G"), "config.toml has changed since the last apply"),
+    "config edited": (lambda vm, s: configure(s, disk="3G"), "config.toml has changed since the last apply"),
     "file edited": (lambda vm, s: generated("gateway.json").write_text("{}"), "gateway.json was changed by hand"),
     "file deleted": (lambda vm, s: generated("dns.json").unlink(), "dns.json is missing"),
     "unit edited": (lambda vm, s: systemd_unit("eval-proxy").write_text(""), "eval-proxy.service was changed by hand"),

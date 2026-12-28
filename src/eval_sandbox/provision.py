@@ -88,11 +88,12 @@ def gather_facts(cfg: Config) -> Facts:
     keys = f"{users[admin_user][1]}/.ssh/authorized_keys"
     listed_keys = system.run(["ssh-keygen", "-l", "-f", keys], check=False)
 
+    detected = tuple(map(IPv4Address, saved.get("resolvers", ()))) or _detect_resolvers()
     links = json.loads(system.run(["ip", "-j", "address", "show"]).stdout)
     sshguard.ensure_sshd_run_dir()
     settings = [line.split() for line in system.run(["/usr/sbin/sshd", "-T"]).stdout.splitlines()]
     return Facts(
-        resolvers=cfg.admin.resolver or tuple(map(IPv4Address, saved.get("resolvers", ()))) or _detect_resolvers(),
+        resolvers=cfg.admin.resolver or detected,
         apt_uid=users["_apt"][0],
         resolve_uid=users["systemd-resolve"][0],
         own_addresses=tuple(
@@ -103,12 +104,13 @@ def gather_facts(cfg: Config) -> Facts:
         admin_user=admin_user,
         admin_has_key=listed_keys.returncode == 0 and bool(listed_keys.stdout.strip()),
         free_bytes=shutil.disk_usage(Path(constants.STATE).parent).free,
+        detected_resolvers=detected,
     )
 
 
 def save_facts(facts: Facts) -> bool:
     """Remember what cannot be detected again, because from now on the VM's resolver is the one we set."""
-    data = {"resolvers": [str(address) for address in facts.resolvers], "admin_user": facts.admin_user}
+    data = {"resolvers": [str(address) for address in facts.detected_resolvers], "admin_user": facts.admin_user}
     return system.write_file(_facts_file(), json.dumps(data) + "\n", mode=0o600)
 
 

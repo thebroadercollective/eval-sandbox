@@ -13,7 +13,7 @@ ssh_from   = ["192.168.1.0/24"]
 [agent]
 memory_max  = "75%"                  # of the VM's memory, or a size such as "8G"
 max_runtime = "4h"                   # a run is stopped after this time
-disk        = "20G"                  # the agent's volume; it can grow later but not shrink
+disk        = "20G"                  # the agent's volume, at least 2G; it can grow later but not shrink
 packages    = ["build-essential", "git", "python3-venv"]   # apt packages, installed beforehand
 
 # Model servers that speak the Anthropic Messages API. Repeat the block for each one.
