@@ -18,7 +18,7 @@ An installer that turns a clean Ubuntu 24.04 VM (amd64) into a contained, instru
 | `docs/plan/spike-results.md` | what has been proven and measured on the real VM |
 | `docs/research/design-review.md`, `plan-review.md`, `code-review.md` | findings and decisions. Look here before you remove an odd-looking line: many are fixes for attacks that were shown |
 | `README.md`, `proxmox/README.md` | the owner's manuals: the sandbox, and fake-site containers |
-| `docs/report.html` | report for evaluation engineers. Generated: do not edit it by hand |
+| `docs/report.html` | report for evaluation engineers, linked from the README through GitHub Pages (`main`, folder `docs/`). Generated, like `docs/images/`: do not edit it by hand |
 
 If they disagree: `contracts.md`, then `plan-review.md`, the four plans, `design.md`.
 

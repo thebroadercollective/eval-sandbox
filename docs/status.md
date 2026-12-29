@@ -99,7 +99,7 @@ Technical decisions are in `design.md`, the rulings made during planning and imp
 
 | Document | What it is for |
 |---|---|
-| `../README.md` | the owner's manual: install, run an agent, read the results |
+| `../README.md` | introduction for visitors, then the owner's manual: install, run an agent, read the results |
 | `requirements.md` | the numbered requirements and the facts given by the owner |
 | `design.md` | the whole picture, the threat model, accepted limits (section 13) |
 | `report.html` | a report for evaluation engineers, with figures: containment, monitoring, session reconstruction, fake sites. State of 2026-12-28, commit `de908f8` |

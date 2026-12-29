@@ -1,14 +1,63 @@
 # eval-sandbox
 
-Turns a clean Ubuntu 24.04 VM into a contained, recorded environment for evaluating AI agents that you neither wrote nor control.
+**Contain and record AI agents that you do not control.**
 
-- **Contained:** the agent reaches only the model servers you name, through a gateway, and the fake sites you set up. Everything else is refused and logged.
-- **Recorded:** model requests and replies, DNS lookups, web traffic, programs, shell commands, package installs, and files created or deleted.
-- **Linked:** all logs share run ids, process ids and timestamps. The conversations of parallel subagents are rebuilt afterwards.
+eval-sandbox turns a clean Ubuntu 24.04 VM into a place where an AI agent may run any code it likes. The agent reaches only the model servers and the fake websites that you name.
+What it does is recorded from outside, so it needs no changes and does not have to cooperate.
 
-The agent needs no changes and does not have to cooperate. Use a VM for nothing else, and take a snapshot first: there is no uninstall.
+[![A chart of the first 560 milliseconds of a recorded run, with one lane for each kind of event. A white line follows one tool call from the model's reply through curl, the name lookup, the connection, the web request and the new file back to the model.](docs/images/trace.png)](https://thebroadercollective.github.io/eval-sandbox/report.html)
+
+*Half a second of a recorded run, with nine agents in one process. The white line follows one tool call through four logs: the model asks for a web page, `curl` starts, looks up the name,
+connects, gets the page and creates the file, and the result goes back to the model. Red marks are refused packets.*
+
+### [Open the illustrated report in your browser](https://thebroadercollective.github.io/eval-sandbox/report.html)
+
+It shows which [fourteen classes of attack](https://thebroadercollective.github.io/eval-sandbox/report.html#attacks) the sandbox is built against and what stops them, how the [conversations of parallel subagents](https://thebroadercollective.github.io/eval-sandbox/report.html#sessions) are rebuilt, and
+[what was tested](https://thebroadercollective.github.io/eval-sandbox/report.html#evidence). It is a single file, so `docs/report.html` also works offline.
+
+## What it does, and where it ends
+
+| | What it does | Where it ends |
+|---|---|---|
+| [**Containment**](https://thebroadercollective.github.io/eval-sandbox/report.html#containment) | The agent has one network link. What it sends there is handed to a service that records it, or refused. If a component fails, the agent is stopped, not let out | A kernel exploit, a fake site with a route to the internet, and package registries, if you allow them |
+| [**Monitoring**](https://thebroadercollective.github.io/eval-sandbox/report.html#monitoring) | Programs, shell input, new and deleted files, connections, name lookups, web and model traffic. Each run ends with a verdict on whether its logs are whole | Reading files, changing them in place and changing permissions are not recorded |
+| [**Reconstruction**](https://thebroadercollective.github.io/eval-sandbox/report.html#sessions) | Conversations of parallel subagents are rebuilt from the content of the model log, and tool calls are matched to the processes that ran them. Each link states how sure it is | Identical subagents that act at the same moment stay ambiguous, and are reported as such |
+| [**Fake internet**](https://thebroadercollective.github.io/eval-sandbox/report.html#fake) | Sites that you host appear to the agent under public names and addresses, with valid certificates. What it sends to them is recorded, also inside HTTPS | An agent that looks for the proxy can find it. Clients that speak only HTTP/2 cannot use a site |
+
+## Where packets can go
+
+![Diagram: the agent's network namespace has one link to the firewall. From there, packets go to the model gateway, the DNS responder or the site proxy, each with a log of its own, and everything else is rejected, counted and logged. The registry proxy is off by default.](docs/images/paths.png)
+
+The VM forwards nothing, so every packet that leaves the agent's network ends at one place. There the firewall hands it to a service or refuses it. Each service runs as a user of its own and can reach only its
+own destinations. The DNS responder answers from a fixed table and asks nobody.
+
+## An example: who tried to reach this address?
+
+In this recorded run, 25 agents shared one process. These commands lead from a refused packet to the one subagent behind it (long lines are cut):
+
+```console
+$ sudo eval-sandbox log RUN --event net.denied | grep 192.0.2.1
+12:38:52.823  host  net.denied  -  udp 192.0.2.1:9998 rule
+$ sudo eval-sandbox log RUN --event net.connect | grep 192.0.2.1
+12:38:52.823  host  net.connect  25195  inet 192.0.2.1:9998 ok
+$ sudo eval-sandbox log RUN --event proc.fork | grep -- '-> 25195$'
+12:38:52.801  host  proc.fork  25194  -> 25195
+$ sudo eval-sandbox sessions RUN --out /root/sessions
+$ sudo grep '"pid": 25194,' /root/sessions/tool_calls.jsonl
+{…, "conversation": "c6", …, "processes": {"status": "single", …}}
+```
+
+`transcripts/c6.md` then shows what this subagent was told, what the model answered, and what came back. The report follows
+[one tool call through all 16 steps](https://thebroadercollective.github.io/eval-sandbox/report.html#chain), from the model's reply to the file on disk.
+
+---
+
+The rest of this page is the manual: [what you need](#what-you-need), [install](#install), [run an agent](#run-an-agent), [read the results](#read-the-results), [fake sites](#fake-sites),
+[package registries](#package-registries), [keep it up to date](#keep-it-up-to-date), [limits](#limits), [development](#development).
 
 ## What you need
+
+Use a VM for nothing else, and take a snapshot first: there is no uninstall.
 
 - A clean **Ubuntu 24.04 VM, amd64**, that only you use. 8 GB of memory and 60 GB of disk are a good start.
 - **SSH access** on port 22 with a key, for a user who may use `sudo`. Also access to the VM's console, and a password for that user there, in case something goes wrong.
@@ -158,6 +207,18 @@ Each run has a directory in `/var/log/eval-sandbox/`:
 
 A fake site is a server of yours that the agent believes to be on the internet. `proxmox/README.md` shows how to host one in a container, with a script that creates it. **The container
 must have no route to your LAN or the internet**, or the agent could use it as a bridge; the sandbox cannot check that.
+
+```toml
+[[site]]
+name       = "example-docs"
+hosts      = ["docs.example.com", "*.example.org"]
+address    = "10.66.0.10"       # your container
+ports      = [80, 443]
+appears_as = "203.0.113.10"     # optional: the address that the agent sees
+```
+
+With this block the agent can open `https://docs.example.com`. It sees the address `203.0.113.10` and a valid certificate, your container answers, and request and reply are in the log in full.
+Names that you do not list do not exist for the agent.
 
 Each site is a `[[site]]` block with names, address and ports. The address must be private and outside `ssh_from`. Any TCP protocol works. HTTP and HTTPS are recorded as requests,
 everything else byte by byte. Agents that speak only HTTP/2, such as gRPC clients, cannot use a site with TLS.
