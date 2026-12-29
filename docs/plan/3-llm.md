@@ -1266,8 +1266,8 @@ Each task owns its files alone. Peers' files are `events.py`, `portowner.py`, `s
 | **L4** stub | `tests/e2e/stub_llm.py`, `tests/e2e/scenarios/llm-*.json`, `test_stub_llm.py` | – | Opus |
 | **L5** server | `gateway/server.py`, `tests/unit/llm/gateway_thread.py`, `test_server.py` | L1–L4, `events.py` | Opus |
 | **L6** test agent | `harness/testagent/agent.py`, `test_testagent.py` | L4 | Opus |
-| **L7** sessions | `sessions.py`, `test_sessions.py`, `test_sessions_sim.py` | L2, L3, L8 | Opus |
-| **L8** process matching | `toolmatch.py`, `test_toolmatch.py`, `test_toolmatch_sim.py` | – | Opus |
+| **L7** sessions | `sessions.py`, `test_sessions.py` | L2, L3, L8 | Opus |
+| **L8** process matching | `toolmatch.py`, `test_toolmatch.py` | – | Opus |
 | **L9** integration | `tests/unit/llm/test_integration.py`, `tests/unit/llm/sdk_thread_check.py` | L5, L6, L7 | Opus |
 
 ```
@@ -1372,8 +1372,10 @@ delta. Every split of a fixture at every byte offset neither raises nor reports 
 - *Hints:* twins with counted ids; a fork that names its parent; a claim that contradicts the content (`conflict`,
   conversation not split); a conversation placed by a claim only.
 
-`test_sessions_sim.py` is the simulation of 4.3: 3,000 runs with a fixed seed. Without hints: no wrong link of high
-confidence, at most 0.1 % of medium confidence. With claims: the property above.
+`test_sessions.py` also has the simulations of 4.3, with fixed seeds: 1,000 runs with the agents described there, 1,000 with
+more awkward ones, and 400 with trees of subagents. Without hints: no wrong link of high confidence. Of medium confidence at
+most 0.1 % for the first kind and 2 % for the second, and in the trees 5 % of the calls that a subagent is attached to. With
+claims: the property above.
 
 **Matching.** `$0` with and without agreement of the text, and alone; `bash -lc "cd x && npm test"`; `bash -eo pipefail -c`;
 direct exec; a line equal, wrapped, one of several in a block, a here-document, a builtin without programs, a line in two
@@ -1381,7 +1383,7 @@ pieces, a truncated line; a script piped into Python; a renamed shell; three thr
 listed); the same in three processes (single each); an open window with the same command later (ambiguous); a file name
 inside another call's command (none); reused pid without an exit record; a shell that execs its command (one process, two
 execs); nested shells (outermost only); unknown `pid`; a broker process (none, with `unrelated`); a command in plain text
-(`possible`). `test_toolmatch_sim.py` is the simulation of 4.6: 8,000 sessions with a fixed seed, no program in `programs`
+(`possible`). `test_toolmatch.py` also has the simulation of 4.6: 8,000 sessions with a fixed seed, no program in `programs`
 that belongs to another line, none missing.
 
 **Limits.** For both modules: logs of kinds that once took minutes to hours, with a small `MAX_STEPS`; the number of executed
