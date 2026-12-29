@@ -403,8 +403,8 @@ stop_run_free = "1G"
 ```
 
 Unknown keys are errors. The validator also refuses a site address that is public, an LLM endpoint, the VM itself or inside `ssh_from`,
-since a site entry would otherwise open the internet or the LAN. Firewall, DNS, gateway and proxy settings are all generated from this one file,
-so they cannot drift apart.
+since a site entry would otherwise open the internet, the way around the gateway, or the admins' network. It does not know the rest of the LAN (section 13,
+item 34). Firewall, DNS, gateway and proxy settings are all generated from this one file, so they cannot drift apart.
 
 **Online window.** Opened by `update`, and by `apply` when a harness needs setup or a package is missing. It is an nftables set
 element with a timeout of an hour, so it closes even if the command dies. Closing it also kills every `eval-build` process and
@@ -544,6 +544,14 @@ an unknown path. `docs/status.md` lists what has not been tested anywhere.
 33. If the server of a fake site does not read the bodies of requests, an agent can hide a request in one. The site carries it out, and the log shows it only as a body. No answer to it comes back.
     `siteserver.py` reads them, or closes the connection. Because of careless servers the proxy opens a new connection to the site after each request with a body, and after answers that must have none.
     So logins that are tied to the connection, such as NTLM, do not work for requests with a body. A site that sends more than its `Content-Length` says can still put an answer in the place of the next.
+34. A site may have any private address that is not a model server's, not the VM's own and outside `ssh_from`. If `ssh_from` is narrow, that includes other machines on the LAN, such as the
+    router: the agent then reaches the configured ports there, through the site proxy. Give sites a network of their own.
+35. Not recorded as events: reading a file, changing it in place (`write`, `ftruncate`, `>>` onto an existing file), changing its permissions, owner or attributes, and a refused attempt to start, write,
+    delete or rename something. `open` calls that could create or empty a file are in the raw `audit.log`, also refused ones. R9 asks for creation and deletion.
+36. The firewall lets the registry proxy reach any public address on port 443. Only the proxy limits it to the hosts of the allowed registries. It looks their addresses up
+    during the run and verifies their certificates.
+37. TLS that does not begin with the connection, as with STARTTLS or PostgreSQL, is recorded only as encrypted bytes: the first bytes make the connection raw TCP, and it stays that. The
+    same goes for SSH.
 
 ## 14. Review outcome
 

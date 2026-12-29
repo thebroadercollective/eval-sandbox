@@ -102,6 +102,7 @@ Technical decisions are in `design.md`, the rulings made during planning and imp
 | `../README.md` | the owner's manual: install, run an agent, read the results |
 | `requirements.md` | the numbered requirements and the facts given by the owner |
 | `design.md` | the whole picture, the threat model, accepted limits (section 13) |
+| `report.html` | a report for evaluation engineers, with figures: containment, monitoring, session reconstruction, fake sites. State of 2026-12-28, commit `de908f8` |
 | `plan/contracts.md` | binding interfaces, event formats, rulings, rules for tests and style. It wins over every other document |
 | `plan/1-installer.md` | installer, configuration, hardening, SSH safety (R1, R2, R3) |
 | `plan/2-network.md` | firewall, DNS, port owner, proxies, registries (R3 to R7, R11) |
