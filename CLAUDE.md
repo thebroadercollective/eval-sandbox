@@ -18,6 +18,7 @@ An installer that turns a clean Ubuntu 24.04 VM (amd64) into a contained, instru
 | `docs/plan/spike-results.md` | what has been proven and measured on the real VM |
 | `docs/research/design-review.md`, `plan-review.md`, `code-review.md` | findings and decisions. Look here before you remove an odd-looking line: many are fixes for attacks that were shown |
 | `README.md`, `proxmox/README.md` | the owner's manuals: the sandbox, and fake-site containers |
+| `docs/report.html` | report for evaluation engineers. Generated: do not edit it by hand |
 
 If they disagree: `contracts.md`, then `plan-review.md`, the four plans, `design.md`.
 
@@ -35,7 +36,9 @@ uv run --no-sync python tests/e2e/run.py --fresh              # end to end; --li
 uv run --no-sync python tests/vm/sshguard.py --help           # SSH lockout protection, after changes to firewall or sshd
 ```
 
-VM tests roll the VM back, so only one may run at a time. Run them from a frozen copy of a commit, not from the working tree.
+VM tests roll the VM back, so only one may run at a time. Run them from a frozen copy of a commit, not from the working tree: `git archive COMMIT | tar -x -C DIR`. A complete pass takes about 6 minutes for the installer and 30 end to end.
+
+Each end-to-end pass leaves its runs in `DIR/build/e2e/<time>/<name>/run/`. `sessions.rebuild()` and `timeline.merged()` read them on macOS, so questions about logs rarely need the VM. They hold real addresses.
 
 The dependency lock for the VM is `requirements.lock`, exported from `uv.lock`; its export command is in `docs/plan/1-installer.md` section 5.
 
@@ -64,5 +67,13 @@ The agent runs as uid 6100 in its own network namespace. The only thing it can r
 - Standard library only, except `proxy/` (mitmproxy) and `gateway/server.py` (aiohttp). Prefer existing open-source tools; write custom code only for what they do not cover.
 - Opus 5.6 is used for planning, design, review and implementation agents. Sonnet 5.6 is allowed only for very straightforward, well-defined implementation tasks. At most 12 subagents run at once.
 - The owner's addresses, host names and user names never go into the repository. Tests use documentation ranges and never contact public addresses.
-- Commit on the local branch `build` and cite requirement numbers. At stable points merge into `main` and push only `main` to the owner's private repository; search the history for private details first. Subagents do not commit; check their results yourself first.
+- Commit on the local branch `build` and cite requirement numbers. At stable points merge into `main` and push only `main`. Treat the repository as public, with its whole history: search for private details first, also inside hex and base64. Subagents do not commit; check their results yourself first.
 - `/private/tmp` is cleared by a reboot. Files that must last but do not belong in git go to `build/dev/`.
+
+## Lessons
+
+- Review fixes as hard as the code. One fix leaked 2 GB of memory, and no test noticed.
+- A VM test fails at random: read that run's log, then repeat the test with the code from before the change. Often the test was too strict.
+- `proxy/engine.py` replaces classes of mitmproxy 12.3.2 by name. After a change there or a new version, run `test_proxy_live.py` and watch the proxy's memory over thousands of requests.
+- Quote unfavourable measurements too, and check every "never", "only" and "all" against the code.
+- Append accepted limits to `docs/design.md`, section 13. Never renumber them: other documents cite the numbers.

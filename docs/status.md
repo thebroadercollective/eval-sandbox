@@ -1,6 +1,6 @@
 # Project status
 
-Last updated: 2026-12-28. Read this first when you pick up the project. Update it whenever a decision is made or an open point is settled.
+Last updated: 2026-12-29. Read this first when you pick up the project. Update it whenever a decision is made or an open point is settled.
 
 ## Goal
 
@@ -75,7 +75,7 @@ restores the test VM's hardware too, so its second network card has to be added 
 | Test agent | The project has a small one of its own (`harness/testagent`), used only for tests |
 | Test VM | The owner provides it. No limits on its use: it can be restarted or rolled back at any time |
 | Development machine | The heaviest and most extreme tests run only on the VM. Everything else may run here |
-| Git | Work happens on the local branch `build`. At stable points the main session merges it into `main` and pushes `main`, and only that, to the owner's private GitHub repository (approved 2026-12-27). All commits have the author that the owner named |
+| Git | Work happens on the local branch `build`. At stable points the main session merges it into `main` and pushes `main`, and only that, to the owner's GitHub repository (approved 2026-12-27). The owner plans to make it public (2026-12-29), so its whole history has to be fit for that. All commits have the author that the owner named |
 | Fake-site containers | The main session creates and configures them itself, through `tests/proxmox/eval-site`: a script on the Proxmox host that one SSH key can start, for the ids 9100 to 9119 on the isolated bridge only |
 | Second network card of the test VM | Approved (2026-12-27): the main session and its subagents may add it on the isolated bridge whenever the site tests need it, again after each rollback |
 | Downloads for tests | Only on the test VM, only from PyPI and npm: through the logging proxy in a run, and directly while the sample agents are set up (test options `--downloads` and `--tools`) |
