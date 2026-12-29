@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The end-to-end tests of logging and runs as far as they work without the VM.
 
 Here the real test agent talks through the real gateway to the stub, and churn.py really creates and deletes files. Only

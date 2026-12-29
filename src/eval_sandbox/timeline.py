@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """`eval-sandbox log`: the event files of one run, merged in time order.
 
 Nearly all text in them was chosen by the agent, and it is printed on the owner's terminal. Everything goes through

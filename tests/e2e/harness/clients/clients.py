@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Harness of the `clients` run: the usual clients fetch each site, and then packets are sent where none may arrive.
 
     clients.py URL ...          each URL is fetched by Python, Node and curl, all at the same time

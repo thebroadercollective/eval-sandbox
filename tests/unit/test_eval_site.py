@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """tests/proxmox/eval-site, with stand-ins for the commands of Proxmox. It is root there, so what it refuses matters."""
 
 import io

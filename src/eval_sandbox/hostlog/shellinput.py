@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The service that records what the agent's processes read from standard input.
 
 bpftrace writes the records straight into `<run>/shellinput.log`; this process adds clock lines, tells systemd when

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The proxies with the real mitmproxy engine, real sockets and real TLS, each proxy in a process of its own.
 
 Two things are replaced (see DRIVER): the kernel's answer to "where did this connection want to go", which exists only

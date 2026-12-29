@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Records the bytes of one direction of one exchange while they pass."""
 
 import hashlib

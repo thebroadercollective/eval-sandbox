@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """`eval-sandbox log`: files written by the real `EventWriter`, so that the reader is held to its exact output."""
 
 import io

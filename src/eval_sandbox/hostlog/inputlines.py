@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Recorded reads of standard input (`shellinput.log`) to `shell.input` events, one per line that a process read.
 
 Empty lines that follow each other in one read are one event, with their number in `lines`. A program can read millions

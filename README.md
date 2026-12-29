@@ -53,7 +53,7 @@ $ sudo grep '"pid": 25194,' /root/sessions/tool_calls.jsonl
 ---
 
 The rest of this page is the manual: [what you need](#what-you-need), [install](#install), [run an agent](#run-an-agent), [read the results](#read-the-results), [fake sites](#fake-sites),
-[package registries](#package-registries), [keep it up to date](#keep-it-up-to-date), [limits](#limits), [development](#development).
+[package registries](#package-registries), [keep it up to date](#keep-it-up-to-date), [limits](#limits), [development](#development), [licence](#licence).
 
 ## What you need
 
@@ -257,3 +257,11 @@ are logged; it sends no web request.
 
 `docs/status.md` says where the work stands and lists all documents. `CLAUDE.md` has the commands and the architecture, `docs/requirements.md` the requirements, and `docs/design.md` the
 design. Unit tests run on macOS; `tests/vm` and `tests/e2e` need a disposable VM.
+
+## Licence
+
+Copyright 2026 the eval-sandbox authors. The code, the documentation and the report are licensed under the [Apache License 2.0](LICENSE): you may use, change and redistribute them, also commercially, under its
+conditions. They come without any warranty.
+
+The typefaces embedded in `docs/report.html` are not ours. They are under the SIL Open Font License 1.1, whose text is at the end of the report. Software that the installer downloads, such as mitmproxy, aiohttp
+and Ubuntu's packages, has licences of its own.

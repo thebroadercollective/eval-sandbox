@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """An exception in proxy code ends the process.
 
 mitmproxy logs an exception from a hook and carries on, which could forward traffic that was never recorded.

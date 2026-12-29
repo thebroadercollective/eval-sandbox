@@ -3,6 +3,8 @@ name = "eval-sandbox"
 version = "0.1.0"
 description = "Installer that turns a clean Ubuntu 24.04 VM into a contained, fully logged sandbox for evaluating AI agents"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = ["aiohttp==3.14.5", "mitmproxy==12.3.2"]
 

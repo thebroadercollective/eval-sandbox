@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The directory index against a model file system that knows the true paths, and each case of plan 4, section 3.4."""
 
 import heapq

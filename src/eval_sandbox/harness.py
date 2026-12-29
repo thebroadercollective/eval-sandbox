@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Installing harnesses: third-party programs whose setup scripts run code that nobody here has read.
 
 A setup script runs as the user `eval-build` in its own unit, on a copy of the source that is mounted at the final path,

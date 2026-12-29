@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """A small web server for fake sites, run inside a container.
 
     siteserver.py --root /srv/sites [--http 80] [--https 443 --cert cert.pem --key key.pem]

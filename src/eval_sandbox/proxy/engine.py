@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Everything we change in mitmproxy's engine, in one place. Written for version 12.3.2.
 
 An upgrade must be compared with this file: `test_the_engine_is_the_one_we_changed` fails if the places it changes, or

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Which agent a request says it comes from. Always a claim, never proof: any agent can send any header."""
 
 import re

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The audit rules: what the kernel records about the agent."""
 
 BACKLOG_LIMIT = 16384

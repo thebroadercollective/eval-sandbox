@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The acceptance tests of the installer (tests/vm/installer.py and on_vm.py), as far as they work without the VM.
 
 The owner trusts what they say. So most tests here damage what a good VM would have answered, or leave it out,

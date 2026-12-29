@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # Setup of the harness "tools", run once in the online window, in the harness directory. Everything the `host` and
 # `churn` runs install comes from here, because a run has no internet:
 #

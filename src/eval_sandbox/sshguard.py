@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """New firewall and SSH settings are tried out before they are kept, so that they cannot lock the owner out.
 
 `trial` makes them live, from files in /run only, and waits for a new SSH login. Until there is one, a systemd timer is

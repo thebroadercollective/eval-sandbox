@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # A setup that installer.py can interrupt: it goes on only when the file below exists on the VM.
 set -eu
 echo >started

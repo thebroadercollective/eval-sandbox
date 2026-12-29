@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Rebuilds the conversations of a run, and which agent started which, from the gateway's log. Works offline.
 
 The agent under test need not identify itself. Almost every request repeats the conversation so far, so a request is

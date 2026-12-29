@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Which agent process owns a connection: a lookup service, and the client for it.
 
 The service runs as root inside the agent's network namespace, because the socket tables in /proc show only the reader's

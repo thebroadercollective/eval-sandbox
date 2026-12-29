@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The live service with real directories, real log files and a fake kernel log, and `rebuild` after a kill."""
 
 import base64

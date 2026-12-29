@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Which protocol a connection speaks, from its first bytes.
 
 mitmproxy's own detection falls back to raw TCP on short or partial input, which skips every HTTP check. Relayed raw, a

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Ways to falsify or to fill the logs, or to leave something for later, that only a real kernel can refuse.
 
 The numbers of findings are those of the third review in docs/research/code-review.md.

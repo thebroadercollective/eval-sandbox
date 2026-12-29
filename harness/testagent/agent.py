@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Test agent: a small agent for the Anthropic Messages API, standing in for one that knows nothing about the sandbox.
 
     agent.py (--prompt TEXT | --prompt-file PATH) [--shell sh|pipe|pty|exec] [--hints] [--trace PATH] ...

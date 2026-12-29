@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The events of a complete raw audit log, without the service."""
 
 from collections.abc import Iterable

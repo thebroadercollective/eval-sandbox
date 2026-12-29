@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """What the probes expect is compared with what the parts of the sandbox really write, and with every way in which that
 can be wrong. The probes run here with everything replaced that they would do to a system."""
 

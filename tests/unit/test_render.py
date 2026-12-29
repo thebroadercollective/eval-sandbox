@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The generated files. Each service configuration is also read by the loader of the service itself.
 
 `golden/nftables.example.nft` is the ruleset of docs/plan/1-installer.md, section 1.2, which was loaded and tested on

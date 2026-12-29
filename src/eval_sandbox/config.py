@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The configuration file: parsing, and every rule that can refuse it.
 
 `load` and `parse` look only at the text, so they give the same answer on any machine.

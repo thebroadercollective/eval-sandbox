@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Directory index: turns the inode numbers in the audit log into the paths the agent used.
 
 Audit gives the inode of the directory an operation worked in, never a reliable path. The index knows where every

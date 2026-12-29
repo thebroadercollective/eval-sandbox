@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """An ordinary HTTPS client in Python: nothing here says which certificates to trust."""
 
 import sys

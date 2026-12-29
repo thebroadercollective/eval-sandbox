@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # The test network on the VM: a namespace "stubs" with the servers that the test configuration names, and the canaries.
 #
 #   stubnet.sh up              create the network, its keys and the content of its sites

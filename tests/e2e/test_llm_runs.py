@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The runs of the test agent: are the conversations rebuilt from the logs the ones that took place? (R6b, R8, R10)
 
 The trace that the test agent writes is the truth. `sessions.rebuild` sees only the run directory, and unless a run is

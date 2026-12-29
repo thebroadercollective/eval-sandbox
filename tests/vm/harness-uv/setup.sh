@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # An agent installed with `uv tool install`, which puts everything below $HOME and links it by absolute paths.
 #
 # uv uses Ubuntu's Python here. By default it may download one of its own, but from GitHub, and the owner allowed

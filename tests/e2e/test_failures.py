@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """What happens when something fails, or somebody interferes, during a run (plan 4, section 9.3, "Failure cases").
 
 However a run ends: no process of the agent is left, its network is gone, the firewall is as before, everything that the

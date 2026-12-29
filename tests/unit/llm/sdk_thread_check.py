@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Does the Anthropic Python SDK send the whole conversation when it talks to the gateway? Run by hand, not by pytest.
 
     uv run --with anthropic==2.25.0 python tests/unit/llm/sdk_thread_check.py

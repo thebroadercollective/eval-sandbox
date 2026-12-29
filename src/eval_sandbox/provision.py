@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Users, directories, volumes, the CA, packages and hardening of the VM.
 
 Each `ensure_*` function and `harden` looks at the real state first, changes only what differs, and returns what it

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 import dataclasses
 from ipaddress import IPv4Address, IPv4Network, ip_address, ip_network
 from pathlib import Path

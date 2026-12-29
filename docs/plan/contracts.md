@@ -203,3 +203,6 @@ with these decisions:
 
 Python 3.12, standard library only outside `proxy/` (mitmproxy) and `gateway/server.py` (aiohttp). Dataclasses, type hints, `pytest`,
 `ruff`. Code that needs Linux keeps its logic in pure functions so that it can be tested on macOS.
+
+Every code file that is not empty (`.py`, `.sh`, `.bt`, `.js`, scripts without an ending) has `SPDX-License-Identifier: Apache-2.0`
+as a comment in its first line, or in the second after `#!`. Templates and fixtures have none: their exact text matters.

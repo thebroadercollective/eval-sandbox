@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The network as only the VM can show it: the real kernel, units, port owner and proxies (task N7).
 
 Three groups. Their order matters, because only one run can be active, and `shared_run` lasts until the end of the file:

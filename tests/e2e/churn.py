@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Harness of the `churn` run: creates, renames and deletes as many files as the VM can, and says what it did.
 
     churn.py [--files 200000] [--workers 8] [--no-npm]     the whole load

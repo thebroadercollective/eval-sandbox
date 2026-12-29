@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Rebuilding conversations and the tree of subagents, mostly from agents that say nothing about themselves."""
 
 import gzip

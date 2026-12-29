@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # A setup script that tries to stay on the VM and to write outside its own directory. It harms nothing.
 #
 #   attempts.txt   one line per attempt: its name, then "done" or "refused"

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Acceptance of the installer on the test VM (plan 1, section 6.2): R1, R2 and the VM's side of R3.
 
     uv run --no-sync python tests/vm/installer.py --fresh [--downloads] [--only STAGE ...]

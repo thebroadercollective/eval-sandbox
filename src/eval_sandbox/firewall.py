@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Loading, checking and querying the nftables table `inet eval_sandbox`, and the online window.
 
 The ruleset itself comes from `render`. Other tables are never touched.

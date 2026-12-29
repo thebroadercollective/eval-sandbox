@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """A `Gateway` with its own event loop in a thread, so that tests are plain synchronous code.
 
 with StubServer([scenario]) as stub, GatewayThread(tmp_path, endpoint(stub.url)) as gateway:

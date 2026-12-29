@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """`eval-sandbox verify`: does the sandbox hold, and do the logs show everything?
 
 The probes (`probes.py`) run as the agent in an ordinary run, with the real unit, services and rules. Afterwards the

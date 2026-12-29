@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Checks `firewall.py` and `sshguard.py` on a real VM, safest first.
 
     uv run --no-sync python tests/vm/sshguard.py USER@HOST --ssh-from NETWORK --rollback COMMAND [--only f13 f14 ...]

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The agent's processes, to find the package manager behind a file and the program that read a line.
 
 Events must arrive in serial order, which is the order of completion, not of time.

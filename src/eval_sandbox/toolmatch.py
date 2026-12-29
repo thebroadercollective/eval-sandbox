@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Which processes ran the tool calls in model replies. Works offline, on a run's `host.jsonl`.
 
 A match rests on the text of the command, the time, and the ancestry of the process. Nothing is guessed: if several

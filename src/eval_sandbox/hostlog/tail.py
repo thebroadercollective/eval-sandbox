@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Markers in the live audit log, and reading that log while auditd rotates it.
 
 auditd renames `audit.log.N` to `N+1`, the highest number first, then `audit.log` to `.1`, and then creates a new

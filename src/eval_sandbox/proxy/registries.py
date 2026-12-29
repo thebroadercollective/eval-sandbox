@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Which registry hosts exist and which requests may reach them. A security boundary.
 
 `render.py` uses this module too, so it imports only the standard library.

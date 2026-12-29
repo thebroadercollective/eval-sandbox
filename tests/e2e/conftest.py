@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Fixtures of the end-to-end tests. run.py starts these tests; it says which, and where the collected runs are.
 
     @pytest.mark.run("llm-sh", "llm-pipe")     looks at collected runs, once for each name, through the fixture `run`

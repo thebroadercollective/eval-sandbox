@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Ordinary work of an agent with parallel subagents, and whether the logs tell all of it (R4 to R11).
 
 The run `host` needs nothing from the internet. `packages` is about package managers and needs the harness `tools`, so

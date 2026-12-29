@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Create one unprivileged container that serves fake sites. Run as root on the Proxmox host; see README.md.
 #
 # Everything is checked before anything is changed. An id is never reused and nothing that existed before is touched.

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """`eval-hostlog`: writes `host.jsonl` from the audit log, the recorded shell input and the kernel log during a run.
 
 `rebuild` does the same afterwards for a run whose service did not get to the end. Both use the same code. What the logs

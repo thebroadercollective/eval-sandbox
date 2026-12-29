@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Lets the holder of one SSH key manage fake-site containers for tests, and nothing else on the Proxmox host.
 #
 # It runs as root, as the forced command of that key in /root/.ssh/authorized_keys. VMID is the test VM:

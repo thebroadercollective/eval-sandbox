@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Names, addresses and paths shared by all parts of the sandbox."""
 
 VERSION = "0.1.0"  # as in pyproject.toml; the package is copied to the VM without its metadata

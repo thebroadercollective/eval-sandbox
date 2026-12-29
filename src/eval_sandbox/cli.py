@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The command line. The module of a command is imported only when that command runs."""
 
 import argparse

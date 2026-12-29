@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Installs eval-sandbox on a clean Ubuntu 24.04 VM, or repeats the installation. It can be run again after any failure.
 #   sudo ./install.sh [CONFIG]
 set -euo pipefail

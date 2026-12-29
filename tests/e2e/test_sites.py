@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The sandbox against real containers on the Proxmox host: many sites, sites that misbehave, a hostile one (R4-R6).
 
 Needs EVAL_SITES, see vm.py. Two containers are made with create-site.sh, unless they are there already, and added to

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Audit events of the agent to the events of `host.jsonl` (plan 4, section 8.1).
 
 Nothing here touches the system: the two things that need the agent's files, the names of some directories and the

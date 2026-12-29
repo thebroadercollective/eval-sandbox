@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Lines of the kernel log (`/dev/kmsg`): packets that the firewall logged, and the clock of that log."""
 
 import ipaddress

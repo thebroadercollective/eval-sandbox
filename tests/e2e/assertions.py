@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """What a collected run must look like. Needs no VM: everything is read from the directory that `vm.Recording` filled.
 
     <name>/meta.json        name, run id, and what the runner knows about the run

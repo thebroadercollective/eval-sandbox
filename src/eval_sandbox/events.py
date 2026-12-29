@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Writing event logs: one JSON object per line, one writer per file."""
 
 import base64

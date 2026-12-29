@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """SSE parsing and reply assembly for the Anthropic Messages API.
 
 The input is whatever the model server sent, possibly cut off anywhere, so nothing here raises on any bytes.

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Scripted model server: answers the Anthropic Messages API the way vLLM does, from scenario files.
 
     python3 stub_llm.py --scenario FILE [FILE ...] --host H --port P --record FILE [--model NAME ...]

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The directory of one run: its files, the agent's directories, what the summary counts, and sealing.
 
 A run directory without `SHA256SUMS` is unfinished. That is all that is stored about interrupted runs, so every function

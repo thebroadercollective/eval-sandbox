@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """What an agent may send to the model server.
 
 vLLM fetches URLs that it finds in a request, so an unchecked body would let the agent reach other machines through it.

@@ -372,3 +372,7 @@ qm set 200 --net0 virtio=00:00:5e:00:53:00,bridge=vmbr0,firewall=1
 
 The second card, on `vmbr9`, stays without the firewall flag. Finally enable the firewall under *Datacenter → Firewall →
 Options*. Then check that you can still open a new SSH session to the VM and that `sudo eval-sandbox verify` passes.
+
+## Licence
+
+Like the rest of eval-sandbox, this folder is licensed under the [Apache License 2.0](../LICENSE).

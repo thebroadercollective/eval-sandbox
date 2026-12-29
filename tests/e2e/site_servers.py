@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The servers that test_sites.py starts in a site's container, next to the web server of create-site.sh.
 
     python3 site_servers.py CERT KEY LOG [SHIFT]

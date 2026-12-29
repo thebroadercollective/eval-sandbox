@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 import pytest
 
 from eval_sandbox.hostlog.kmsg import Kmsg, KmsgClock, clock_line, parse_kmsg, parse_packet

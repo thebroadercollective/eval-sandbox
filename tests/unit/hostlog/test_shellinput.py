@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The service runs as its own process with a shell script in the place of bpftrace."""
 
 import contextlib

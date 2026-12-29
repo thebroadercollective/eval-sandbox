@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """`eval-sandbox apply`: brings the VM into the state that config.toml describes, and tells `run` whether it still is.
 
 Every step looks at the real state and changes only what differs. So the answer to any failure is to correct the cause

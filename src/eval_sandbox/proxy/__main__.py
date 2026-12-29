@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """`python -I -m eval_sandbox.proxy <proxy.json or registry.json>`: one proxy process.
 
 This starts mitmproxy's engine without `mitmdump`, which would add its own protocol detection, read a configuration file

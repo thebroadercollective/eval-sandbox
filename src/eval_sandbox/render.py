@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Every generated file, as text. Nothing here looks at the system or changes it; `apply` does both.
 
 Firewall, DNS and proxies must agree on every address: a difference would be a hole. They are therefore built from the

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The gateway as a harness and a model server see it, and what it leaves on disk."""
 
 import asyncio

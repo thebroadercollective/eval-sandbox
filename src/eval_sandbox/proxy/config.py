@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The generated `proxy.json` or `registry.json` of one proxy process."""
 
 import json

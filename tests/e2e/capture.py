@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Captures the test data in tests/unit/hostlog/fixtures on a disposable Ubuntu 24.04 VM.
 
     uv run --no-sync python tests/e2e/capture.py USER@HOST [NAME ...]

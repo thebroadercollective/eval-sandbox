@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Test agent, gateway, stub model server and the rebuilding of sessions, all together.
 
 The agent's trace says what happened. `differences` compares it with everything that the sandbox wrote about the same

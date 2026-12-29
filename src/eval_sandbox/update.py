@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """`eval-sandbox update`: upgrades Ubuntu and installs every harness that has a setup script again."""
 
 import time

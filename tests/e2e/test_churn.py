@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The `churn` run: the file log under the heaviest load (R9). churn.py says what it does and what it leaves for us.
 
 The files that are left at the end are a second witness, for whatever a run did: `left_problems` is used for the `host`

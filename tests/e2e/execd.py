@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """A harness for live tests: runs the commands that the test runner puts into its work directory.
 
 It polls `commands/` below the directory it is started in. A command is a file `<name>.json`, which must appear complete

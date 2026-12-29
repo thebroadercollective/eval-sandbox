@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The run of `eval-sandbox verify` on the VM: every table of plan 4, section 9.2 (R2 to R11).
 
 `verify` has judged the run itself and ended with 0, or run.py reports it. Here the collected logs are judged once more,

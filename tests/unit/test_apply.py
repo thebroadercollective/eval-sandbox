@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """`apply` and `update` run here with all the real modules below them, against `Machine`: a model of an Ubuntu VM that
 knows which rules, SSH settings, unit files and audit rules are in force, not only which files exist."""
 

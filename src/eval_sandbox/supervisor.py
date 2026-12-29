@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Runs: the checks before one, the supervisor that owns it from start to end, and finishing an interrupted one.
 
 `run` checks the VM and starts `eval-supervisor.service`, which executes `main`. The supervisor goes through the steps

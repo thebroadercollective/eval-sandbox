@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # A plain Python agent, installed as the README says: a virtual environment with a console script. Its first line names
 # the interpreter by its absolute path, so it runs only if the tree was built where it is used.
 set -eu

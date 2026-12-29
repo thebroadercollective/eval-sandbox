@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The DNS responder: answers from a static table, asks nobody, and records every message it receives.
 
 The agent chooses every byte that arrives here. `answer` is therefore pure and total, and the event is always written

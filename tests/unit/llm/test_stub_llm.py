@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The scripted model server. Its replies are compared with the captured replies of the real one in fixtures/."""
 
 import hashlib

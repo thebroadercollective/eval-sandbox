@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Package manager runs, and packages that appear on disk (R11).
 
 The second does not depend on the first, so a renamed tool, a cache or a local file is covered too.

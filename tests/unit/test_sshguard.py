@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The tests run against `Vm`, a small model of Ubuntu that knows which firewall rules and which SSH settings are in
 force, now and after a reboot. The revert script is run for real, by a shell that finds only stand-ins for `nft` and
 `systemctl`."""

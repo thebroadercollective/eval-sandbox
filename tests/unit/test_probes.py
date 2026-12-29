@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The probes themselves run only on the VM. Here everything they do to a system is replaced, and only their judgement
 and the program around them are tested."""
 

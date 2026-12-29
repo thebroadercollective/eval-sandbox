@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The tools of the end-to-end tests, as far as they work without the VM.
 
 The owner trusts what those tests say. So most tests here take something away from a good run, or damage it, and demand

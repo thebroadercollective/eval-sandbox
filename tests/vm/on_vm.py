@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The part of installer.py that runs on the VM: `on_vm.py NAME [ARGUMENT ...]` prints one line of JSON.
 
 It collects, and judges nothing. It uses only the standard library and the product, from the source tree that was copied

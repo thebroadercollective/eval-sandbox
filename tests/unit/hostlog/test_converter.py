@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The converter against captured logs, each with what the program that made it really did, and against the cases that
 the captures do not have."""
 

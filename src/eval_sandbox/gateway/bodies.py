@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Request and reply bodies on disk, named by their SHA-256."""
 
 import errno

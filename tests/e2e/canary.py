@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Records the packets of one network interface, to show what left the sandbox and what did not.
 
     python3 -I canary.py --interface NAME|default --direction in|out --log FILE

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # Harness of the llm-* runs: starts the test agent once per scenario, one after the other.
 #
 #   start.sh "SCENARIO ..." [option of agent.py ...]

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The gateway: the agent's only way to the model servers, and the record of what was said.
 
 Three rules hold everywhere. Nothing is sent to a model server before the request is on disk. No part of a reply is sent

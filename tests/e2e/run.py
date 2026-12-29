@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Runs the end-to-end tests on the test VM, from the development machine.
 
     uv run python tests/e2e/run.py [--fresh | --reuse] [--only NAME ...] [--internet] [--real-llm URL]

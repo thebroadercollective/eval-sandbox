@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The mitmproxy addon of both proxies: decides what may pass, and records everything that does.
 
 Every method that mitmproxy calls is guarded: an exception ends the process, and with it the run. So these methods must

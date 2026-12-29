@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # A Node agent with a Node of its own in node/, laid out like the official archive that the README names. Both parts come
 # from sources that the owner allowed: the program from Ubuntu's package `nodejs`, npm from the npm registry.
 set -eu

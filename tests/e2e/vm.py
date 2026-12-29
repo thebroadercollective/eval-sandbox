@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The test VM as seen from the development machine: SSH, copying, rollback through Proxmox, and recording a run.
 
 Everything about the owner's network comes from the environment and is never written anywhere:

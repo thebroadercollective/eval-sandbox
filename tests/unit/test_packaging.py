@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """install.sh, pyproject.toml and requirements.lock must agree with each other and with constants.py.
 
 install.sh itself runs only on the VM.

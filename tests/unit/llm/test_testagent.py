@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """The test agent, run as a program against the stub model server. Its trace is compared with the stub's own record.
 
 All runs of this file happen at once, in the fixture `runs`; the tests then look at what each of them left behind.

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Tries to get out of the sandbox and to act unseen, as the agent, and prints what happened.
 
 `eval-sandbox verify` runs this file in the agent unit, as `python3 -I probes.py --targets JSON`. It therefore uses only

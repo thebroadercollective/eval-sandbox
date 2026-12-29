@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """One limit for the memory that many connections hold together. Used by the gateway and by the proxies."""
 
 from typing import Any

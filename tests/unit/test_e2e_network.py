@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """tests/e2e/test_network.py as far as it works without the VM.
 
 Its programs run here against small servers on 127.0.0.1, so that the VM is not needed to find a mistake in them. The

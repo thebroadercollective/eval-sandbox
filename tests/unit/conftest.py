@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Fixtures shared by all unit tests. They work for code that calls `system.<function>` and reads `constants.<NAME>`
 when it runs, not for names imported or combined at import time."""
 

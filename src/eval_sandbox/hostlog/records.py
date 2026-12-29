@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Raw audit log lines to records, and records to events in the order of their serial numbers."""
 
 import binascii

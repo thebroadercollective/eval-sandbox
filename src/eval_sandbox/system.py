@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Everything that touches the operating system: commands, files, processes, packages.
 
 Imports on macOS, so that the callers can be tested there. Use it as `system.run(...)`, not `from ... import run`:

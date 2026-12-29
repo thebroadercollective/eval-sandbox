@@ -18,6 +18,7 @@ An installer that turns a clean Ubuntu 24.04 VM (amd64) into a contained, instru
 | `docs/plan/spike-results.md` | what has been proven and measured on the real VM |
 | `docs/research/design-review.md`, `plan-review.md`, `code-review.md` | findings and decisions. Look here before you remove an odd-looking line: many are fixes for attacks that were shown |
 | `README.md`, `proxmox/README.md` | the owner's manuals: the sandbox, and fake-site containers |
+| `LICENSE` | Apache License 2.0, for code, documentation and report. Rules for it are under "Constraints" |
 | `docs/report.html` | report for evaluation engineers, linked from the README through GitHub Pages (`main`, folder `docs/`). Generated, like `docs/images/`: do not edit it by hand |
 
 If they disagree: `contracts.md`, then `plan-review.md`, the four plans, `design.md`.
@@ -66,6 +67,7 @@ The agent runs as uid 6100 in its own network namespace. The only thing it can r
 - When the logs cannot settle something, say so in the output (`null`, `ambiguous`, `unsure`). Never guess.
 - Standard library only, except `proxy/` (mitmproxy) and `gateway/server.py` (aiohttp). Prefer existing open-source tools; write custom code only for what they do not cover.
 - Opus 5.6 is used for planning, design, review and implementation agents. Sonnet 5.6 is allowed only for very straightforward, well-defined implementation tasks. At most 12 subagents run at once.
+- The project is licensed under the Apache License 2.0. Every new code file begins with the comment `SPDX-License-Identifier: Apache-2.0`, after `#!` if there is one; templates and fixtures have none. Copy code from elsewhere only if its licence allows it here, and keep its notice. The typefaces in the report stay under the SIL Open Font License, so their licence text there must stay too.
 - The owner's addresses, host names and user names never go into the repository. Tests use documentation ranges and never contact public addresses.
 - Commit on the local branch `build` and cite requirement numbers. At stable points merge into `main` and push only `main`. Treat the repository as public, with its whole history: search for private details first, also inside hex and base64. Subagents do not commit; check their results yourself first.
 - `/private/tmp` is cleared by a reboot. Files that must last but do not belong in git go to `build/dev/`.
