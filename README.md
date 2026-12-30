@@ -260,7 +260,9 @@ design. Unit tests run on macOS; `tests/vm` and `tests/e2e` need a disposable VM
 
 ## Licence
 
-Copyright 2026 the eval-sandbox authors. The code, the documentation and the report are licensed under the [Apache License 2.0](LICENSE): you may use, change and redistribute them, also commercially, under its
+Copyright 2026 Jason Clark, The Broader Collective LLC
+
+The code, the documentation and the report are licensed under the [Apache License 2.0](LICENSE): you may use, change and redistribute them, also commercially, under its
 conditions. They come without any warranty.
 
 The typefaces embedded in `docs/report.html` are not ours. They are under the SIL Open Font License 1.1, whose text is at the end of the report. Software that the installer downloads, such as mitmproxy, aiohttp
